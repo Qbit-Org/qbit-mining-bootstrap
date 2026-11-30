@@ -14,11 +14,11 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 FRONTENDS = ("prism-coordinator", "prism-coordinator-2")
-# Set only by record_interruption while main runs `run`. Python runs that handler
-# in the main thread between bytecodes, so run() sees a whole update; it reads the
-# flag at fixed steps (before the start, between waits, after clean-up) instead
-# of being unwound wherever the signal lands.
-INTERRUPTION = {"requested": False}
+# Set by interrupt_run while main runs `run`. Python runs that handler in the
+# main thread between bytecodes, so run() sees a whole update. Once run() owns
+# resources ("deferred"), it reads the flag at fixed steps (before the start,
+# between waits, after clean-up) instead of being unwound wherever a signal lands.
+INTERRUPTION = {"requested": False, "deferred": False}
 INTERRUPT_POLL_SECONDS = 0.2
 
 
@@ -110,11 +110,15 @@ def cleanup_owned(root, pg_bin):
                     raise RuntimeError("partial cluster has an unexplained postmaster; retained")
                 entries.append({"data": str(data), "state": "initialization incomplete, no postmaster"})
                 continue
-            status = subprocess.run(pg + ["status"], capture_output=True, timeout=20).returncode
+            # Own session: a Ctrl-C or TERM sent to the wrapper's whole process group
+            # must not kill the pg_ctl that stops and verifies this cluster.
+            status = subprocess.run(pg + ["status"], capture_output=True, timeout=20,
+                                    start_new_session=True).returncode
             if status == 0:
                 subprocess.run(pg + ["-m", "immediate", "-w", "-t", "15", "stop"],
-                               capture_output=True, timeout=20, check=True)
-                status = subprocess.run(pg + ["status"], capture_output=True, timeout=20).returncode
+                               capture_output=True, timeout=20, check=True, start_new_session=True)
+                status = subprocess.run(pg + ["status"], capture_output=True, timeout=20,
+                                        start_new_session=True).returncode
             if status != 3 or (data / "postmaster.pid").exists():
                 raise RuntimeError("owned PostgreSQL exit is unverified; retained data directory")
             entries.append({"data": str(data), "state": "stopped"})
@@ -153,6 +157,9 @@ def run(args):
                           capture_output=True, text=True, check=True).stdout.strip()
     dirty = bool(subprocess.run(["git", "status", "--porcelain"], cwd=ROOT,
                                capture_output=True, text=True, check=True).stdout)
+    # Until here a signal unwinds at once: nothing is owned yet. From here on it
+    # is recorded and acted on at run's own steps below.
+    INTERRUPTION["deferred"] = True
     args.out.mkdir()
     # Short paths keep the managed driver's Unix socket below PG's path limit.
     root = Path(tempfile.mkdtemp(prefix="b281-", dir="/tmp"))
@@ -237,17 +244,18 @@ def run(args):
 
 
 def terminate_as_interrupt(_signum, _frame):
-    # render owns no resource of its own: unwind at once (subprocess.run stops
-    # its child). A repeated TERM is ignored.
+    # render owns no resource of its own: unwind at once. A repeated TERM is ignored.
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise KeyboardInterrupt
 
 
-def record_interruption(_signum, _frame):
-    # Never raise: an exception from here could land between Popen and the wait,
-    # or inside clean-up, and skip both the stop and the record. run() acts on
-    # the flag at its own steps; a repeated TERM or Ctrl-C only sets it again.
+def interrupt_run(_signum, _frame):
     INTERRUPTION["requested"] = True
+    # Once run() owns resources, never raise: an exception from here could land
+    # between Popen and the wait, or inside clean-up, and skip both the stop and
+    # the record. A repeated TERM or Ctrl-C only sets the flag again.
+    if not INTERRUPTION["deferred"]:
+        raise KeyboardInterrupt
 
 
 def main():
@@ -259,11 +267,11 @@ def main():
         functional.add_argument(f"--{option}", type=lambda p: Path(p).resolve(), required=True)
     args = parser.parse_args()
     if args.command == "run":
-        INTERRUPTION["requested"] = False
-        handlers = {signal.SIGTERM: record_interruption}
+        INTERRUPTION.update(requested=False, deferred=False)
+        handlers = {signal.SIGTERM: interrupt_run}
         # Ctrl-C takes the same path, unless the caller started us ignoring it.
         if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:
-            handlers[signal.SIGINT] = record_interruption
+            handlers[signal.SIGINT] = interrupt_run
     else:
         handlers = {signal.SIGTERM: terminate_as_interrupt}
     previous = {signum: signal.signal(signum, handler) for signum, handler in handlers.items()}
