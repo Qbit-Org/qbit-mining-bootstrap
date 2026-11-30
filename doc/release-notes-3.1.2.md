@@ -11,8 +11,7 @@ release as it will ship with them:
   shielded);
 - #906 (a found block the node never ran is offered again);
 - the pull request that gives operator route errors a `code`;
-- the pull request for #933 (busy authorization refusals are counted and
-  logged);
+- #939 (#933, busy authorization refusals are counted and logged);
 - the pull request for #903 (`PrismBlockSubmissionHeld` carries a reading
   through `PrismMetricsEndpointDown`'s dwell);
 - #899 (the release block's checks; the release process only).
@@ -97,12 +96,18 @@ changes below.
     repository reads no PROXY header, so behind a load balancer every miner
     arrives from the balancer's addresses
     ([configuration](../docs/prism-configuration.md#stratum-per-source-cap-and-per-session-budgets)).
-- **#933:** an authorization refused as busy by that
-  bound is counted in a Prometheus series and logged, rate-limited. Before,
-  nothing recorded it: a frontend whose node answers `validateaddress`
-  slowly, as after a failover brings it many addresses it has not seen,
-  could refuse authorizations with no counter or log line naming them. The
-  bound itself does not change.
+- **#939 (#933):** an authorization refused as busy by that bound is
+  counted, once per refused attempt, in
+  `qbit_prism_stratum_connection_refusals_total{reason="payout_validation_busy"}`,
+  and reported in a WARN that starts `mining.authorize refused as busy`, at
+  most once per 10 s, whose `refused` field counts the refusals since the
+  previous such line. Before, nothing recorded it. A rise after one
+  frontend of a pair stops means the survivor's node is validating the
+  reconnecting miners' new addresses too slowly. The answer to the miner,
+  the four validations and the 5 s are unchanged. A session whose initial
+  job deadline (`PRISM_STRATUM_INITIAL_JOB_TIMEOUT_SECONDS`, 30 s by
+  default) is 5 s or less is answered `payout address validation timed out`
+  first and is not counted.
 - **#827 (#822):** work on the pool fee's own P2MR program no longer fails
   template builds.
   - The fee program is published in every audit bundle
@@ -605,11 +610,16 @@ hold two ledger connections at once where they held one (#860).
     `qbit_prism_payout_revision_announcements_heard_total` (#816);
   - `qbit_prism_share_append_stage_seconds{stage,outcome}` (#829);
   - `qbit_prism_stratum_difficulty_hints_total{outcome}` (#856);
-  - the series that counts busy authorization refusals (#933).
+  - `reason="payout_validation_busy"` on
+    `qbit_prism_stratum_connection_refusals_total` (#933), at zero from
+    startup.
 - **Now counts by default:**
   `qbit_prism_stratum_connection_refusals_total{reason="authorize_budget"}`,
   since the budget is on (#823).
-- **Changed meaning, renamed or removed:** none
+- **Changed meaning:** `qbit_prism_stratum_connection_refusals_total` now
+  also counts authorizations refused as busy, one per attempt, so a sum over
+  its reasons no longer counts refused connections only (#933).
+- **Renamed or removed:** none
   ([metrics](../docs/prism-native-metrics.md)).
 
 ### Alert rules
