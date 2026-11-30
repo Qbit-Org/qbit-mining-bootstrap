@@ -1528,6 +1528,13 @@ def field(job: str, name: str) -> str | None:
     return match.group(1) if match else None
 
 
+def folded_field(job: str, name: str) -> str | None:
+    """A job-level plain scalar that may go on over more-indented lines,
+    folded into one line with single spaces as YAML reads it."""
+    match = re.search(rf"^    {name}: (.*(?:\n      .*)*)$", job, flags=re.MULTILINE)
+    return " ".join(line.strip() for line in match.group(1).split("\n")) if match else None
+
+
 def yaml_name(job: str) -> str | None:
     """A job's `name` as GitHub reads it. field() returns the rest of the line;
     an unquoted YAML value ends where " #" starts a comment. This reads what the
@@ -1736,12 +1743,25 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertEqual(field(self.jobs[name], "if"), expected)
 
     def test_matrix_jobs_skip_every_step_and_their_service_on_a_github_hosted_runner(self) -> None:
-        for name in ["python-tests", "prism-native-postgres"]:
+        # python-tests runs on the self-hosted runners unless CI_POOL_OFF, the
+        # event or a fork sends it back (docs/prism-e2e-load-ci.md, "Runners");
+        # a marker skip still goes to the GitHub-hosted runner first.
+        pool_or_today = (
+            "(vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',ci-python-tests,') "
+            "|| !contains(fromJSON('[\"push\",\"pull_request\",\"schedule\",\"workflow_dispatch\",\"merge_group\"]'), "
+            "github.event_name) "
+            "|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != "
+            "github.repository)) "
+            "&& 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('[\"self-hosted\",\"linux\",\"x64\",\"qbit-trusted-ci\"]')")
+        runners = {
+            "python-tests": f"${{{{ ({MARKED}) && 'ubuntu-24.04' || ({pool_or_today}) }}}}",
+            "prism-native-postgres": f"${{{{ ({MARKED}) && 'ubuntu-24.04' || 'blacksmith-2vcpu-ubuntu-2404' }}}}",
+        }
+        for name, runner in runners.items():
             job = self.jobs[name]
             with self.subTest(job=name):
                 self.assertEqual(field(job, "if"), "${{ !cancelled() }}")
-                self.assertEqual(field(job, "runs-on"),
-                                 f"${{{{ ({MARKED}) && 'ubuntu-24.04' || 'blacksmith-2vcpu-ubuntu-2404' }}}}")
+                self.assertEqual(folded_field(job, "runs-on"), runner)
                 for step in steps_of(job):
                     condition = step_field(step, "if") or ""
                     with self.subTest(step=step.splitlines()[0]):
