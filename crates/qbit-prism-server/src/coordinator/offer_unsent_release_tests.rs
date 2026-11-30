@@ -10,7 +10,9 @@
 //! unknown. Failures are injected by a trigger that fails the next matching
 //! update of the outbox row once, so each case is deterministic.
 use super::*;
+use crate::coordinator::miner_tests::SharedLog;
 use std::sync::atomic::Ordering;
+use tracing::instrument::WithSubscriber;
 
 /// The heartbeat renews only after 10 s, so within a test the only renewal
 /// after the attempt parks is the strictly-live one before the send.
@@ -80,8 +82,13 @@ impl Looping {
         self.probe.as_deref().context("the attempt was not parked")
     }
 
-    async fn stop(mut self) -> Result<Arc<Coordinator>> {
+    async fn stop(self) -> Result<Arc<Coordinator>> {
         self.shutdown.send(true)?;
+        self.stopped().await
+    }
+
+    /// Wait for a loop whose shutdown was already signalled to stop.
+    async fn stopped(mut self) -> Result<Arc<Coordinator>> {
         tokio::time::timeout(Duration::from_secs(30), &mut self.task)
             .await
             .context("the submit loop did not stop")??;
@@ -180,6 +187,61 @@ impl Fixture {
         .execute(&self.coordinator.ledger.pool)
         .await?;
         Ok(())
+    }
+
+    /// Make every outbox update matching `when` sleep `seconds` before it
+    /// writes, inside its transaction and so holding the row lock its
+    /// transaction took, as on a slow database. [`Fixture::injected`] reads
+    /// how many matching updates started.
+    async fn delay_updates(&self, name: &str, when: &str, seconds: f64) -> Result<()> {
+        sqlx::raw_sql(&format!(
+            "CREATE SEQUENCE {name}_seq; \
+             CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM nextval('{name}_seq'); PERFORM pg_sleep({seconds}); RETURN NEW; END $$; \
+             CREATE TRIGGER {name} BEFORE UPDATE ON qbit_block_candidate_outbox FOR EACH ROW WHEN ({when}) EXECUTE FUNCTION {name}();"
+        ))
+        .execute(&self.coordinator.ledger.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The fixture's candidate claimed afresh under `lease` by the fixture's
+    /// own frontend, and an attempt on it. With `unsent`, the attempt took
+    /// the offer reservation and was dropped at the offer probe, before its
+    /// send, as the heartbeat or a shutdown drops it: it holds a reservation
+    /// the node never ran. Without, it never ran, and its release is the
+    /// ordinary one.
+    async fn attempt(&self, lease: CandidateLease, unsent: bool) -> Result<claim_release::Attempt> {
+        self.coordinator
+            .ledger
+            .retry_candidate(&self.claim, "handed to a direct attempt")
+            .await?;
+        self.due_now().await?;
+        let claimed_at = tokio::time::Instant::now();
+        let claim = self
+            .coordinator
+            .ledger
+            .claim_candidate(lease.seconds)
+            .await?
+            .context("the candidate was not claimable")?;
+        let attempt = claim_release::Attempt::new(claim, claimed_at, lease);
+        if unsent {
+            let probe = Arc::new(OfferProbe::default());
+            *self.coordinator.offer_probe.lock().unwrap() = Some(probe.clone());
+            {
+                let run = std::pin::pin!(attempt.run(&self.coordinator, lease));
+                tokio::select! {
+                    result = run => anyhow::bail!("the attempt ran past the offer probe: {result:?}"),
+                    () = probe.entered.notified() => {}
+                }
+            }
+            *self.coordinator.offer_probe.lock().unwrap() = None;
+            ensure!(
+                probe.left.load(Ordering::SeqCst) && attempt.holds_unsent_offer(),
+                "the dropped attempt holds no unsent reservation"
+            );
+            ensure!(self.row().await?.state == "offer_reserved");
+        }
+        Ok(attempt)
     }
 
     /// How many updates [`Fixture::fail_next_updates`]'s `name` has seen.
@@ -743,4 +805,359 @@ async fn an_unsent_return_that_finds_the_reservation_gone_frees_the_claim_at_onc
     .await;
     fixture.close().await?;
     result
+}
+
+/// The heartbeat renews only after 30 s, and the lease's 3 s bound is what
+/// the shutdown cut leaves the hand-back, wide enough for the slow returns
+/// below.
+const SLOW_RETURN_LEASE: CandidateLease = CandidateLease {
+    seconds: 60,
+    interval: Duration::from_secs(30),
+    timeout: Duration::from_secs(3),
+    rebuild_deadline: Duration::from_secs(60),
+};
+
+/// How long every return to `pending` sleeps on the server, holding the row
+/// lock, in the test below.
+const SLOW_RETURN: Duration = Duration::from_millis(2500);
+
+/// The node refuses the `submitblock` before dispatching it while the
+/// frontend is shutting down, and the attempt is still writing its unsent
+/// reservation back to `pending` when the shutdown's wait for it ends: every
+/// return sleeps 2.5 s on the server holding the row lock, as on a slow
+/// database, and the attempt starts its own 1 s before that end. With a 30 s
+/// submit deadline the end is the cut, when only the lease's 3 s bound of
+/// the 20 s stop budget is left; with a 1 s one, the offer section's own
+/// 10 s bound. The shutdown leaves the write to finish within the stop
+/// budget, and the row ends `pending`, with the refusal as its reason, after
+/// exactly one return; another frontend then offers the block once. (Its
+/// backoff is not checked: the trigger sleeps after the write computed its
+/// `next_attempt_at`.) Before, the shutdown dropped the write mid
+/// statement; the hand-back's same write waited for the dropped one's row
+/// lock until it had run and rolled back, slept itself, and ran out of its
+/// 3 s bound, so the row kept its reservation and the block was settled as
+/// delivery unknown, never offered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_leaves_the_attempts_own_return_of_its_unsent_reservation_to_finish(
+) -> Result<()> {
+    let _serial = TEST_LOCK.lock().await;
+    for submit_timeout in [Duration::from_secs(30), Duration::from_secs(1)] {
+        let Some(fixture) = Fixture::open().await? else {
+            return Ok(());
+        };
+        let relay = Relay::start(fixture.node_address()?).await?;
+        let result = async {
+            let looping = fixture
+                .start_loop(
+                    relay.url(),
+                    SLOW_RETURN_LEASE,
+                    submit_timeout,
+                    Park::BeforeSend,
+                )
+                .await?;
+            relay.submit(Submit::RefuseBeforeDispatch {
+                body: "Work queue depth exceeded",
+                close: false,
+            });
+            fixture
+                .delay_updates("slow_return", RETURN_TO_PENDING, SLOW_RETURN.as_secs_f64())
+                .await?;
+            // Where the shutdown stops waiting for an attempt that holds an
+            // unsent reservation: the cut, or the section's bound if sooner.
+            let wait_ends = looping
+                .frontend
+                .offer_section_bound(SLOW_RETURN_LEASE)
+                .min(claim_release::SHUTDOWN_BUDGET - SLOW_RETURN_LEASE.timeout);
+            let stopping = Instant::now();
+            looping.shutdown.send(true)?;
+            tokio::time::sleep_until((stopping + wait_ends - Duration::from_secs(1)).into()).await;
+            looping.probe()?.release.notify_one();
+            let frontend = looping.stopped().await?;
+            let stopped = stopping.elapsed();
+            ensure!(
+                stopped < claim_release::SHUTDOWN_BUDGET + Duration::from_secs(1),
+                "the shutdown ran past its budget: {stopped:?}"
+            );
+            let row = fixture.row().await?;
+            let reason = row.last_error.clone().unwrap_or_default();
+            ensure!(
+                row.state == "pending"
+                    && row.token.is_none()
+                    && row.outcome.is_none()
+                    && row.offered_at_ms.is_none()
+                    && row.reserved_by.is_none()
+                    && row.evidence,
+                "the attempt's return did not finish: {} {:?}, reason {reason}",
+                row.state,
+                row.outcome
+            );
+            ensure!(
+                reason.starts_with(crate::ledger::OFFER_NOT_SENT_REASON_PREFIX)
+                    && reason.contains("refused before dispatch (HTTP 503 Service Unavailable)")
+                    && reason.contains(LOOPING),
+                "the row was not returned by the attempt itself: {reason}"
+            );
+            ensure!(
+                fixture.injected("slow_return").await? == 1,
+                "the row was returned {} times",
+                fixture.injected("slow_return").await?
+            );
+            ensure!(fixture.submissions().await == 0);
+            frontend.ledger.pool.close().await;
+            fixture.due_now().await?;
+            let offer = fixture
+                .successor
+                .claim_candidate(10)
+                .await?
+                .context("the returned row was not claimable")?;
+            ensure!(offer.lifecycle.state == CandidateState::Pending);
+            fixture
+                .successor_coordinator
+                .process_candidate(&offer)
+                .await?;
+            ensure!(fixture.state().await? == "submitted");
+            ensure!(
+                fixture.submissions().await == 1,
+                "the block was offered {} times",
+                fixture.submissions().await
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        drop(relay);
+        fixture.close().await?;
+        result.with_context(|| format!("submit deadline {submit_timeout:?}"))?;
+    }
+    Ok(())
+}
+
+/// The ERROR `claim_release` logs, on every path, for an offer reservation
+/// the node never ran that it finally could not return to `pending`.
+const UNSENT_LOST: &str = "ALERT: the reservation of a found block whose submitblock call the node never ran could not be returned to pending; the block will be settled as delivery unknown and not offered again unless an operator recovers it";
+
+/// The line of `log` that logs [`UNSENT_LOST`] at ERROR for `block`.
+fn unsent_lost_line<'a>(log: &'a str, block: &str) -> Option<&'a str> {
+    let block = format!("block={block}");
+    log.lines()
+        .find(|line| line.contains("ERROR") && line.contains(UNSENT_LOST) && line.contains(&block))
+}
+
+/// How the hand-back at shutdown fails, in the test below.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HandBack {
+    /// Another session holds the row lock past the hand-back's bound.
+    TimesOut,
+    /// The write returning the reservation fails.
+    Fails,
+    /// The control: an attempt that took no reservation, whose ordinary
+    /// release at shutdown fails.
+    Ordinary,
+}
+
+/// An attempt dropped at shutdown holding a reservation the node never ran,
+/// whose hand-back cannot return it (the row lock is held past its bound,
+/// or its write fails), logs the loss at ERROR as an ALERT with the block
+/// hash, and the row keeps its reservation. The control: an ordinary claim
+/// whose hand-back fails keeps its WARN, without the ALERT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsent_reservation_the_hand_back_cannot_return_is_logged_as_an_alert() -> Result<()> {
+    let _serial = TEST_LOCK.lock().await;
+    for case in [HandBack::TimesOut, HandBack::Fails, HandBack::Ordinary] {
+        let Some(fixture) = Fixture::open().await? else {
+            return Ok(());
+        };
+        let result = async {
+            let block = fixture.claim.candidate.block_hash.clone();
+            let attempt = fixture
+                .attempt(PRE_SEND_LEASE, case != HandBack::Ordinary)
+                .await?;
+            let mut lock = None;
+            match case {
+                HandBack::TimesOut => {
+                    let mut holder = fixture.coordinator.ledger.pool.begin().await?;
+                    sqlx::query(
+                        "SELECT 1 FROM qbit_block_candidate_outbox WHERE block_hash=$1 FOR UPDATE",
+                    )
+                    .bind(&block)
+                    .execute(&mut *holder)
+                    .await?;
+                    lock = Some(holder);
+                }
+                HandBack::Fails => {
+                    fixture
+                        .fail_next_updates("fail_return", RETURN_TO_PENDING, i64::MAX)
+                        .await?
+                }
+                HandBack::Ordinary => {
+                    fixture
+                        .fail_next_updates("fail_release", ORDINARY_RELEASE, i64::MAX)
+                        .await?
+                }
+            }
+            let log = SharedLog::default();
+            attempt
+                .hand_back_at_shutdown(&fixture.coordinator.ledger, Duration::from_millis(500))
+                .with_subscriber(log.dispatch())
+                .await;
+            if let Some(holder) = lock {
+                holder.rollback().await?;
+            }
+            let log = log.text();
+            let row = fixture.row().await?;
+            if case == HandBack::Ordinary {
+                ensure!(
+                    !log.contains(UNSENT_LOST)
+                        && log.contains("candidate claim release at shutdown failed"),
+                    "the ordinary release's failure was not logged as before:\n{log}"
+                );
+                ensure!(row.state == "pending" && row.token.is_some());
+                return Ok(());
+            }
+            let line = unsent_lost_line(&log, &block)
+                .with_context(|| format!("no ALERT for the unreturned reservation:\n{log}"))?;
+            ensure!(
+                line.contains(if case == HandBack::TimesOut {
+                    "failure=its return at shutdown timed out"
+                } else {
+                    "failure=its return at shutdown failed"
+                }),
+                "the ALERT does not say what failed: {line}"
+            );
+            ensure!(
+                row.state == "offer_reserved" && row.token.is_some() && row.outcome.is_none(),
+                "the unreturned reservation changed: {} {:?}",
+                row.state,
+                row.outcome
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        fixture.close().await?;
+        result.with_context(|| format!("{case:?}"))?;
+    }
+    Ok(())
+}
+
+/// A one-second lease, so a deferred release ends with it within the test.
+const ONE_SECOND_LEASE: CandidateLease = CandidateLease {
+    seconds: 1,
+    ..PRE_SEND_LEASE
+};
+
+/// How a deferred release ends unreleased, in the test below.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unreturned {
+    /// Its lease ends while the loop keeps retrying it.
+    ExpiresInTheLoop,
+    /// Its lease has ended by the shutdown's release.
+    ExpiresAtShutdown,
+    /// The shutdown's release fails.
+    FailsAtShutdown,
+    /// The control: an ordinary claim release whose lease ends in the loop.
+    OrdinaryExpires,
+}
+
+/// A failed attempt that held a reservation the node never ran, whose
+/// release fails and is deferred, and then ends unreleased (its lease ends
+/// in the loop or by the shutdown, or the shutdown's try fails too), logs
+/// the loss at ERROR as an ALERT with the block hash, and the row keeps its
+/// reservation. The control: an ordinary claim release that expires keeps
+/// its WARN, without the ALERT. The loop's own calls are made directly, so
+/// the order of the lease's end and the shutdown is fixed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsent_reservation_whose_deferred_return_ends_unreturned_is_logged_as_an_alert(
+) -> Result<()> {
+    let _serial = TEST_LOCK.lock().await;
+    for case in [
+        Unreturned::ExpiresInTheLoop,
+        Unreturned::ExpiresAtShutdown,
+        Unreturned::FailsAtShutdown,
+        Unreturned::OrdinaryExpires,
+    ] {
+        let Some(fixture) = Fixture::open().await? else {
+            return Ok(());
+        };
+        let result = async {
+            let block = fixture.claim.candidate.block_hash.clone();
+            let lease = if case == Unreturned::FailsAtShutdown {
+                PRE_SEND_LEASE
+            } else {
+                ONE_SECOND_LEASE
+            };
+            let ordinary = case == Unreturned::OrdinaryExpires;
+            let attempt = fixture.attempt(lease, !ordinary).await?;
+            if ordinary {
+                fixture
+                    .fail_next_updates("fail_release", ORDINARY_RELEASE, i64::MAX)
+                    .await?;
+            } else {
+                fixture
+                    .fail_next_updates("fail_return", RETURN_TO_PENDING, i64::MAX)
+                    .await?;
+            }
+            let ledger = &fixture.coordinator.ledger;
+            let log = SharedLog::default();
+            async {
+                let mut unreleased = claim_release::Unreleased::default();
+                unreleased
+                    .release(ledger, attempt.failed(anyhow::anyhow!("injected")), lease)
+                    .await;
+                if lease.seconds == 1 {
+                    // Past the lease's local end, a second after the claim's
+                    // last renewal.
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                }
+                match case {
+                    Unreturned::ExpiresInTheLoop | Unreturned::OrdinaryExpires => {
+                        unreleased.retry_one(ledger, lease).await
+                    }
+                    Unreturned::ExpiresAtShutdown | Unreturned::FailsAtShutdown => {
+                        unreleased.release_at_shutdown(ledger, lease).await
+                    }
+                }
+            }
+            .with_subscriber(log.dispatch())
+            .await;
+            let log = log.text();
+            ensure!(
+                log.contains("candidate claim release deferred"),
+                "the release was not deferred:\n{log}"
+            );
+            let row = fixture.row().await?;
+            if ordinary {
+                ensure!(
+                    !log.contains(UNSENT_LOST)
+                        && log.contains("deferred candidate claim release expired with its lease"),
+                    "the ordinary release's expiry was not logged as before:\n{log}"
+                );
+                ensure!(row.state == "pending" && row.token.is_some());
+                return Ok(());
+            }
+            let line = unsent_lost_line(&log, &block)
+                .with_context(|| format!("no ALERT for the unreturned reservation:\n{log}"))?;
+            ensure!(
+                line.contains(match case {
+                    Unreturned::ExpiresInTheLoop => {
+                        "failure=its deferred return expired with the claim's lease"
+                    }
+                    Unreturned::ExpiresAtShutdown => {
+                        "failure=its deferred return expired with the claim's lease at shutdown"
+                    }
+                    _ => "failure=its deferred return failed at shutdown",
+                }),
+                "the ALERT does not say what failed: {line}"
+            );
+            ensure!(
+                row.state == "offer_reserved" && row.token.is_some() && row.outcome.is_none(),
+                "the unreturned reservation changed: {} {:?}",
+                row.state,
+                row.outcome
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        fixture.close().await?;
+        result.with_context(|| format!("{case:?}"))?;
+    }
+    Ok(())
 }

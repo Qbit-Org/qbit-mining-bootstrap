@@ -1057,9 +1057,11 @@ any other after the pending backoff. If the row turns out to be held
 by this claim but no longer reserved (a failover lost the reservation's
 commit), the ordinary release frees the claim at once. The frontend logs `the
 attempt failed holding an offer reservation the node never ran` when that
-release starts. If the database does not answer before the lease ends, the
-row keeps its reservation and the next claim settles it as unknown, as
-before. The frontend logs `candidate claim release deferred` when it
+release starts. If the database does not answer before the lease ends, or
+by the shutdown's last try, the row keeps its reservation and the next claim
+settles it as unknown, as before, and the frontend logs that loss as an
+`ALERT` (see "An unsent reservation that could not be returned" below). The
+frontend logs `candidate claim release deferred` when it
 starts retrying, and `deferred candidate claim release succeeded` or
 `... expired with its lease` when it stops. A claim whose frontend was lost
 with the old primary still waits for its 120 s lease.
@@ -1076,8 +1078,13 @@ within 20 s, inside the server's 30 s shutdown; since 3.1.2 an attempt that
 still holds a reservation it never sent when only the lease's 5 s bound of
 that budget is left is cut then, logging `shutdown stops waiting for a found
 block's offer that was never sent`, so that the hand-back has that bound to
-return it (an attempt that is sending or recording keeps the whole wait), and
-no new row is claimed
+return it (an attempt that is sending or recording keeps the whole wait, and
+so does one that is writing its unsent reservation back to `pending` itself:
+cut, that write would run on in the database holding the row lock that the
+hand-back's same write then waits for). If the section's own bound ends
+during that write, the shutdown keeps driving it to the end of the 20 s
+budget, logging `shutdown leaves a found block's attempt to finish returning
+its unsent offer reservation to pending`. No new row is claimed
 once the signal arrived. Only then does it stop;
 the landing that follows is left to the next claim, which lands the `offered`
 row without another offer. Without this, a restart between the reservation
@@ -1088,7 +1095,9 @@ the frontend logs `the shutdown stopped an attempt holding an offer
 reservation the node never ran`, after the cut's line above or, when the
 section's own bound ran out first, after the shutdown's `ALERT` line saying
 recovery reconciles it as unknown, which then does not apply, and the block
-is offered again. A crash in the same window
+is offered again. A hand-back that fails, runs out of its bound, or finds no
+budget left (an attempt whose own return was still running at the end of
+the budget) logs the `ALERT` below instead. A crash in the same window
 still recovers as delivery unknown.
 
 **A call that never connected (#522).** When `submitblock` fails before its
@@ -1149,7 +1158,48 @@ node it sent the request to; one that rewrites error pages or compresses
 bodies only turns the refusal back into an unknown outcome. A node built
 against another libevent than the release's 2.1.12 writes another shutdown
 page, which also stays unknown. qbitd's `Unhandled request` (HTTP 500) is not
-counted: it can also follow a handler that ran.
+counted: it can also follow a handler that ran. As for every call that
+provably did not run, the attempt writes the row back to `pending` itself.
+If that write fails, or the heartbeat drops it, the attempt's own release
+returns the row instead (the deferred release above). A graceful shutdown
+leaves the write to finish within its 20 s budget rather than cutting it
+(above).
+
+**An unsent reservation that could not be returned (3.1.2).** When the
+frontend's last try to return a reservation the node never ran fails (the
+hand-back at shutdown failed, ran out of its bound or had no budget left,
+or a deferred release ended with the claim's lease or failed at shutdown),
+it logs at ERROR, once, the same line on every path:
+
+```
+ALERT: the reservation of a found block whose submitblock call the node never ran could not be returned to pending; the block will be settled as delivery unknown and not offered again unless an operator recovers it
+```
+
+`block=` holds the block hash and `failure=` which try failed, as in `its
+return at shutdown timed out after 5s` or `its deferred return expired with
+the claim's lease`. An ordinary claim release that fails the same way keeps
+its WARN. Nothing in the pool returns the reservation after this line: the
+next claim, on any frontend, settles the block as delivery unknown and never
+calls `submitblock` for it. Act at once, because the block can only win
+while its parent is still the chain tip:
+
+1. Read the row with `qbit-prism-server candidates list`, or
+   `SELECT state, offered_at_ms, offer_outcome, last_error FROM
+   qbit_block_candidate_outbox WHERE block_hash = '<hash>'`. If it is
+   `pending`, finished, or has an `offered_at_ms`, a write the frontend had
+   stopped waiting for committed after all, or another frontend offered it:
+   nothing to do.
+2. If it is still `offer_reserved`, or `reconciliation` with outcome
+   `unknown`, and has no `offered_at_ms`, the block was never sent. To offer
+   it, submit its stored bytes to the node by hand while its parent is still
+   the tip: `qbit-cli submitblock "$(psql "$PRISM_DATABASE_URL" -Atc "SELECT
+   encode(block_bytes,'hex') FROM qbit_block_candidate_outbox WHERE
+   block_hash = '<hash>'")"`. The settlement reads the chain, not the offer,
+   so once the block is active the row lands and finishes `submitted`, as
+   any recovered reservation does. Never set the row back to `pending` by
+   hand: a claim may be settling it.
+3. If the parent is no longer the tip, the block cannot win: leave the row
+   to its settlement.
 
 **Parked candidates.** A claim parks a row it must not use instead of
 retrying it. Two cases park: an unsupported `storage_version`, or a version-1
@@ -2873,7 +2923,7 @@ Every later attempt is a separate public operation with its own claim.
 | --- | --- | --- | --- | --- |
 | Candidate terminal disposition: `finish_candidate`, `finish_candidate_at_revision` | never-retried mutation | none | The same live claim may invoke again after a reported error; otherwise the worker calls `retry_candidate`. A consumed claim is rejected and writes nothing. | dynamic: `candidate_terminal_timeout_executes_once` |
 | Candidate backoff: `retry_candidate` | explicit later operation | none | Releases the claim, records the error and advances `next_attempt_at` by `min(60, attempt_count)` seconds, or `min(3600, 10 × attempt_count)` for a `reconciliation` row. It does not re-run the failed write and never changes the row's lifecycle state. A fresh `claim_candidate` after that time is the next attempt, with a new token; the old token stays rejected. | dynamic: `candidate_backoff_requires_new_claim`; `offer_lifecycle::every_unfinished_state_is_claimable_retained_and_reserved_only_once` |
-| Offer lifecycle: `reserve_offer`, `record_offer`, `release_unsent_offer`, `adopt_active_candidate`, `reconcile_candidate` | never-retried mutations, claim-fenced; the return of an unsent reservation is the exception | none, except the return of an unsent reservation, which the deferred-release loop runs again | Each is one state transition of the live claim's row (`pending` to `offer_reserved`, `offer_reserved` to `offered`, `offer_reserved` back to `pending` after a `submitblock` that never established its connection (#522), that the node answered from its warmup (#526) or that it refused with one of its two exact pre-dispatch HTTP 503 replies, or after an attempt that failed before its `submitblock` request could leave, `pending` to `reconciliation`, an offered state to `reconciliation`) and is rejected once the claim is lost or the row has moved on. A reported error from `reserve_offer`, or one that may follow the send, leaves the reservation in place: the next claim, on any frontend, treats the row as delivery unknown and never calls `submitblock` for it. An attempt that ends after `reserve_offer` returned but before the request could leave (the renewal before the send failed, the heartbeat or a shutdown dropped it, or the write returning a refused call failed) knows nothing was sent: its failed-attempt release returns the row to `pending` with `release_unsent_offer`, or `release_unmade_offer` when it is due at once (the carry gate, or the frontend shutting down), under the same fences (the token, `offer_reserved`, no `offered_at_ms`, no `offer_outcome`), retried by the deferred-release loop until the database answers or the lease ends. When that write's fence misses while this claim still holds the row in another state (a failover lost the reservation's commit), the ordinary release frees the claim instead. A row another claim has taken is left alone. A reservation whose COMMIT reply was lost (it reports an error before the attempt knows it holds one), a crash, or a release that never got through before the lease ended still leaves the reservation, recovered as unknown. | `offer_lifecycle::every_unfinished_state_is_claimable_retained_and_reserved_only_once`, `candidate_lease_tests::token_loss_between_heartbeats_is_fenced_immediately_before_submitblock`, `candidate_lease_tests::crash_after_offer_before_landing_recovers_on_another_frontend_without_a_second_offer`, `candidate_lease_tests::offer_not_sent_tests::*` (#522, #526, the pre-dispatch 503 in `offer_not_dispatched_tests`, the failed attempt's return in `offer_unsent_release_tests`), `candidate_lease_tests::claim_release_tests::*`, `offer_not_executed_tests` (#526), `rpc_not_sent`, `live_regtest::node_outage_tests::node_killed_before_submitblock_lands_the_block_once_after_restart`, `live_regtest::node_outage_tests::node_restarted_into_warmup_before_submitblock_lands_the_block_once` (#526), `live_regtest::lost_reply_tests::lost_submitblock_reply_owner_killed_survivor_lands_the_block_once` (#474: the owning frontend killed with the node's acceptance unheard) |
+| Offer lifecycle: `reserve_offer`, `record_offer`, `release_unsent_offer`, `adopt_active_candidate`, `reconcile_candidate` | never-retried mutations, claim-fenced; the return of an unsent reservation is the exception | none, except the return of an unsent reservation, which the deferred-release loop runs again | Each is one state transition of the live claim's row (`pending` to `offer_reserved`, `offer_reserved` to `offered`, `offer_reserved` back to `pending` after a `submitblock` that never established its connection (#522), that the node answered from its warmup (#526) or that it refused with one of its two exact pre-dispatch HTTP 503 replies, or after an attempt that failed before its `submitblock` request could leave, `pending` to `reconciliation`, an offered state to `reconciliation`) and is rejected once the claim is lost or the row has moved on. A reported error from `reserve_offer`, or one that may follow the send, leaves the reservation in place: the next claim, on any frontend, treats the row as delivery unknown and never calls `submitblock` for it. An attempt that ends after `reserve_offer` returned but before the request could leave (the renewal before the send failed, the heartbeat or a shutdown dropped it, or the write returning a refused call failed) knows nothing was sent: its failed-attempt release returns the row to `pending` with `release_unsent_offer`, or `release_unmade_offer` when it is due at once (the carry gate, or the frontend shutting down), under the same fences (the token, `offer_reserved`, no `offered_at_ms`, no `offer_outcome`), retried by the deferred-release loop until the database answers or the lease ends; a graceful shutdown leaves an attempt's own write of that return to finish within its 20 s budget instead of cutting it, so no second write waits for its row lock. When that write's fence misses while this claim still holds the row in another state (a failover lost the reservation's commit), the ordinary release frees the claim instead. A row another claim has taken is left alone. A reservation whose COMMIT reply was lost (it reports an error before the attempt knows it holds one), a crash, an aborted or panicked submit-loop task, or a return that never got through before the lease ended or by the shutdown's last try still leaves the reservation, recovered as unknown; the last case logs the ERROR `ALERT: the reservation of a found block whose submitblock call the node never ran could not be returned to pending …` (see "An unsent reservation that could not be returned"). | `offer_lifecycle::every_unfinished_state_is_claimable_retained_and_reserved_only_once`, `candidate_lease_tests::token_loss_between_heartbeats_is_fenced_immediately_before_submitblock`, `candidate_lease_tests::crash_after_offer_before_landing_recovers_on_another_frontend_without_a_second_offer`, `candidate_lease_tests::offer_not_sent_tests::*` (#522, #526, the pre-dispatch 503 in `offer_not_dispatched_tests`, the failed attempt's return, the shutdown leaving the attempt's own return to finish, and the `ALERT` for one that could not be returned, in `offer_unsent_release_tests`), `candidate_lease_tests::claim_release_tests::*`, `offer_not_executed_tests` (#526), `rpc_not_sent`, `live_regtest::node_outage_tests::node_killed_before_submitblock_lands_the_block_once_after_restart`, `live_regtest::node_outage_tests::node_restarted_into_warmup_before_submitblock_lands_the_block_once` (#526), `live_regtest::lost_reply_tests::lost_submitblock_reply_owner_killed_survivor_lands_the_block_once` (#474: the owning frontend killed with the node's acceptance unheard) |
 | CTV attempt journal: `finish_fanout` | never-retried mutation; one journal row per authorized claim | none | Every recorded attempt, `failed` included, releases the claim and schedules `next_broadcast_attempt_at` (10 s per attempt, at most 3600 s). A fresh `claim_fanout` after that time is the next attempt and its own journal row; the old token stays rejected. | dynamic: `fanout_journal_timeout_executes_once`, `broadcast_retry_requires_new_claim` |
 | Claims: `claim_candidate`, `claim_fanout`, `renew_candidate_claim`, `renew_fanout_claim` | public reinvocation | none | One token per block hash or fanout. Distinct hashes have independent leases. Candidate terminal dispositions acquire the shared `SETTLEMENT_LOCK`, then `ORDER_LOCK`. The cited test verifies that a disposition does not touch a sibling candidate's locked outbox row; it does not establish concurrent execution of dispositions. | dynamic: `distinct_hashes_hold_independent_claims` |
 | Landing: `land_candidate`, `land_candidate_at_revision` | dependency reread, idempotent for an identical audit | none | Re-invocation re-reads the stored audit digest and header bits and accepts only an identical audit. A superseded payout revision is a reported error with no block, audit, payout, carry or fanout row written; recovery at a proven newer revision is an explicit call. | dynamic: `superseded_landing_reports_failure`; existing `ledger_postgres::active_candidate_can_land_at_proven_new_chain_revision` |

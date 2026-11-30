@@ -32,7 +32,9 @@
 //! empty offer record, and is retried, deferred and attempted at shutdown
 //! exactly like the ordinary release. A release that keeps the reservation
 //! would make every later claim settle the block as delivery unknown and
-//! never offer it, although the holder knows the call never ran.
+//! never offer it, although the holder knows the call never ran; when this
+//! one finally fails, that loss is logged as an `ALERT`
+//! ([`unsent_reservation_lost`]).
 use super::*;
 
 /// How often a deferred release is retried, at most: once a second, or at
@@ -64,11 +66,13 @@ impl LeaseHorizon {
 /// sent, and what its release then records. The offer sets it once the
 /// reservation has committed, clears it synchronously immediately before the
 /// `submitblock` request can leave this process
-/// (`Coordinator::submit_block`), and sets it again once the node's answer
-/// proves the call did not run (`offer_not_executed`), before it writes the
-/// row back to `pending`. It lives in the [`Attempt`], outside the work's
-/// future, so it survives that future being dropped by the heartbeat or by a
-/// shutdown, and the work can no longer change it once it is gone.
+/// (`Coordinator::submit_block`), and sets it again, as returning, once the
+/// node's answer proves the call did not run (`offer_not_executed`) or the
+/// carry gate withdrew the block, as it writes the row back to `pending`
+/// itself ([`UnsentOffer::returning`]). It lives in the [`Attempt`], outside
+/// the work's future, so it survives that future being dropped by the
+/// heartbeat or by a shutdown, and the work can no longer change it once it
+/// is gone.
 #[derive(Default)]
 pub(super) struct UnsentOffer(std::sync::Mutex<Option<Unsent>>);
 
@@ -79,6 +83,9 @@ struct Unsent {
     /// The returned row is due again at once rather than after the pending
     /// backoff, as for a reservation the carry gate withdrew.
     due_now: bool,
+    /// The attempt itself is writing the row back to `pending`
+    /// ([`UnsentOffer::returning`]).
+    returning: bool,
 }
 
 impl UnsentOffer {
@@ -86,7 +93,26 @@ impl UnsentOffer {
     /// `why` says so in the reason the release records, and `due_now` makes
     /// the returned row due at once.
     pub(super) fn hold(&self, why: String, due_now: bool) {
-        *self.0.lock().unwrap() = Some(Unsent { why, due_now });
+        *self.0.lock().unwrap() = Some(Unsent {
+            why,
+            due_now,
+            returning: false,
+        });
+    }
+
+    /// [`UnsentOffer::hold`], set immediately before the attempt's own write
+    /// returning the reservation to `pending`. The owner still returns it if
+    /// that write fails or is dropped, but the submit loop's shutdown leaves
+    /// the write to finish, within the stop budget, instead of cutting the
+    /// attempt: a dropped write's statement keeps running on the server with
+    /// the row lock it took, and the hand-back's same write would wait for
+    /// that lock.
+    pub(super) fn returning(&self, why: String, due_now: bool) {
+        *self.0.lock().unwrap() = Some(Unsent {
+            why,
+            due_now,
+            returning: true,
+        });
     }
 
     /// From here the request may leave: the reservation is no longer
@@ -101,8 +127,21 @@ impl UnsentOffer {
         *self.0.lock().unwrap() = None;
     }
 
+    /// Held, and not being returned by the attempt itself.
     fn is_held(&self) -> bool {
-        self.0.lock().unwrap().is_some()
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|unsent| !unsent.returning)
+    }
+
+    fn is_returning(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|unsent| unsent.returning)
     }
 
     fn take(&self) -> Option<Unsent> {
@@ -169,10 +208,17 @@ impl Attempt {
     }
 
     /// Whether the attempt holds an offer reservation that it has not sent
-    /// (the submit loop's shutdown cuts such an attempt in time for the
-    /// hand-back to return it).
+    /// and is not returning itself (the submit loop's shutdown cuts such an
+    /// attempt in time for the hand-back to return it).
     pub(super) fn holds_unsent_offer(&self) -> bool {
         self.unsent.is_held()
+    }
+
+    /// Whether the attempt is writing its unsent reservation back to
+    /// `pending` itself (the submit loop's shutdown leaves that write to
+    /// finish within the stop budget; see [`UnsentOffer::returning`]).
+    pub(super) fn returns_unsent_offer(&self) -> bool {
+        self.unsent.is_returning()
     }
 
     /// The attempt's run failed with `error`. When it held an offer
@@ -180,7 +226,7 @@ impl Attempt {
     pub(super) fn failed(self, error: anyhow::Error) -> Box<FailedAttempt> {
         let block = &self.claim.candidate.block_hash;
         let (reason, release) = match self.unsent.take() {
-            Some(Unsent { why, due_now }) => {
+            Some(Unsent { why, due_now, .. }) => {
                 tracing::warn!(%error,%block,"the attempt failed holding an offer reservation the node never ran; returning the reservation to pending");
                 (unsent_reason(&why, &error), Release::Unsent { due_now })
             }
@@ -206,16 +252,21 @@ impl Attempt {
     /// left alone. A failed release falls back to the expiry.
     ///
     /// Dropped while it held an offer reservation the node never ran (a
-    /// shutdown that stopped waiting for the offer section before the send),
-    /// the attempt returns the reservation to `pending` instead, due at once,
-    /// in the same one bounded try ([`return_unsent_reservation`]).
+    /// shutdown that stopped waiting for the offer section before the send,
+    /// or one whose stop budget ended during the attempt's own return), the
+    /// attempt returns the reservation to `pending` instead, due at once, in
+    /// the same one bounded try ([`return_unsent_reservation`]); if that
+    /// fails, the loss is logged as [`unsent_reservation_lost`]. With no
+    /// budget left, nothing is started: a write cut off at once would only
+    /// leave its statement running on the server.
     pub(super) async fn hand_back_at_shutdown(self, ledger: &Ledger, budget: Duration) {
         let block = &self.claim.candidate.block_hash;
+        let unsent = self.unsent.take();
         let release = async {
-            match self.unsent.take() {
+            match &unsent {
                 Some(Unsent { why, .. }) => {
                     tracing::warn!(%block,"the shutdown stopped an attempt holding an offer reservation the node never ran; returning the reservation to pending");
-                    let reason = unsent_reason(&why, &anyhow::anyhow!("stopped at shutdown"));
+                    let reason = unsent_reason(why, &anyhow::anyhow!("stopped at shutdown"));
                     return_unsent_reservation(ledger, &self.claim, &reason, true).await
                 }
                 None => {
@@ -225,12 +276,29 @@ impl Attempt {
                 }
             }
         };
-        match tokio::time::timeout(budget, release).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(release)) => {
+        let released = if budget.is_zero() {
+            None
+        } else {
+            tokio::time::timeout(budget, release).await.ok()
+        };
+        match (released, unsent.is_some()) {
+            (Some(Ok(_)), _) => {}
+            (Some(Err(release)), true) => unsent_reservation_lost(
+                block,
+                format_args!("its return at shutdown failed: {release:#}"),
+            ),
+            (Some(Err(release)), false) => {
                 tracing::warn!(%release,%block,"candidate claim release at shutdown failed; the claim waits for its expiry")
             }
-            Err(_) => {
+            (None, true) if budget.is_zero() => unsent_reservation_lost(
+                block,
+                format_args!("no stop budget was left to return it at shutdown"),
+            ),
+            (None, true) => unsent_reservation_lost(
+                block,
+                format_args!("its return at shutdown timed out after {budget:?}"),
+            ),
+            (None, false) => {
                 tracing::warn!(%block,"candidate claim release at shutdown timed out; the claim waits for its expiry")
             }
         }
@@ -240,6 +308,11 @@ impl Attempt {
 impl FailedAttempt {
     fn block(&self) -> &str {
         &self.claim.candidate.block_hash
+    }
+
+    /// The release returns an offer reservation the node never ran.
+    fn unsent(&self) -> bool {
+        matches!(self.release, Release::Unsent { .. })
     }
 
     fn lease_remaining_ms(&self) -> u128 {
@@ -321,6 +394,21 @@ impl FailedAttempt {
             }
         }
     }
+}
+
+/// The final failure to return an offer reservation the node never ran: the
+/// hand-back at shutdown failed or timed out, or a deferred release ended
+/// with its lease or failed at shutdown. Nothing else will return it, so the
+/// next claim, on any frontend, settles the block as delivery unknown and
+/// never offers it. Logged as an `ALERT` with the block hash, the same line
+/// on every path; `failure` says which. An ordinary claim release that fails
+/// the same way keeps its WARN.
+fn unsent_reservation_lost(block: &str, failure: std::fmt::Arguments<'_>) {
+    tracing::error!(
+        %block,
+        %failure,
+        "ALERT: the reservation of a found block whose submitblock call the node never ran could not be returned to pending; the block will be settled as delivery unknown and not offered again unless an operator recovers it"
+    );
 }
 
 /// The `last_error` of an unsent reservation returned by its owner after the
@@ -450,7 +538,12 @@ impl Unreleased {
         let now = tokio::time::Instant::now();
         self.deferred.retain(|deferred| {
             let live = now < deferred.failed.lease_end;
-            if !live {
+            if !live && deferred.failed.unsent() {
+                unsent_reservation_lost(
+                    deferred.failed.block(),
+                    format_args!("its deferred return expired with the claim's lease"),
+                );
+            } else if !live {
                 tracing::warn!(
                     block = %deferred.failed.block(),
                     "deferred candidate claim release expired with its lease; the row is claimable again once the database's lease expires"
@@ -524,7 +617,16 @@ impl Unreleased {
         for deferred in self.deferred.drain(..) {
             let failed = deferred.failed;
             if tokio::time::Instant::now() >= failed.lease_end {
-                tracing::warn!(block = %failed.block(), "deferred candidate claim release expired with its lease at shutdown");
+                if failed.unsent() {
+                    unsent_reservation_lost(
+                        failed.block(),
+                        format_args!(
+                            "its deferred return expired with the claim's lease at shutdown"
+                        ),
+                    );
+                } else {
+                    tracing::warn!(block = %failed.block(), "deferred candidate claim release expired with its lease at shutdown");
+                }
                 continue;
             }
             match failed.try_release_at_shutdown(ledger, lease, stop_by).await {
@@ -535,6 +637,10 @@ impl Unreleased {
                 Ok(false) => tracing::warn!(
                     block = %failed.block(),
                     "deferred candidate claim release at shutdown found the claim no longer held"
+                ),
+                Err(error) if failed.unsent() => unsent_reservation_lost(
+                    failed.block(),
+                    format_args!("its deferred return failed at shutdown: {error:#}"),
                 ),
                 Err(error) => tracing::warn!(
                     %error,

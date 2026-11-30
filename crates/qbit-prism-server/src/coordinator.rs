@@ -3404,11 +3404,17 @@ impl Coordinator {
             }
         }
         // The reservation committed and nothing has been sent. Until the
-        // send clears this, an attempt that ends by any path returns the
-        // reservation to `pending` (`claim_release`). A reservation whose
-        // COMMIT reply was lost is an error above, before this is set: the
-        // row may still be `pending`, and it keeps the ordinary release (a
-        // committed one then recovers as unknown, as before).
+        // send clears this, an attempt that fails, or that its heartbeat or a
+        // graceful shutdown drops, has its owner return the reservation to
+        // `pending` (`claim_release`). Nothing returns it when the submit
+        // loop's task itself is aborted (`server.rs` aborts every task at
+        // once on a `FrontendStop`, and any still running once its 30 s
+        // shutdown join runs out) or panics: the owner goes with the task,
+        // and the row keeps its reservation and recovers as unknown, as
+        // after a crash. A reservation whose COMMIT reply was lost is an
+        // error above, before this is set: the row may still be `pending`,
+        // and it keeps the ordinary release (a committed one then recovers
+        // as unknown, as before).
         unsent.hold(
             format!(
                 "the attempt holding the reservation taken by {} stopped before its submitblock call was sent",
@@ -3472,9 +3478,10 @@ impl Coordinator {
                 crate::ledger::OFFER_NOT_SENT_REASON_PREFIX,
                 self.config.instance_id
             );
-            // If this write fails, the owner's release returns the row
-            // instead, still due at once and with this reason.
-            unsent.hold(
+            // If this write fails, or the heartbeat drops it, the owner's
+            // release returns the row instead, still due at once and with
+            // this reason; a shutdown leaves the write to finish.
+            unsent.returning(
                 format!(
                     "the carry gate moved, or this node's journal stopped claiming ownership, after this carry-paying block was reserved as current work by {}, and its reservation was not offered",
                     self.config.instance_id
@@ -3496,8 +3503,9 @@ impl Coordinator {
         // and stays unknown below.
         if let Some(not_run) = offer_not_executed(&result) {
             // Held again before the write: if it fails, or the heartbeat
-            // drops it, the owner's release returns the reservation instead.
-            unsent.hold(
+            // drops it, the owner's release returns the reservation instead;
+            // a shutdown leaves the write to finish.
+            unsent.returning(
                 format!(
                     "{not_run}; the reservation taken by {} was not offered",
                     self.config.instance_id
@@ -3977,7 +3985,11 @@ impl Coordinator {
                                     // is cut then, so the hand-back below has
                                     // that bound to return it to `pending`.
                                     // One that is sending or recording keeps
-                                    // the whole wait.
+                                    // the whole wait, and so does one that is
+                                    // returning its unsent reservation itself:
+                                    // cut, its write would run on in the
+                                    // server holding the row lock that the
+                                    // hand-back's same write then waits for.
                                     let cut_at = stop.checked_sub(lease.timeout).unwrap_or(stop);
                                     let unsent_at_cut = async {
                                         tokio::time::sleep_until(cut_at).await;
@@ -3998,10 +4010,32 @@ impl Coordinator {
                                             () = unsent_at_cut => None,
                                         }
                                     };
-                                    let finished = self
+                                    let mut finished = self
                                         .finish_offer_section(std::pin::pin!(driven), bound)
                                         .await
                                         .flatten();
+                                    // The section's bound can end inside the
+                                    // attempt's own return of its unsent
+                                    // reservation. That write is left to
+                                    // finish within the stop budget (once it
+                                    // is done, the attempt only returns); a
+                                    // failed one goes to the failed attempt's
+                                    // release below, and one still running at
+                                    // the stop is dropped then, leaving the
+                                    // hand-back no budget to start another.
+                                    if finished.is_none()
+                                        && attempt.returns_unsent_offer()
+                                        && tokio::time::Instant::now() < stop
+                                    {
+                                        tracing::warn!(
+                                            left_ms = stop
+                                                .saturating_duration_since(tokio::time::Instant::now())
+                                                .as_millis() as u64,
+                                            "shutdown leaves a found block's attempt to finish returning its unsent offer reservation to pending"
+                                        );
+                                        finished =
+                                            tokio::time::timeout_at(stop, running.as_mut()).await.ok();
+                                    }
                                     break (finished, true);
                                 }
                                 result = &mut running => break (Some(result), false),
