@@ -13,8 +13,8 @@ release as it will ship with them:
 - #940 (operator route errors carry a `code`, and a stopping frontend
   answers `frontend_stopping`);
 - #939 (#933, busy authorization refusals are counted and logged);
-- the pull request for #903 (`PrismBlockSubmissionHeld` carries a reading
-  through `PrismMetricsEndpointDown`'s dwell);
+- #941 (#903, `PrismBlockSubmissionHeld` carries a reading through
+  `PrismMetricsEndpointDown`'s dwell);
 - #899 (the release block's checks; the release process only).
 
 Release date: not yet set. Prepared on `3.x.x`; the tag `v3.1.2` goes on
@@ -23,7 +23,7 @@ its promotion into `main`, as 3.1.1's did.
 3.1.2 is a patch release of [3.1.1](release-notes-3.1.1.md): fixes, bounds
 and measurements, with no migration and no new setting. One default changes:
 `mining.authorize` is now bounded per session (#823). These notes describe
-every change merged into `3.x.x` after the `v3.1.1` tag up to `53f535ac`,
+every change merged into `3.x.x` after the `v3.1.1` tag up to `a4eb227a`,
 and the pull requests listed above. The dual writer stays off by default:
 with `PRISM_DUAL_WRITER` unset, a frontend runs as one writer, as in 3.1.1.
 
@@ -524,8 +524,10 @@ No other manifest, lockfile or vendored source changed since `v3.1.1`.
   work; the `run-full-ci` label runs everything), #845 (the lint job runs
   both generators' `--check`), #866 (the PostgreSQL service image is pinned
   to 16.15, matching the PostgreSQL client tools CI uses), #836's vendored
-  sqlx-core check, #920 (the sqlx-core pool regression test) and #928
-  (CI's Linux build, test and lint jobs run on self-hosted runners).
+  sqlx-core check, #920 (the sqlx-core pool regression test), #928
+  (CI's Linux build, test and lint jobs run on self-hosted runners) and
+  #931 (an interrupted HA qualification run always records the interruption
+  and still stops its child).
 - **Release process and repository rules:** #831, #838 and #875 (`main` is
   a parent of `3.x.x`, the rulesets, and the `signed-landing` check a pull
   request into `3.x.x` must pass); #832 (#825, item 3: the release guide's
@@ -639,16 +641,23 @@ evaluation errors with OK:
 | PrismPayoutRevisionListenerDown | `qbit-prism-revision-listener-down` | a frontend's `qbit_prism_payout_revision_listener_up` has read 0 for 10 minutes while it had an authorized miner in the last 15 minutes; a frontend's last reading is carried for 4 minutes after its last successful scrape (#843, #869) |
 | PrismShareAppendAdmissionWaitHigh | `qbit-prism-share-append-admission-wait` | a frontend's append-slot wait p99 over five minutes is above 1 s, from at least 100 admissions, for 10 minutes; its snapshot gate keeps the last readings for one minute (#844, #907) |
 
-One existing rule changes: #903 gives
-`PrismBlockSubmissionHeld`, which pages, the carry #869 gave the listener
-rule. Its two windows grow from 2 to 4 minutes, `PrismMetricsEndpointDown`'s
-3-minute dwell plus one evaluation interval, so a frontend holding block
-submission whose scrapes stop keeps paging until `PrismMetricsEndpointDown`
-fires for it, where for up to a minute neither covered it. A stale reading is
-carried 2 minutes longer. Its UID, dwell and page label are unchanged, and
-3.1.1 exports the gauge it reads, so its new form can be re-vendored before
-or after the binaries. No other rule's UID, expression or gate changed, and
-none was removed. `PrismAcceptedRevisionWorkTrackingUnknown`'s description
+One existing rule changes: #941 (#903) gives `PrismBlockSubmissionHeld`,
+which pages, a carry like the one #869 gave the listener rule. Its two
+windows grow from 2 minutes to 4 minutes 30 seconds:
+`PrismMetricsEndpointDown`'s 3-minute dwell, one 1-minute standard
+evaluation interval, and one 30-second paging interval, since this rule is
+evaluated in the paging group on that group's own schedule. So a frontend
+holding block submission whose scrapes stop keeps paging until
+`PrismMetricsEndpointDown` fires for it, where before neither covered it for
+a while. That holds while the scrape interval, its timeout and any lag add
+up to at most 40 s (25 s at a 15-second scrape interval and Prometheus's
+default 10-second timeout). The cost: a stale held reading, or a held target
+removed from Prometheus, pages up to two and a half minutes longer, and a
+page that resolves while `PrismMetricsEndpointDown` fires does not mean the
+hold was cleared. Its UID, 1-minute dwell and page label are unchanged. It
+reads only metrics 3.1.1 already exports, so it can be re-vendored before or
+after the 3.1.2 binaries, alone or with the other rules. No other rule's
+UID, expression or gate changed, and none was removed. `PrismAcceptedRevisionWorkTrackingUnknown`'s description
 changed (#848).
 
 Re-vendor the rules (for qbit-tools, its next re-vendor of the native rules)
@@ -914,7 +923,7 @@ changes.
 - #829's missing measurements by #835 and #850, and #844 by #850;
 - #856 by #863, #857 by #867, #858 by #862, #861 by #864, and
   `/audit/latest` from #859 by #865;
-- #869 by #896, #872 by #905, and #903;
+- #869 by #896, #872 by #905, and #903 by #941;
 - the coordinator's CPU spin in the sqlx-core pool by #917;
 - #814 by #848.
 
