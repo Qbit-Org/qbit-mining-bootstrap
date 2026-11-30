@@ -282,7 +282,8 @@ async fn a_run_that_panics_leaves_nothing_in_flight() {
 }
 
 /// A stopping frontend abandons its run in flight, answers its waiters at
-/// once, and starts no run after.
+/// once, and starts no run after, with the code `frontend_stopping` both
+/// times.
 #[tokio::test]
 async fn a_stop_abandons_the_run_in_flight_and_starts_none() {
     let (stop, stopping) = watch::channel(false);
@@ -304,9 +305,11 @@ async fn a_stop_abandons_the_run_in_flight_and_starts_none() {
     stop.send_replace(true);
     let error = request.await.unwrap().unwrap_err();
     assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error.code, "frontend_stopping");
     assert!(error.message.contains("stopped"), "{}", error.message);
     assert!(dropped.load(SeqCst));
     assert!(!running(&evidence));
     let refused = evidence.answer_with(unstarted).await.unwrap_err();
+    assert_eq!(refused.code, "frontend_stopping");
     assert!(refused.message.contains("stopping"), "{}", refused.message);
 }

@@ -54,6 +54,7 @@ fn finished(number: u64, outcome: Result<Value, String>) -> Arc<Run> {
         started: now - Duration::from_secs(10),
         ended: now,
         outcome,
+        stopped: false,
     })
 }
 
@@ -220,6 +221,45 @@ async fn a_failed_run_answers_why_for_as_long_as_it_ran() {
     assert_eq!(runs.load(SeqCst), 1);
 }
 
+/// A run that failed before the frontend began to stop keeps its own code,
+/// `integrity_report_unavailable`, for as long as its failure is served, and
+/// says the frontend starts no other run; after that a stopping frontend
+/// answers `frontend_stopping`.
+#[tokio::test(start_paused = true)]
+async fn a_failure_before_a_stop_keeps_its_code() {
+    let (stop, stopping) = watch::channel(false);
+    let reports = Arc::new(reports(300, 60).stopping_on(stopping));
+    let error = reports
+        .answer_request_with(|_| async {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            Err(anyhow::Error::from(sqlx::Error::PoolTimedOut).context(Step::Connection))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "integrity_report_unavailable");
+    stop.send_replace(true);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let reused = reports.answer_request_with(unstarted).await.unwrap_err();
+    assert_eq!(reused.code, "integrity_report_unavailable");
+    assert!(
+        reused.message.starts_with(
+            "the carry-forward integrity report run failed at its connection: no free ledger connection after 20.0 s of its 300 s; "
+        ) && reused
+            .message
+            .ends_with("; the frontend is stopping and starts no other run"),
+        "{}",
+        reused.message
+    );
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let refused = reports.answer_request_with(unstarted).await.unwrap_err();
+    assert_eq!(refused.code, "frontend_stopping");
+    assert!(
+        refused.message.starts_with("the frontend is stopping"),
+        "{}",
+        refused.message
+    );
+}
+
 /// EP-STATE: an earlier run's outcome that is published after a later run's
 /// leaves the later one served, good or failed; a later outcome replaces an
 /// earlier one, a failure replacing a report included.
@@ -301,7 +341,8 @@ async fn a_run_that_panics_leaves_nothing_in_flight() {
 
 /// A stopping frontend abandons its run in flight: the run's future, and so
 /// its connection, is dropped at once, the waiting request answers that the
-/// frontend stopped, and nothing is left in flight. It starts no run after.
+/// frontend stopped, with the code `frontend_stopping`, and nothing is left in
+/// flight. It starts no run after, and says so with the same code.
 #[tokio::test]
 async fn a_stop_abandons_the_run_in_flight_and_starts_none() {
     let (stop, stopping) = watch::channel(false);
@@ -326,7 +367,7 @@ async fn a_stop_abandons_the_run_in_flight_and_starts_none() {
         .unwrap()
         .unwrap()
         .unwrap_err();
-    assert_eq!(error.code, "integrity_report_unavailable");
+    assert_eq!(error.code, "frontend_stopping");
     assert!(
         error
             .message
@@ -345,11 +386,12 @@ async fn a_stop_abandons_the_run_in_flight_and_starts_none() {
     // The abandoned run's failure, while it is reused, and after that the
     // refusal to start one: either way no run starts.
     let refused = reports.answer_request_with(unstarted).await.unwrap_err();
-    assert_eq!(refused.code, "integrity_report_unavailable");
+    assert_eq!(refused.code, "frontend_stopping");
     // Longer than the abandoned run took, so its failure is no longer reused.
     let run = reports.lock().latest.clone().unwrap();
     tokio::time::sleep(run.ended - run.started + Duration::from_millis(10)).await;
     let refused = reports.answer_request_with(unstarted).await.unwrap_err();
+    assert_eq!(refused.code, "frontend_stopping");
     assert!(
         refused.message.starts_with("the frontend is stopping"),
         "{}",
