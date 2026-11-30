@@ -194,9 +194,10 @@ session that has waited five seconds, behind another session's validation of
 its address and then for one of the four, is refused with
 `backend-rpc-unavailable` and may retry. Each such refusal counts in
 `qbit_prism_stratum_connection_refusals_total{reason="payout_validation_busy"}`
-and in a WARN, `mining.authorize refused as busy`, logged at most once per
-10 s with the number refused since the previous line (#933). Neither the four
-slots nor the five seconds are configurable. `getblocktemplate`, `submitblock` and
+and in a WARN beginning `mining.authorize refused as busy`, logged at most
+once per 10 s, whose `refused` field counts the refusals since the previous
+such line (#933). Neither the four slots nor the five seconds are
+configurable. `getblocktemplate`, `submitblock` and
 other sessions' share submission never wait on that bound. A session handles
 its requests in order, so shares it sends while its own `mining.authorize`
 waits are answered after it. When the cache is full, entries older than the

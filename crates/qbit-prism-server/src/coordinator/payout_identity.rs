@@ -16,7 +16,8 @@
 //! [`BUSY_REPORT_INTERVAL`], as the Stratum listener reports failed accepts.
 use super::*;
 use crate::metrics::ConnectionRefusalReason;
-use std::sync::{Mutex as StdMutex, Weak};
+use std::sync::{Mutex as StdMutex, MutexGuard, Weak};
+use tracing::instrument::WithSubscriber;
 
 /// Address validations one frontend runs at once for authorization. The
 /// node answers one in about a millisecond, so this still validates
@@ -32,6 +33,9 @@ pub(super) const CACHE_CAPACITY: usize = 4096;
 /// At most one log line about busy refusals per interval, the Stratum
 /// listener's interval for failed accepts (`listen::Acceptor`).
 pub(super) const BUSY_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+/// The busy-refusal log line, one text for every line so they can be found
+/// and summed together.
+pub(super) const BUSY_LINE: &str = "mining.authorize refused as busy: payout address validation could not start within the wait; refused counts the refusals since the previous line";
 
 /// What an address resolved to: the payout address recorded for its shares
 /// (the configured fallback's, for an address the node definitively refused)
@@ -45,36 +49,77 @@ pub(super) struct PayoutIdentity {
 pub(super) struct PayoutIdentities {
     cache: StdMutex<HashMap<String, (PayoutIdentity, Instant)>>,
     flights: StdMutex<HashMap<String, Weak<Mutex<()>>>>,
-    /// The validation slots; the coordinator's tests read their free permits.
-    pub(super) validations: Semaphore,
-    busy: StdMutex<BusyReport>,
+    validations: Semaphore,
+    busy: Arc<StdMutex<BusyReport>>,
 }
 
 /// The log's account of busy refusals: at most one line per
-/// [`BUSY_REPORT_INTERVAL`], a WARN at a refusal or, for refusals no line has
-/// reported yet, at the next validation that takes a slot. Each line counts
-/// the refusals since the previous one, its own included, so the lines add up
-/// to every refusal.
+/// [`BUSY_REPORT_INTERVAL`], each counting the refusals since the previous
+/// line, its own included, so the lines add up to every refusal. A refusal
+/// writes the line when one is due; otherwise a flush writes it once the
+/// interval has passed. The listener's failed accepts wait for its next
+/// accept instead, but no later authorization is certain to come, and a
+/// slot taken meanwhile does not mean the storm is over.
 #[derive(Debug, Default)]
 pub(super) struct BusyReport {
     /// When the last line was logged.
     reported_at: Option<tokio::time::Instant>,
     /// Refusals no line has reported yet.
     unreported: u64,
+    /// Whether a flush is waiting to report them.
+    flushing: bool,
+}
+
+/// What a refusal asks of the log.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum BusyLine {
+    /// Write a line now for this many refusals, this one included.
+    Now(u64),
+    /// Not due: start the flush that reports this refusal.
+    Flush,
+    /// Not due, and a flush already waits to report it.
+    Pending,
+}
+
+/// What a flush does next.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum BusyFlush {
+    /// Write a line for this many refusals; the flush ends.
+    Line(u64),
+    /// Nothing left to report; the flush ends.
+    Done,
+    /// Wait until a line is due.
+    Until(tokio::time::Instant),
 }
 
 impl BusyReport {
-    /// One refusal at `now`: the count a line reports now, this refusal
-    /// included, if one is due.
-    pub fn refused(&mut self, now: tokio::time::Instant) -> Option<u64> {
+    /// One refusal at `now`.
+    pub fn refused(&mut self, now: tokio::time::Instant) -> BusyLine {
         self.unreported += 1;
-        self.due(now).then(|| self.reported(now))
+        if self.due(now) {
+            BusyLine::Now(self.reported(now))
+        } else if std::mem::replace(&mut self.flushing, true) {
+            BusyLine::Pending
+        } else {
+            BusyLine::Flush
+        }
     }
 
-    /// A validation took a slot at `now`: the refusals no line has reported
-    /// yet, if there are any and a line is due.
-    pub fn admitted(&mut self, now: tokio::time::Instant) -> Option<u64> {
-        (self.unreported > 0 && self.due(now)).then(|| self.reported(now))
+    /// The flush's next step at `now`. It ends only when nothing is left
+    /// unreported, so every refusal is reported at most one interval after
+    /// the line before it.
+    pub fn flush(&mut self, now: tokio::time::Instant) -> BusyFlush {
+        if self.unreported == 0 {
+            self.flushing = false;
+            return BusyFlush::Done;
+        }
+        match self.reported_at.map(|at| at + BUSY_REPORT_INTERVAL) {
+            Some(due) if now < due => BusyFlush::Until(due),
+            _ => {
+                self.flushing = false;
+                BusyFlush::Line(self.reported(now))
+            }
+        }
     }
 
     fn due(&self, now: tokio::time::Instant) -> bool {
@@ -88,18 +133,27 @@ impl BusyReport {
     }
 }
 
+fn busy_report(report: &StdMutex<BusyReport>) -> MutexGuard<'_, BusyReport> {
+    report.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn log_busy(refused: u64) {
+    tracing::warn!(
+        refused,
+        validation_slots = MAX_CONCURRENT_VALIDATIONS,
+        wait_seconds = VALIDATION_WAIT.as_secs(),
+        "{BUSY_LINE}"
+    );
+}
+
 impl PayoutIdentities {
     pub fn new() -> Self {
         Self {
             cache: StdMutex::new(HashMap::new()),
             flights: StdMutex::new(HashMap::new()),
             validations: Semaphore::new(MAX_CONCURRENT_VALIDATIONS),
-            busy: StdMutex::new(BusyReport::default()),
+            busy: Arc::new(StdMutex::new(BusyReport::default())),
         }
-    }
-
-    fn busy_report(&self) -> std::sync::MutexGuard<'_, BusyReport> {
-        self.busy.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn cached(&self, address: &str) -> Option<PayoutIdentity> {
@@ -160,18 +214,16 @@ impl PayoutIdentities {
         deadline: tokio::time::Instant,
     ) -> Option<tokio::sync::SemaphorePermit<'_>> {
         // The semaphore is never closed; a wait that runs out is retryable.
-        let slot = tokio::time::timeout_at(deadline, self.validations.acquire())
+        tokio::time::timeout_at(deadline, self.validations.acquire())
             .await
             .ok()?
-            .ok()?;
-        let unreported = self.busy_report().admitted(tokio::time::Instant::now());
-        if let Some(refused) = unreported {
-            tracing::warn!(
-                refused,
-                "mining.authorize refusals as busy since the previous line: payout address validations are taking slots again"
-            );
-        }
-        Some(slot)
+            .ok()
+    }
+
+    /// The validation slots free now.
+    #[cfg(test)]
+    pub fn free_slots(&self) -> usize {
+        self.validations.available_permits()
     }
 
     /// Refuse an authorization that waited out [`VALIDATION_WAIT`], behind
@@ -180,20 +232,33 @@ impl PayoutIdentities {
     /// count and the answer are one event; the session answers it unchanged.
     pub fn refuse(&self, metrics: &Metrics) -> StratumError {
         metrics.record_connection_refusal(ConnectionRefusalReason::PayoutValidationBusy);
-        let due = self.busy_report().refused(tokio::time::Instant::now());
-        if let Some(refused) = due {
-            tracing::warn!(
-                refused,
-                validation_slots = MAX_CONCURRENT_VALIDATIONS,
-                wait_seconds = VALIDATION_WAIT.as_secs(),
-                "mining.authorize refused as busy: its payout address validation could not start within the wait; refused counts the refusals since the previous line, this one included"
-            );
+        let line = busy_report(&self.busy).refused(tokio::time::Instant::now());
+        match line {
+            BusyLine::Now(refused) => log_busy(refused),
+            BusyLine::Flush => {
+                let report = self.busy.clone();
+                tokio::spawn(
+                    async move {
+                        loop {
+                            let step = busy_report(&report).flush(tokio::time::Instant::now());
+                            match step {
+                                BusyFlush::Line(refused) => return log_busy(refused),
+                                BusyFlush::Done => return,
+                                BusyFlush::Until(due) => tokio::time::sleep_until(due).await,
+                            }
+                        }
+                    }
+                    .with_current_subscriber(),
+                );
+            }
+            BusyLine::Pending => {}
         }
         busy()
     }
 }
 
-/// The answer to an authorization that waited [`VALIDATION_WAIT`].
-pub(super) fn busy() -> StratumError {
+/// The answer to an authorization that waited [`VALIDATION_WAIT`]; only
+/// [`PayoutIdentities::refuse`] gives it.
+fn busy() -> StratumError {
     StratumError::backend("payout address validation is busy; retry")
 }

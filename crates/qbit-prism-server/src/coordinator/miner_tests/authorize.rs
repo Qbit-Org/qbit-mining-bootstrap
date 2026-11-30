@@ -4,7 +4,9 @@
 //! one bound. #933: a session refused by that bound is counted and logged.
 use super::*;
 use crate::metrics::ConnectionRefusalReason;
-use payout_identity::{BusyReport, BUSY_REPORT_INTERVAL, MAX_CONCURRENT_VALIDATIONS};
+use payout_identity::{
+    BusyFlush, BusyLine, BusyReport, BUSY_LINE, BUSY_REPORT_INTERVAL, MAX_CONCURRENT_VALIDATIONS,
+};
 use tracing::instrument::WithSubscriber;
 
 fn validations(f: &Fixture) -> usize {
@@ -290,6 +292,47 @@ async fn a_refused_address_resolves_to_the_fallback_in_the_same_slot() {
     assert_eq!(refusals(&f), only_busy(0.));
 }
 
+#[test]
+fn a_full_cache_drops_fallback_entries_before_addresses() {
+    let identities = payout_identity::PayoutIdentities::new();
+    let identity = |payout_address: &str| payout_identity::PayoutIdentity {
+        payout_address: payout_address.into(),
+        p2mr_program_hex: hash(0xcd),
+    };
+    identities.remember("qbkeep", identity("qbkeep"));
+    for index in 1..payout_identity::CACHE_CAPACITY {
+        identities.remember(&format!("junk{index}"), identity("qbfallback"));
+    }
+    identities.remember("qbnext", identity("qbnext"));
+    assert_eq!(identities.cached("qbkeep"), Some(identity("qbkeep")));
+    assert_eq!(identities.cached("qbnext"), Some(identity("qbnext")));
+    assert_eq!(identities.cached("junk1"), None);
+}
+
+#[test]
+fn a_full_cache_drops_expired_entries_before_fallback_entries() {
+    let identities = payout_identity::PayoutIdentities::new();
+    let identity = |payout_address: &str| payout_identity::PayoutIdentity {
+        payout_address: payout_address.into(),
+        p2mr_program_hex: hash(0xcd),
+    };
+    let start = Instant::now();
+    for index in 2..payout_identity::CACHE_CAPACITY {
+        let address = format!("qbold{index}");
+        identities.remember_at(&address, identity(&address), start);
+    }
+    // Past the TTL every address entry has expired, and two refused
+    // addresses then fill the cache with fallback entries.
+    let later = start + payout_identity::IDENTITY_TTL + Duration::from_secs(1);
+    identities.remember_at("junk0", identity("qbfallback"), later);
+    identities.remember_at("junk1", identity("qbfallback"), later);
+    identities.remember_at("qbnext", identity("qbnext"), later);
+    assert_eq!(identities.cached("junk0"), Some(identity("qbfallback")));
+    assert_eq!(identities.cached("junk1"), Some(identity("qbfallback")));
+    assert_eq!(identities.cached("qbnext"), Some(identity("qbnext")));
+    assert_eq!(identities.cached("qbold2"), None);
+}
+
 /// #933: an authorization refused by the bound, waiting for a slot or behind
 /// another session's validation of its address, counts once under
 /// `payout_validation_busy` and is answered exactly as before #933.
@@ -343,7 +386,7 @@ async fn a_validation_holds_its_slot_until_the_node_answers() {
         .await
         .expect("the first validation reached the node");
     // Its node call is unanswered and it holds the last slot.
-    assert_eq!(f.coordinator.identities.validations.available_permits(), 0);
+    assert_eq!(f.coordinator.identities.free_slots(), 0);
     assert!(f
         .coordinator
         .identities
@@ -366,10 +409,10 @@ async fn a_validation_holds_its_slot_until_the_node_answers() {
     assert_eq!(second.await.unwrap().unwrap().payout_address, "qbsecond");
     assert_eq!(validations(&f), 2);
     // Both returned their slot.
-    assert_eq!(f.coordinator.identities.validations.available_permits(), 1);
+    assert_eq!(f.coordinator.identities.free_slots(), 1);
     drop(slots);
     assert_eq!(
-        f.coordinator.identities.validations.available_permits(),
+        f.coordinator.identities.free_slots(),
         MAX_CONCURRENT_VALIDATIONS
     );
     assert_eq!(refusals(&f), only_busy(0.));
@@ -387,11 +430,11 @@ async fn a_refused_address_is_not_counted_as_busy() {
     assert_eq!(refusals(&f), only_busy(0.));
 }
 
-/// The refusal counts a busy-refusal log reported, one per line, in order.
+/// The refusal counts the busy-refusal lines reported, one per line, in order.
 fn busy_lines(log: &SharedLog) -> Vec<u64> {
     log.text()
         .lines()
-        .filter(|line| line.contains("mining.authorize refus"))
+        .filter(|line| line.contains(BUSY_LINE))
         .map(|line| {
             assert!(line.contains(" WARN "), "{line}");
             line.split_whitespace()
@@ -403,10 +446,11 @@ fn busy_lines(log: &SharedLog) -> Vec<u64> {
         .collect()
 }
 
-/// #933: a storm of busy refusals logs one WARN at the first, then at most
-/// one per `BUSY_REPORT_INTERVAL`, each counting the refusals since the
-/// previous line, and the refusals no line reported yet are reported once a
-/// validation takes a slot again: the lines add up to the counter.
+/// #933: a storm of busy refusals logs a line at the first, then at most one
+/// per `BUSY_REPORT_INTERVAL`, each counting the refusals since the previous
+/// line; the ones no line has reported yet are reported once the interval
+/// passes, with no later authorization needed, so the lines add up to the
+/// counter.
 #[tokio::test]
 async fn busy_refusals_in_a_burst_log_a_bounded_number_of_lines_that_add_up() {
     const WAVES: usize = 6;
@@ -440,27 +484,23 @@ async fn busy_refusals_in_a_burst_log_a_bounded_number_of_lines_that_add_up() {
     }
     let total = (WAVES * SESSIONS) as u64;
     assert_eq!(refusals(&f), only_busy(total as f64));
-    // A line at the first refusal (5 s), then at 15 and 25 s for the
-    // refusals since; the 99 since 25 s wait for the next line.
-    assert_eq!(busy_lines(&log), [1, 100, 100]);
+    let first = busy_lines(&log);
+    assert_eq!(first[0], 1, "the first refusal is logged at once");
+    assert!(first.iter().sum::<u64>() < total, "{first:?}");
 
-    // Slots free once the interval has passed: the next validation that
-    // takes one reports them.
-    tokio::time::advance(BUSY_REPORT_INTERVAL).await;
-    tokio::time::resume();
-    drop(slots);
-    let coordinator = f.coordinator.clone();
-    async move { coordinator.authorize("qbafter.rig").await }
-        .with_subscriber(dispatch.clone())
-        .await
-        .unwrap();
+    // Nothing else happens; the interval passes.
+    tokio::time::sleep(BUSY_REPORT_INTERVAL).await;
     let lines = busy_lines(&log);
-    assert_eq!(lines, [1, 100, 100, 99]);
-    assert_eq!(lines.iter().sum::<u64>(), total);
+    // 300 refusals from 5 to 30 s: one line at 5, 15, 25 and 35 s, whichever
+    // of a refusal and the flush reaches a due instant first writing it.
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines.iter().sum::<u64>(), total, "{lines:?}");
     assert!(
         !log.text().contains("qbwave"),
         "a busy-refusal line named a payout address"
     );
+    tokio::time::resume();
+    drop(slots);
 }
 
 #[test]
@@ -468,57 +508,29 @@ fn the_busy_report_logs_at_most_once_per_interval_and_drops_no_refusal() {
     let start = tokio::time::Instant::from_std(std::time::Instant::now());
     let at = |ms: u64| start + Duration::from_millis(ms);
     let mut report = BusyReport::default();
-    assert_eq!(report.admitted(at(0)), None, "nothing to report");
-    assert_eq!(report.refused(at(0)), Some(1), "the first refusal logs");
-    for ms in 1..1_000 {
-        assert_eq!(report.refused(at(ms)), None);
+    assert_eq!(report.flush(at(0)), BusyFlush::Done, "nothing to report");
+    assert_eq!(report.refused(at(0)), BusyLine::Now(1), "the first logs");
+    // The next one starts the flush; the others wait for it.
+    assert_eq!(report.refused(at(1)), BusyLine::Flush);
+    for ms in 2..1_000 {
+        assert_eq!(report.refused(at(ms)), BusyLine::Pending);
     }
-    assert_eq!(report.admitted(at(9_999)), None, "not due yet");
-    assert_eq!(report.admitted(at(10_000)), Some(999));
-    assert_eq!(report.admitted(at(30_000)), None, "nothing left");
-    // A refusal due on its own reports itself and what came before it.
-    assert_eq!(report.refused(at(30_001)), Some(1));
-    assert_eq!(report.refused(at(35_000)), None);
-    assert_eq!(report.refused(at(40_001)), Some(2));
-}
-
-#[test]
-fn a_full_cache_drops_fallback_entries_before_addresses() {
-    let identities = payout_identity::PayoutIdentities::new();
-    let identity = |payout_address: &str| payout_identity::PayoutIdentity {
-        payout_address: payout_address.into(),
-        p2mr_program_hex: hash(0xcd),
-    };
-    identities.remember("qbkeep", identity("qbkeep"));
-    for index in 1..payout_identity::CACHE_CAPACITY {
-        identities.remember(&format!("junk{index}"), identity("qbfallback"));
-    }
-    identities.remember("qbnext", identity("qbnext"));
-    assert_eq!(identities.cached("qbkeep"), Some(identity("qbkeep")));
-    assert_eq!(identities.cached("qbnext"), Some(identity("qbnext")));
-    assert_eq!(identities.cached("junk1"), None);
-}
-
-#[test]
-fn a_full_cache_drops_expired_entries_before_fallback_entries() {
-    let identities = payout_identity::PayoutIdentities::new();
-    let identity = |payout_address: &str| payout_identity::PayoutIdentity {
-        payout_address: payout_address.into(),
-        p2mr_program_hex: hash(0xcd),
-    };
-    let start = Instant::now();
-    for index in 2..payout_identity::CACHE_CAPACITY {
-        let address = format!("qbold{index}");
-        identities.remember_at(&address, identity(&address), start);
-    }
-    // Past the TTL every address entry has expired, and two refused
-    // addresses then fill the cache with fallback entries.
-    let later = start + payout_identity::IDENTITY_TTL + Duration::from_secs(1);
-    identities.remember_at("junk0", identity("qbfallback"), later);
-    identities.remember_at("junk1", identity("qbfallback"), later);
-    identities.remember_at("qbnext", identity("qbnext"), later);
-    assert_eq!(identities.cached("junk0"), Some(identity("qbfallback")));
-    assert_eq!(identities.cached("junk1"), Some(identity("qbfallback")));
-    assert_eq!(identities.cached("qbnext"), Some(identity("qbnext")));
-    assert_eq!(identities.cached("qbold2"), None);
+    assert_eq!(report.flush(at(1)), BusyFlush::Until(at(10_000)));
+    assert_eq!(report.flush(at(10_000)), BusyFlush::Line(999));
+    assert_eq!(report.flush(at(10_001)), BusyFlush::Done);
+    // A refusal due on its own writes the line for what came before it; the
+    // flush still waiting then finds nothing left.
+    assert_eq!(report.refused(at(10_500)), BusyLine::Flush);
+    assert_eq!(report.refused(at(15_000)), BusyLine::Pending);
+    assert_eq!(report.refused(at(20_000)), BusyLine::Now(3));
+    assert_eq!(report.flush(at(20_000)), BusyFlush::Done);
+    // Refusals after that line are the next flush's, an interval later.
+    assert_eq!(report.refused(at(21_000)), BusyLine::Flush);
+    assert_eq!(report.flush(at(21_000)), BusyFlush::Until(at(30_000)));
+    // A refusal at the flush's wake writes the line first; the flush then
+    // waits for the refusals after it, if any.
+    assert_eq!(report.refused(at(30_000)), BusyLine::Now(2));
+    assert_eq!(report.refused(at(30_001)), BusyLine::Pending);
+    assert_eq!(report.flush(at(30_001)), BusyFlush::Until(at(40_000)));
+    assert_eq!(report.flush(at(40_000)), BusyFlush::Line(1));
 }
