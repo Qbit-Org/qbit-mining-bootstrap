@@ -895,9 +895,9 @@ mod tests {
     }
 
     /// A manifest signed by one release has to verify under another, so the
-    /// key, the signature bytes and their acceptance are pinned to RFC 8032's
-    /// test vectors (section 7.1, TEST 1 and TEST 2) and do not move with the
-    /// ed25519-dalek version.
+    /// public key a seed gives and the signature bytes are pinned to RFC
+    /// 8032's test vectors (section 7.1, TEST 1 and TEST 2), which also have
+    /// to verify, and do not move with the ed25519-dalek version.
     #[test]
     fn signing_and_verification_match_the_rfc_8032_vectors() {
         let vectors: [(&str, &str, &[u8], &str); 2] = [
@@ -926,6 +926,31 @@ mod tests {
                 Err(BuilderError::SignatureVerificationFailed)
             ));
         }
+    }
+
+    /// A stored manifest that a build on ed25519-dalek 2.1.1 signed has to
+    /// verify here. This one is the signed coinbase manifest inside the audit
+    /// body at tests/fixtures/prism-legacy-v2-audit-body, made in October
+    /// 2026 while 2.1.1 was the pin. Its canonical bytes span several SHA-512
+    /// blocks, which the RFC vectors above do not.
+    #[test]
+    fn a_manifest_signed_on_ed25519_dalek_2_still_verifies() {
+        let body: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/prism-legacy-v2-audit-body/prism-audit-bundle-body-0000000000000000000000000000000000000000000000000000c8c8c8c8c8c8-65b11e1b7e2025472fad2e4cd6b555eaba5eab2a4903e17179ba792d58780a4b.json"
+        ))
+        .unwrap();
+        let mut signed: SignedPayoutManifest = serde_json::from_value(
+            body["bundle_without_shares"]["signed_coinbase_manifest"].clone(),
+        )
+        .unwrap();
+        assert!(canonical_manifest_bytes(&signed.manifest).unwrap().len() > 1024);
+        verify_signed_manifest(&signed).unwrap();
+
+        signed.manifest.block_height += 1;
+        assert!(matches!(
+            verify_signed_manifest(&signed),
+            Err(BuilderError::SignatureVerificationFailed)
+        ));
     }
 
     #[test]
