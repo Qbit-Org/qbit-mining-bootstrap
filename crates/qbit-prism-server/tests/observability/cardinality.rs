@@ -33,8 +33,9 @@ async fn every_http_family_and_closed_label_tuple_stays_bounded_under_varied_inp
     assert_eq!(startup_census.families.len(), 108);
     // 318 with #630's post-offer revision races (2 phases x 2 outcomes), 320
     // with #816's payout-revision listener gauge and counter, 328 with #856's
-    // eight difficulty-hint outcomes.
-    assert_eq!(startup_census.series.len(), 328);
+    // eight difficulty-hint outcomes, 329 with #933's payout_validation_busy
+    // connection refusal reason.
+    assert_eq!(startup_census.series.len(), 329);
     assert_eq!(sample(&startup, "qbit_prism_tip_poll_age_seconds"), -1.);
     assert_eq!(sample(&startup, "qbit_prism_node_peers"), -1.);
     assert_eq!(
@@ -194,8 +195,9 @@ async fn every_http_family_and_closed_label_tuple_stays_bounded_under_varied_inp
         // #630's post-offer revision races (4); 1004 with #816's
         // payout-revision listener gauge and counter; 1116 with #829's seven
         // share append stage histograms (16 each); 1124 with #856's eight
-        // difficulty-hint outcomes.
-        assert_eq!(populated.series.len(), 1124);
+        // difficulty-hint outcomes; 1125 with #933's payout_validation_busy
+        // connection refusal reason.
+        assert_eq!(populated.series.len(), 1125);
         assert_eq!(
             sample(&body, "qbit_prism_tip_poll_age_seconds"),
             if known { elapsed.as_secs_f64() } else { -1. }
