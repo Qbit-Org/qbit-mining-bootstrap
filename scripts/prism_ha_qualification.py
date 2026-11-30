@@ -10,9 +10,16 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 FRONTENDS = ("prism-coordinator", "prism-coordinator-2")
+# Set only by record_interruption while main runs `run`. Python runs that handler
+# in the main thread between bytecodes, so run() sees a whole update; it reads the
+# flag at fixed steps (before the start, between waits, after clean-up) instead
+# of being unwound wherever the signal lands.
+INTERRUPTION = {"requested": False}
+INTERRUPT_POLL_SECONDS = 0.2
 
 
 def fixture_environment():
@@ -115,6 +122,20 @@ def cleanup_owned(root, pg_bin):
     return {"remaining_clusters": entries, "owned_parent_removed": not root.exists()}
 
 
+def communicate_until_interrupted(process, timeout):
+    """communicate(), returning control within a poll interval of an interruption."""
+    deadline = time.monotonic() + timeout
+    while not INTERRUPTION["requested"]:
+        try:
+            return process.communicate(
+                timeout=max(0, min(INTERRUPT_POLL_SECONDS, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                raise
+    # Raised here, inside run's guarded wait, never from the signal handler.
+    raise KeyboardInterrupt
+
+
 def run(args):
     for binary in (args.example_bin, args.runtime_tests, args.ack_tests, args.pg_bin_dir / "pg_ctl"):
         if not binary.is_file() or not os.access(binary, os.X_OK):
@@ -153,24 +174,26 @@ def run(args):
     }
     try:
         (args.out / "resource-census.json").write_text(json.dumps(census, indent=2) + "\n")
-        process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, start_new_session=True)
-        census["process_pid"] = process.pid
-        (args.out / "resource-census.json").write_text(json.dumps(census, indent=2) + "\n")
-        try:
-            stdout, stderr = process.communicate(timeout=480)
-        except (subprocess.TimeoutExpired, KeyboardInterrupt):
-            # This process group was created by this invocation; never select by name.
-            os.killpg(process.pid, signal.SIGTERM)
+        # Interrupted before this check: start nothing. After it: the wait stops the child.
+        if not INTERRUPTION["requested"]:
+            process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       text=True, start_new_session=True)
+            census["process_pid"] = process.pid
+            (args.out / "resource-census.json").write_text(json.dumps(census, indent=2) + "\n")
             try:
-                stdout, stderr = process.communicate(timeout=30)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                stdout, stderr = process.communicate(timeout=10)
-            failure = "functional process exceeded deadline or was interrupted"
-        status = process.returncode
-        # Only fixture processes run with this cleared environment; no real DSNs.
-        (args.out / "functional-process.log").write_text(stdout + stderr)
+                stdout, stderr = communicate_until_interrupted(process, timeout=480)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                failure = "functional process exceeded deadline or was interrupted"
+                # This process group was created by this invocation; never select by name.
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    stdout, stderr = process.communicate(timeout=30)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    stdout, stderr = process.communicate(timeout=10)
+            status = process.returncode
+            # Only fixture processes run with this cleared environment; no real DSNs.
+            (args.out / "functional-process.log").write_text(stdout + stderr)
     finally:
         if process is not None and process.poll() is None:
             os.killpg(process.pid, signal.SIGTERM)
@@ -182,6 +205,7 @@ def run(args):
             status = process.returncode
         # Keep startup diagnostics before removing verified-stopped fixture data.
         # Every source is below this run's private parent, never a user database.
+        diagnostic_failure = None
         try:
             for log in root.glob("prism-load-*/*.log"):
                 if log.is_file() and not log.is_symlink() and not log.parent.is_symlink():
@@ -190,11 +214,16 @@ def run(args):
                     shutil.copyfile(log, saved)
         except Exception:
             diagnostic_failure = "could not retain owned PostgreSQL diagnostics"
-            failure = f"{failure}; {diagnostic_failure}" if failure else diagnostic_failure
         try:
             cleanup = cleanup_owned(root, args.pg_bin_dir)
         except Exception as error:
             cleanup = {"owned_parent_removed": False, "error": str(error), "retained_parent": str(root)}
+        # Read after clean-up so a signal at any earlier step is recorded; a set
+        # failure already names the interruption the wait acted on.
+        if INTERRUPTION["requested"] and failure is None:
+            failure = "wrapper was interrupted"
+        if diagnostic_failure:
+            failure = f"{failure}; {diagnostic_failure}" if failure else diagnostic_failure
         census.update(process_exit=status, cleanup=cleanup, failure=failure)
         (args.out / "resource-census.json").write_text(json.dumps(census, indent=2) + "\n")
     if status != 0 or failure or not cleanup["owned_parent_removed"]:
@@ -208,10 +237,17 @@ def run(args):
 
 
 def terminate_as_interrupt(_signum, _frame):
-    # Let run's existing interruption path stop only its own process group and
-    # verify its exact PG directories. A repeated TERM must not interrupt cleanup.
+    # render owns no resource of its own: unwind at once (subprocess.run stops
+    # its child). A repeated TERM is ignored.
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise KeyboardInterrupt
+
+
+def record_interruption(_signum, _frame):
+    # Never raise: an exception from here could land between Popen and the wait,
+    # or inside clean-up, and skip both the stop and the record. run() acts on
+    # the flag at its own steps; a repeated TERM or Ctrl-C only sets it again.
+    INTERRUPTION["requested"] = True
 
 
 def main():
@@ -222,11 +258,20 @@ def main():
     for option in ("example-bin", "runtime-tests", "ack-tests", "pg-bin-dir", "out"):
         functional.add_argument(f"--{option}", type=lambda p: Path(p).resolve(), required=True)
     args = parser.parse_args()
-    previous = signal.signal(signal.SIGTERM, terminate_as_interrupt)
+    if args.command == "run":
+        INTERRUPTION["requested"] = False
+        handlers = {signal.SIGTERM: record_interruption}
+        # Ctrl-C takes the same path, unless the caller started us ignoring it.
+        if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:
+            handlers[signal.SIGINT] = record_interruption
+    else:
+        handlers = {signal.SIGTERM: terminate_as_interrupt}
+    previous = {signum: signal.signal(signum, handler) for signum, handler in handlers.items()}
     try:
         print(json.dumps(render() if args.command == "render" else run(args), indent=2))
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 if __name__ == "__main__":

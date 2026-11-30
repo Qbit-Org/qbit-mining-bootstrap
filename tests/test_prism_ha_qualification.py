@@ -19,6 +19,85 @@ qualification = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(qualification)
 
 
+# Runs the wrapper's real entry point with one hook that sends the wrapper a real
+# signal at a chosen step, so each interleaving with start-up happens every time
+# instead of when a slow machine lines it up. It also records the started child.
+HOOKED_ENTRY_POINT = r'''
+import json, os, pathlib, runpy, signal, subprocess, sys
+
+script, step, signum, started = sys.argv[1], sys.argv[2], int(sys.argv[3]), pathlib.Path(sys.argv[4])
+sys.argv = [script] + sys.argv[5:]
+# Ctrl-C as from an interactive shell, whatever disposition the test process inherited.
+signal.signal(signal.SIGINT, signal.default_int_handler)
+real_popen, real_dumps = subprocess.Popen, json.dumps
+fired = []
+
+
+def interrupt(at):
+    if at == step and not fired:
+        fired.append(at)
+        os.kill(os.getpid(), signum)  # delivered to this process before kill() returns
+
+
+def popen(*args, **kwargs):
+    owned = kwargs.get("start_new_session", False)  # the functional child, not git or pg_ctl
+    if owned:
+        interrupt("before-fork")
+    process = real_popen(*args, **kwargs)
+    if owned:
+        started.write_text(str(process.pid))
+        interrupt("after-fork")
+    return process
+
+
+def dumps(value, *args, **kwargs):
+    text = real_dumps(value, *args, **kwargs)
+    if isinstance(value, dict) and value.get("cleanup", {}).get("state") == "not yet verified":
+        interrupt("census-before-start" if value["process_pid"] is None else "census-before-wait")
+    return text
+
+
+subprocess.Popen, json.dumps = popen, dumps
+runpy.run_path(script, run_name="__main__")
+'''
+
+
+def write_fixture_binary(path, finish=False, on_stop=0, on_status=0):
+    """One executable that serves as the functional example and as pg_ctl.
+
+    finish: the example passes at once instead of waiting to be stopped.
+    on_stop: signal the example sends the wrapper when the wrapper stops it.
+    on_status: signal `pg_ctl status` sends the wrapper during clean-up.
+    """
+    path.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, signal, sys, time\n"
+        f"FINISH, ON_STOP, ON_STATUS = {finish!r}, {int(on_stop)}, {int(on_status)}\n"
+        "if '--out' not in sys.argv:\n"
+        "    # pg_ctl -D <data> status: the fixture cluster has no server running.\n"
+        "    if ON_STATUS:\n"
+        "        os.kill(os.getppid(), ON_STATUS)\n"
+        "    sys.exit(3)\n"
+        "data = pathlib.Path(os.environ['TMPDIR']) / 'prism-load-fixture' / 'primary'\n"
+        "data.mkdir(parents=True)\n"
+        "(data / 'PG_VERSION').write_text('16')\n"
+        "out = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])\n"
+        "out.mkdir()\n"
+        "if FINISH:\n"
+        "    (out / 'ha-functional.json').write_text(json.dumps(\n"
+        "        {'result': 'passed', 'cleanup': {'complete': True}}))\n"
+        "    sys.exit(0)\n"
+        "def stop(signum, _frame):\n"
+        "    os.kill(os.getppid(), ON_STOP)\n"
+        "    signal.signal(signum, signal.SIG_DFL)\n"
+        "    os.kill(os.getpid(), signum)\n"
+        "if ON_STOP:\n"
+        "    signal.signal(signal.SIGTERM, stop)\n"
+        "(out / 'ready').touch()\n"
+        "time.sleep(60)\n")
+    path.chmod(0o700)
+
+
 def rendered_fixture():
     env = qualification.fixture_environment()
     services = {}
@@ -237,6 +316,101 @@ class QualificationTests(unittest.TestCase):
                 if process.poll() is None:
                     process.terminate()
                     process.communicate(timeout=10)
+
+    def run_hooked_wrapper(self, base, step="none", signum=signal.SIGTERM, after_start=None):
+        """Run the real entry point to completion; return its census and started child PID."""
+        binary = base / "pg_ctl"
+        out = base / "evidence"
+        started = base / "started-pid"
+        entry = base / "entry.py"
+        entry.write_text(HOOKED_ENTRY_POINT)
+        process = subprocess.Popen([
+            sys.executable, str(entry), str(qualification.ROOT / "scripts/prism_ha_qualification.py"),
+            step, str(int(signum)), str(started),
+            "run", "--example-bin", str(binary), "--runtime-tests", str(binary),
+            "--ack-tests", str(binary), "--pg-bin-dir", str(base), "--out", str(out),
+        ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            if after_start:
+                after_start(process, out)
+            _, stderr = process.communicate(timeout=60)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=10)
+        child = int(started.read_text()) if started.exists() else None
+        if child is not None:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                os.killpg(child, signal.SIGKILL)  # leaked by the wrapper; fail below, leave nothing behind
+                self.fail("the wrapper left its functional child running")
+        census = json.loads((out / "resource-census.json").read_text())
+        self.assertIsNotNone(census["failure"], "the census does not record the interruption")
+        self.assertIn("interrupted", census["failure"])
+        self.assertTrue(census["cleanup"]["owned_parent_removed"])
+        self.assertFalse(Path(census["owned_parent"]).exists())
+        # The run ends through the wrapper's own failure check, after the final census.
+        self.assertEqual(process.returncode, 1, stderr)
+        self.assertIn("functional run failed or cleanup is unverified", stderr)
+        return census, child
+
+    def test_signal_at_each_start_up_step_stops_the_owned_child_and_records_it(self):
+        # Each step was a window where the signal unwound the wrapper outside its
+        # guarded wait: the census kept failure unset, and from inside Popen the
+        # child was never stopped. "census-before-wait" is the CI failure in
+        # https://github.com/Qbit-Org/qbit-mining-bootstrap/actions/runs/46480626047.
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            for step in ("census-before-start", "before-fork", "after-fork", "census-before-wait"):
+                with self.subTest(signal=signum.name, step=step), tempfile.TemporaryDirectory() as parent:
+                    base = Path(parent)
+                    write_fixture_binary(base / "pg_ctl")
+                    census, child = self.run_hooked_wrapper(base, step, signum)
+                    if step == "census-before-start":
+                        # Interrupted before the start: nothing was started.
+                        self.assertIsNone(child)
+                        self.assertIsNone(census["process_pid"])
+                        self.assertIsNone(census["process_exit"])
+                        self.assertFalse((base / "evidence" / "functional").exists())
+                    else:
+                        self.assertEqual(census["process_pid"], child)
+                        self.assertEqual(census["process_exit"], -signal.SIGTERM)
+
+    def test_signal_during_cleanup_is_recorded_without_interrupting_cleanup(self):
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=signum.name), tempfile.TemporaryDirectory() as parent:
+                base = Path(parent)
+                # The child passes; pg_ctl status, run by clean-up, signals the wrapper.
+                write_fixture_binary(base / "pg_ctl", finish=True, on_status=signum)
+                census, child = self.run_hooked_wrapper(base)
+                self.assertEqual(census["process_pid"], child)
+                self.assertEqual(census["process_exit"], 0)
+                self.assertEqual(census["failure"], "wrapper was interrupted")
+                self.assertEqual([entry["state"] for entry in census["cleanup"]["remaining_clusters"]],
+                                 ["stopped"])
+
+    def test_second_signal_does_not_interrupt_the_stop_or_cleanup(self):
+        def interrupt_when_ready(process, out):
+            deadline = time.monotonic() + 10
+            while not (out / "functional" / "ready").exists():
+                self.assertIsNone(process.poll(), "fixture wrapper exited before readiness")
+                self.assertLess(time.monotonic(), deadline, "fixture readiness timed out")
+                time.sleep(0.01)
+            process.send_signal(signal.SIGTERM)
+
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=signum.name), tempfile.TemporaryDirectory() as parent:
+                base = Path(parent)
+                # After the first TERM, the stopped child and then pg_ctl status signal again.
+                write_fixture_binary(base / "pg_ctl", on_stop=signum, on_status=signum)
+                census, child = self.run_hooked_wrapper(base, after_start=interrupt_when_ready)
+                self.assertEqual(census["process_pid"], child)
+                self.assertEqual(census["process_exit"], -signal.SIGTERM)
+                self.assertEqual(census["failure"], "functional process exceeded deadline or was interrupted")
+                self.assertEqual([entry["state"] for entry in census["cleanup"]["remaining_clusters"]],
+                                 ["stopped"])
 
     def test_diagnostic_copy_failure_preserves_original_interruption(self):
         with tempfile.TemporaryDirectory() as parent:
