@@ -102,10 +102,12 @@ labels!(RejectReason {
     LedgerOutcomeUnknown => "ledger-outcome-unknown", Unrecognised => "unrecognised"
 });
 // Admission limits and per-session budgets only; never a peer address or username.
+// #933: `payout_validation_busy` is a `mining.authorize` refused by the
+// frontend's payout address validation bound (#823).
 labels!(ConnectionRefusalReason {
     GlobalLimit => "global_limit", UsernameLimit => "username_limit", IpLimit => "ip_limit",
     MalformedFrameBudget => "malformed_frame_budget", UnknownJobBudget => "unknown_job_budget",
-    AuthorizeBudget => "authorize_budget"
+    AuthorizeBudget => "authorize_budget", PayoutValidationBusy => "payout_validation_busy"
 });
 // #856: what became of a vardiff resume hint a Stratum session handed to its
 // listener's difficulty-hint writer.

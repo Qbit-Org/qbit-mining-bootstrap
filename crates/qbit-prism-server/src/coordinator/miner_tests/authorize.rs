@@ -1,8 +1,11 @@
 //! #823: authorization costs one node validation per payout address, however
 //! many worker suffixes or concurrent sessions name it, and never more than
 //! the frontend's validation slots at once; a session waits for them within
-//! one bound.
+//! one bound. #933: a session refused by that bound is counted and logged.
 use super::*;
+use crate::metrics::ConnectionRefusalReason;
+use payout_identity::{BusyReport, BUSY_REPORT_INTERVAL, MAX_CONCURRENT_VALIDATIONS};
+use tracing::instrument::WithSubscriber;
 
 fn validations(f: &Fixture) -> usize {
     f.node
@@ -12,6 +15,57 @@ fn validations(f: &Fixture) -> usize {
         .iter()
         .filter(|method| method.as_str() == "validateaddress")
         .count()
+}
+
+/// `qbit_prism_stratum_connection_refusals_total`, every reason, as rendered.
+fn refusals(f: &Fixture) -> Vec<(&'static str, f64)> {
+    let body = f.coordinator.metrics.render();
+    ConnectionRefusalReason::ALL
+        .iter()
+        .map(|reason| {
+            let key = format!(
+                "qbit_prism_stratum_connection_refusals_total{{reason=\"{}\"}} ",
+                reason.as_str()
+            );
+            let value = body
+                .lines()
+                .find_map(|line| line.strip_prefix(&key))
+                .unwrap_or_else(|| panic!("no {key}sample"));
+            (reason.as_str(), value.trim().parse().unwrap())
+        })
+        .collect()
+}
+
+/// The refusals after `busy` authorizations were refused as busy and nothing
+/// else was refused.
+fn only_busy(busy: f64) -> Vec<(&'static str, f64)> {
+    ConnectionRefusalReason::ALL
+        .iter()
+        .map(|reason| {
+            let count = if *reason == ConnectionRefusalReason::PayoutValidationBusy {
+                busy
+            } else {
+                0.
+            };
+            (reason.as_str(), count)
+        })
+        .collect()
+}
+
+/// `count` of the frontend's validation slots, held as another
+/// authorization's would be.
+async fn hold_slots(f: &Fixture, count: usize) -> Vec<tokio::sync::SemaphorePermit<'_>> {
+    let mut slots = Vec::new();
+    for _ in 0..count {
+        slots.push(
+            f.coordinator
+                .identities
+                .validation_slot(tokio::time::Instant::now() + payout_identity::VALIDATION_WAIT)
+                .await
+                .unwrap(),
+        );
+    }
+    slots
 }
 
 #[tokio::test]
@@ -33,6 +87,8 @@ async fn worker_suffixes_on_one_address_share_one_validation() {
     assert_eq!(validations(&f), 1);
     f.coordinator.authorize("qbother.rig0").await.unwrap();
     assert_eq!(validations(&f), 2);
+    // Served authorizations count no refusal of any kind.
+    assert_eq!(refusals(&f), only_busy(0.));
 }
 
 #[tokio::test]
@@ -88,8 +144,9 @@ async fn validations_wait_for_a_slot_and_a_full_wait_is_a_retryable_refusal() {
         0,
         "a refused authorization called the node"
     );
+    assert_eq!(refusals(&f), only_busy(1.));
 
-    // A slot freed while a session waits admits it.
+    // A slot freed while a session waits admits it, uncounted.
     let waiting = {
         let coordinator = f.coordinator.clone();
         tokio::spawn(async move { coordinator.authorize("qbwaiting.rig").await })
@@ -99,6 +156,7 @@ async fn validations_wait_for_a_slot_and_a_full_wait_is_a_retryable_refusal() {
     slots.pop();
     assert_eq!(waiting.await.unwrap().unwrap().p2mr_program_hex, hash(0xcd));
     assert_eq!(validations(&f), 1);
+    assert_eq!(refusals(&f), only_busy(1.));
 }
 
 #[tokio::test]
@@ -159,9 +217,12 @@ async fn a_session_behind_another_validation_waits_within_the_same_bound() {
         0,
         "a refused authorization called the node"
     );
+    // Each wait that ran out, on either step, is one refusal.
+    assert_eq!(refusals(&f), only_busy(2.));
     drop(slots);
     f.coordinator.authorize("qbstalled.rig").await.unwrap();
     assert_eq!(validations(&f), 1);
+    assert_eq!(refusals(&f), only_busy(2.));
 }
 
 #[tokio::test]
@@ -225,6 +286,200 @@ async fn a_refused_address_resolves_to_the_fallback_in_the_same_slot() {
     let worker = f.coordinator.authorize("qbrefused.rig2").await.unwrap();
     assert_eq!(worker.payout_address, "qbfallback");
     assert_eq!(validations(&f), 2);
+    // The session waited for a slot but got one: not a busy refusal.
+    assert_eq!(refusals(&f), only_busy(0.));
+}
+
+/// #933: an authorization refused by the bound, waiting for a slot or behind
+/// another session's validation of its address, counts once under
+/// `payout_validation_busy` and is answered exactly as before #933.
+#[tokio::test]
+async fn a_busy_refusal_is_counted_once_and_answered_as_before() {
+    let f = Fixture::new(Duration::from_secs(10)).await;
+    assert_eq!(refusals(&f), only_busy(0.));
+    // The session writes `StratumError::response` for it unchanged.
+    let answer = json!({"id":7,"result":null,"error":[
+        20,
+        "payout address validation is busy; retry",
+        {"reason_id":"backend-rpc-unavailable"}
+    ]});
+    let slots = hold_slots(&f, MAX_CONCURRENT_VALIDATIONS).await;
+    tokio::time::pause();
+    let refused = f.coordinator.authorize("qbslots.rig").await.unwrap_err();
+    assert_eq!(refused.response(json!(7)), answer);
+    assert_eq!(refusals(&f), only_busy(1.));
+    drop(slots);
+
+    let flight = f.coordinator.identities.flight("qbflight");
+    let held = flight.clone().lock_owned().await;
+    let refused = f.coordinator.authorize("qbflight.rig").await.unwrap_err();
+    assert_eq!(refused.response(json!(7)), answer);
+    assert_eq!(refusals(&f), only_busy(2.));
+    drop(held);
+    tokio::time::resume();
+    assert_eq!(validations(&f), 0);
+
+    // Served once the bound frees, and not counted.
+    f.coordinator.authorize("qbflight.rig").await.unwrap();
+    assert_eq!(validations(&f), 1);
+    assert_eq!(refusals(&f), only_busy(2.));
+}
+
+/// #933: a validation keeps its slot until the node has answered
+/// `validateaddress`, so the slots bound the node calls in flight. With the
+/// other slots held, a second new address waits, without calling the node,
+/// until the first one's answer frees the slot.
+#[tokio::test]
+async fn a_validation_holds_its_slot_until_the_node_answers() {
+    let f = Fixture::new(Duration::from_secs(10)).await;
+    let slots = hold_slots(&f, MAX_CONCURRENT_VALIDATIONS - 1).await;
+    let gate = Arc::new(Gate::default());
+    f.node.lock().unwrap().gate = Some(("validateaddress".into(), gate.clone()));
+    let first = {
+        let coordinator = f.coordinator.clone();
+        tokio::spawn(async move { coordinator.authorize("qbfirst.rig").await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the first validation reached the node");
+    // Its node call is unanswered and it holds the last slot.
+    assert_eq!(f.coordinator.identities.validations.available_permits(), 0);
+    assert!(f
+        .coordinator
+        .identities
+        .validation_slot(tokio::time::Instant::now() + Duration::from_millis(100))
+        .await
+        .is_none());
+    let second = {
+        let coordinator = f.coordinator.clone();
+        tokio::spawn(async move { coordinator.authorize("qbsecond.rig").await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!second.is_finished());
+    assert_eq!(
+        validations(&f),
+        1,
+        "a second validation called the node while the first one's call was unanswered"
+    );
+    gate.release.notify_one();
+    assert_eq!(first.await.unwrap().unwrap().payout_address, "qbfirst");
+    assert_eq!(second.await.unwrap().unwrap().payout_address, "qbsecond");
+    assert_eq!(validations(&f), 2);
+    // Both returned their slot.
+    assert_eq!(f.coordinator.identities.validations.available_permits(), 1);
+    drop(slots);
+    assert_eq!(
+        f.coordinator.identities.validations.available_permits(),
+        MAX_CONCURRENT_VALIDATIONS
+    );
+    assert_eq!(refusals(&f), only_busy(0.));
+}
+
+/// #933: an address the node refuses, with no fallback configured, is
+/// answered `unauthorized-worker` as before and is not a busy refusal.
+#[tokio::test]
+async fn a_refused_address_is_not_counted_as_busy() {
+    let f = Fixture::new(Duration::from_secs(10)).await;
+    f.node.lock().unwrap().refused = vec!["qbrefused".into()];
+    let error = f.coordinator.authorize("qbrefused.rig").await.unwrap_err();
+    assert_error(error, "unauthorized-worker", "invalid P2MR payout address");
+    assert_eq!(validations(&f), 1);
+    assert_eq!(refusals(&f), only_busy(0.));
+}
+
+/// The refusal counts a busy-refusal log reported, one per line, in order.
+fn busy_lines(log: &SharedLog) -> Vec<u64> {
+    log.text()
+        .lines()
+        .filter(|line| line.contains("mining.authorize refus"))
+        .map(|line| {
+            assert!(line.contains(" WARN "), "{line}");
+            line.split_whitespace()
+                .find_map(|field| field.strip_prefix("refused="))
+                .unwrap_or_else(|| panic!("no refused count: {line}"))
+                .parse()
+                .unwrap()
+        })
+        .collect()
+}
+
+/// #933: a storm of busy refusals logs one WARN at the first, then at most
+/// one per `BUSY_REPORT_INTERVAL`, each counting the refusals since the
+/// previous line, and the refusals no line reported yet are reported once a
+/// validation takes a slot again: the lines add up to the counter.
+#[tokio::test]
+async fn busy_refusals_in_a_burst_log_a_bounded_number_of_lines_that_add_up() {
+    const WAVES: usize = 6;
+    const SESSIONS: usize = 50;
+    assert_eq!(BUSY_REPORT_INTERVAL, Duration::from_secs(10));
+    let f = Fixture::new(Duration::from_secs(10)).await;
+    let log = SharedLog::default();
+    let dispatch = log.dispatch();
+    let slots = hold_slots(&f, MAX_CONCURRENT_VALIDATIONS).await;
+    tokio::time::pause();
+    // Each wave's sessions are refused together, five seconds after they
+    // started: at 5, 10, 15, 20, 25 and 30 s.
+    for wave in 0..WAVES {
+        let sessions = (0..SESSIONS)
+            .map(|index| {
+                let coordinator = f.coordinator.clone();
+                tokio::spawn(
+                    async move {
+                        coordinator
+                            .authorize(&format!("qbwave{wave}x{index}.rig"))
+                            .await
+                    }
+                    .with_subscriber(dispatch.clone()),
+                )
+            })
+            .collect::<Vec<_>>();
+        for session in sessions {
+            let refused = session.await.unwrap().unwrap_err();
+            assert_eq!(refused.message, "payout address validation is busy; retry");
+        }
+    }
+    let total = (WAVES * SESSIONS) as u64;
+    assert_eq!(refusals(&f), only_busy(total as f64));
+    // A line at the first refusal (5 s), then at 15 and 25 s for the
+    // refusals since; the 99 since 25 s wait for the next line.
+    assert_eq!(busy_lines(&log), [1, 100, 100]);
+
+    // Slots free once the interval has passed: the next validation that
+    // takes one reports them.
+    tokio::time::advance(BUSY_REPORT_INTERVAL).await;
+    tokio::time::resume();
+    drop(slots);
+    let coordinator = f.coordinator.clone();
+    async move { coordinator.authorize("qbafter.rig").await }
+        .with_subscriber(dispatch.clone())
+        .await
+        .unwrap();
+    let lines = busy_lines(&log);
+    assert_eq!(lines, [1, 100, 100, 99]);
+    assert_eq!(lines.iter().sum::<u64>(), total);
+    assert!(
+        !log.text().contains("qbwave"),
+        "a busy-refusal line named a payout address"
+    );
+}
+
+#[test]
+fn the_busy_report_logs_at_most_once_per_interval_and_drops_no_refusal() {
+    let start = tokio::time::Instant::from_std(std::time::Instant::now());
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut report = BusyReport::default();
+    assert_eq!(report.admitted(at(0)), None, "nothing to report");
+    assert_eq!(report.refused(at(0)), Some(1), "the first refusal logs");
+    for ms in 1..1_000 {
+        assert_eq!(report.refused(at(ms)), None);
+    }
+    assert_eq!(report.admitted(at(9_999)), None, "not due yet");
+    assert_eq!(report.admitted(at(10_000)), Some(999));
+    assert_eq!(report.admitted(at(30_000)), None, "nothing left");
+    // A refusal due on its own reports itself and what came before it.
+    assert_eq!(report.refused(at(30_001)), Some(1));
+    assert_eq!(report.refused(at(35_000)), None);
+    assert_eq!(report.refused(at(40_001)), Some(2));
 }
 
 #[test]
