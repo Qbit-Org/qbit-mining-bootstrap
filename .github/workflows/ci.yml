@@ -270,7 +270,12 @@ jobs:
     name: Python unit tests (shard ${{ matrix.shard }})
     needs: tree-marker
     if: ${{ !cancelled() }}
-    runs-on: ${{ (needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') && 'ubuntu-24.04' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    runs-on: ${{ (needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') && 'ubuntu-24.04'
+      || ((vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',ci-python-tests,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]')) }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -280,6 +285,10 @@ jobs:
       - name: Check out repository
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
         uses: actions/checkout@v7
+
+      - name: Say which runner this is
+        if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
+        uses: ./.github/actions/pool-runner
 
       - name: Set up Python
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
@@ -312,11 +321,18 @@ jobs:
     name: Rust tests
     needs: tree-marker
     if: ${{ !cancelled() && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',ci-rust-tests,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
+    timeout-minutes: 45
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+
+      - name: Say which runner this is
+        uses: ./.github/actions/pool-runner
 
       - name: Set up Rust
         uses: ./.github/actions/rust-toolchain
@@ -342,7 +358,11 @@ jobs:
     name: Rust formatting
     needs: tree-marker
     if: ${{ !cancelled() && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',ci-rust-fmt,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
+    timeout-minutes: 15
 
     steps:
       - name: Check out repository
@@ -358,11 +378,18 @@ jobs:
     name: Rust lints
     needs: tree-marker
     if: ${{ !cancelled() && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',ci-rust-clippy,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
+    timeout-minutes: 15
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+
+      - name: Say which runner this is
+        uses: ./.github/actions/pool-runner
 
       - name: Set up Rust
         uses: ./.github/actions/rust-toolchain
@@ -374,7 +401,11 @@ jobs:
     name: Dependency audit
     needs: tree-marker
     if: ${{ !cancelled() && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',ci-cargo-deny,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
+    timeout-minutes: 15
 
     steps:
       - name: Check out repository
@@ -422,7 +453,11 @@ jobs:
     name: Dockerfile lint
     needs: tree-marker
     if: ${{ !cancelled() && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',ci-dockerfile-lint,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
+    timeout-minutes: 15
 
     steps:
       - name: Check out repository
@@ -488,7 +523,11 @@ jobs:
     # pull requests. A red job here is how a stale owner link gets noticed, so
     # it must stay able to fail (no continue-on-error).
     name: Deleted-test map names only open issues as gap owners (advisory)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',ci-deleted-test-map-owner-issues,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
+    timeout-minutes: 15
     permissions:
       contents: read
       issues: read
@@ -511,12 +550,18 @@ jobs:
     name: ckpool rejects observability live suite
     needs: tree-marker
     if: ${{ !cancelled() && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',ci-ckpool-rejects-observability,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
     timeout-minutes: 20
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+
+      - name: Say which runner this is
+        uses: ./.github/actions/pool-runner
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -833,14 +878,33 @@ jobs:
     name: Build lightweight Docker images
     needs: tree-marker
     if: ${{ !cancelled() && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',ci-docker-builds,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
+    timeout-minutes: 50
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
 
+      - name: Say which runner this is
+        id: pool
+        uses: ./.github/actions/pool-runner
+
       - name: Set up Blacksmith Docker builder
+        if: steps.pool.outputs.pool != 'true'
         uses: useblacksmith/setup-docker-builder@v1
+
+      # On the self-hosted runners: a BuildKit container held to 8 CPUs by a
+      # CFS quota. No layer cache is kept between jobs there.
+      - name: Set up a Docker builder capped at 8 CPUs on the self-hosted runners
+        if: steps.pool.outputs.pool == 'true'
+        uses: docker/setup-buildx-action@v4
+        with:
+          driver-opts: |
+            cpu-period=100000
+            cpu-quota=800000
 
       - name: Create qbit functional-test build context
         run: mkdir -p /tmp/qbit-functional-fixture/test/functional
