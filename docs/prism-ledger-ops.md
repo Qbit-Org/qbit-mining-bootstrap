@@ -1205,8 +1205,10 @@ while its parent is still the chain tip:
    `reconciliation` with outcome `unknown`, and has no `offered_at_ms`, the
    block was never sent. To offer it, submit its stored bytes to the node by
    hand while its parent is still the tip, on standard input, since a
-   block's hex is larger than one command-line argument may be: `psql
-   "$PRISM_DATABASE_URL" -Atc "SELECT encode(block_bytes,'hex') FROM
+   block's hex is larger than one command-line argument may be, through a
+   libpq service entry for the ledger database (here `prism-current`), so
+   no password appears on a command line: `PGSERVICE=prism-current psql
+   -XAt -c "SELECT encode(block_bytes,'hex') FROM
    qbit_block_candidate_outbox WHERE block_hash = '<hash>'" | qbit-cli
    -stdin submitblock`. The settlement reads the chain, not the offer, so
    once the block is active the row lands and finishes `submitted`, as any
