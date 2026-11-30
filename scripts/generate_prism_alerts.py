@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the revision-work and payout-revision listener rule expressions, migration tables and a review-only qbit-tools patch from the frozen snapshot."""
+"""Render the generated native rules (revision-work, payout-revision listener, append-slot queue and held block submission), migration tables and a review-only qbit-tools patch from the frozen snapshot."""
 
 import argparse
 import difflib
@@ -92,15 +92,17 @@ STANDARD_EVALUATION_MINUTES = 1
 # ticks are not the standard group's: Grafana 11.5, qbit-tools' image, offsets
 # each group's schedule by a hash of the group's name and folder, in whole
 # 10-second scheduler ticks, unless [unified_alerting] disable_jitter is set,
-# which qbit-tools does not set. A page that hands a frontend over to
-# PrismMetricsEndpointDown can therefore resolve at a paging evaluation as
-# little as one scheduler tick before the standard evaluation at which that
-# alert fires, so its window adds one paging interval to the listener rule's
-# carry. Whatever the two groups' offsets, no evaluation is then left
-# uncovered while a scrape interval, its timeout and any ingestion or query
-# lag add up to at most the paging interval plus one scheduler tick (40
-# seconds) and the standard interval divides the dwell: the 15-second scrape
-# interval with Prometheus's default 10-second timeout takes 25.
+# which qbit-tools does not set. So the paging evaluation at which a page
+# that hands a frontend over to PrismMetricsEndpointDown resolves need not
+# line up with the standard one at which that alert fires, and with the
+# listener rule's carry alone the margin left for a scrape interval, its
+# timeout and any ingestion or query lag shrinks from the standard interval
+# to one scheduler tick, less than the scrape interval itself. One more
+# paging interval in the window keeps that margin at the paging interval plus
+# one scheduler tick (40 seconds) whatever the two groups' offsets, while the
+# standard interval divides the dwell: the 15-second scrape interval with
+# Prometheus's default 10-second timeout takes 25. submission_held_rule
+# refuses constants for which that no longer holds.
 PAGING_EVALUATION_SECONDS = 30
 GRAFANA_TICK_SECONDS = 10
 DEFAULT_SCRAPE_TIMEOUT_SECONDS = 10
@@ -374,7 +376,17 @@ def submission_held_rule(spec):
     """Generate the held-submission page's expression, dwell and the texts that state its windows."""
     (rule,) = [rule for rule in spec["rules"] if rule["title"] == SUBMISSION_HELD_TITLE]
     carry, endpoint = spoken_duration(submission_held_carry_seconds()), endpoint_dwell_minutes()
-    bound = PAGING_EVALUATION_SECONDS + GRAFANA_TICK_SECONDS
+    bound, deployed = PAGING_EVALUATION_SECONDS + GRAFANA_TICK_SECONDS, SCRAPE_SECONDS + DEFAULT_SCRAPE_TIMEOUT_SECONDS
+    # #903: the bound the texts state holds only while the endpoint alert
+    # fires on a standard tick one dwell after it went pending, both groups
+    # run on Grafana's scheduler ticks, and the deployed scrape fits in it.
+    standard = STANDARD_EVALUATION_MINUTES * 60
+    if (endpoint * 60) % standard or standard % GRAFANA_TICK_SECONDS or PAGING_EVALUATION_SECONDS % GRAFANA_TICK_SECONDS:
+        raise SystemExit(f"{SUBMISSION_HELD_TITLE}'s hand-off needs the standard interval to divide {ENDPOINT_TITLE}'s "
+                         "dwell and both intervals to be whole scheduler ticks (#903)")
+    if deployed > bound:
+        raise SystemExit(f"{SUBMISSION_HELD_TITLE}'s hand-off needs the scrape interval and timeout ({deployed}s) "
+                         f"within the paging interval plus one scheduler tick ({bound}s) (#903)")
     rule["expr"], rule["for"] = submission_held(), SUBMISSION_HELD_FOR
     # #903: a held frontend whose scrapes stop pages until
     # PrismMetricsEndpointDown, in another group, takes it over.
@@ -385,14 +397,26 @@ def submission_held_rule(spec):
         "interval (#903). So a frontend whose scrapes fail while it is held keeps paging, its dwell completing on "
         f"the carried reading, until {ENDPOINT_TITLE} fires for it. The paging interval is there because this rule "
         f"is evaluated in the paging group and {ENDPOINT_TITLE} in the standard group, and Grafana offsets each "
-        f"group's schedule, in {GRAFANA_TICK_SECONDS}-second scheduler ticks, so the page can resolve at a paging "
-        f"evaluation just before the standard one at which {ENDPOINT_TITLE} fires. Whatever the two offsets, no "
+        f"group's schedule in {GRAFANA_TICK_SECONDS}-second scheduler ticks, so the paging evaluation at which the "
+        f"page resolves need not line up with the standard one at which {ENDPOINT_TITLE} fires: with "
+        f"{LISTENER_TITLE}'s carry alone, the margin could shrink to one tick. Whatever the two offsets, no "
         "evaluation is left uncovered while a scrape interval, its timeout and any ingestion or query lag add up "
-        f"to at most {bound} seconds and the standard interval divides the dwell: {SCRAPE_SECONDS}-second scrapes "
-        f"with Prometheus's default {DEFAULT_SCRAPE_TIMEOUT_SECONDS}-second timeout take "
-        f"{SCRAPE_SECONDS + DEFAULT_SCRAPE_TIMEOUT_SECONDS}. The cost: a reading up to {carry} old still pages, "
-        "and a target removed from Prometheus's configuration while held pages for the carry, with no "
-        f"{ENDPOINT_TITLE} for its instance after it.")
+        f"to at most {bound} seconds, the paging interval plus one tick, and the standard interval divides the "
+        f"dwell: {SCRAPE_SECONDS}-second scrapes with Prometheus's default {DEFAULT_SCRAPE_TIMEOUT_SECONDS}-second "
+        f"timeout take {deployed}. The cost: a reading up to {carry} old still pages, and a target removed from "
+        f"Prometheus's configuration while held pages for the carry, with no {ENDPOINT_TITLE} for its instance "
+        "after it.")
+    # The paging description keeps the derivation out of the way of the
+    # silence and remedy guidance; basis, the migration table and the runbook
+    # carry it.
+    carried_briefly = (
+        f"The windows carry the last reading for {carry} from the last successful scrape, so a frontend whose "
+        f"scrapes fail while it is held keeps paging, its dwell completing on the carried reading, until "
+        f"{ENDPOINT_TITLE} fires for it (#903): a reading up to {carry} old can page, and a held target removed "
+        "from Prometheus's configuration pages for the carry. A page that resolves while "
+        f"{ENDPOINT_TITLE} fires for the same instance does not mean the hold was cleared. The window, the "
+        f"{bound}-second bound on scrape interval, timeout and lag it needs, and its cost are in "
+        "docs/prism-ledger-ops.md, block submission kill switch for rehearsals.")
     rule["basis"] = (
         "qbit_prism_block_submission_enabled is 1 while a frontend offers found blocks, 0 while "
         "PRISM_BLOCK_SUBMIT_ENABLED or the cluster's hold holds them, and -1 while the switch is on but the "
@@ -415,7 +439,7 @@ def submission_held_rule(spec):
         "not page here. The gauge is rendered at scrape time from the frontend's last health publication, so the "
         f"rule reads its last sample in the past {carry} and is gated on a successful scrape in that "
         "window rather than on a fresh snapshot: a held frontend keeps paging through a stale snapshot or an "
-        f"occasional failed scrape. {carried} A missing endpoint, no data and evaluation errors are OK, because "
+        f"occasional failed scrape. {carried_briefly} A missing endpoint, no data and evaluation errors are OK, because "
         f"{ENDPOINT_TITLE} and PrismMetricsNoData own them, and an image older than #661 exports no series. A "
         "rehearsal against the production network holds its frontends on purpose: scrape them under another job "
         "or network, or silence this rule with matchers on the rehearsal frontends' instance labels, never on the "
@@ -466,7 +490,10 @@ HELD_CARRY_PROSE = [r"sample\s+in\s+the\s+past\s+(\d+)\s+minutes(?:\s+(\d+)\s+se
                     r"carries\s+the\s+last\s+reading\s+for\s+(\d+)\s+minutes(?:\s+(\d+)\s+seconds)?",
                     r"reading\s+up\s+to\s+(\d+)\s+minutes(?:\s+(\d+)\s+seconds)?\s+old"]
 PAGING_PROSE = [r"every\s+(\d+)\s+seconds\s+by\s+default"]
-TICK_PROSE = [r"whole\s+(\d+)-second\s+scheduler\s+ticks", r"as\s+little\s+as\s+(\d+)\s+seconds\s+before"]
+TICK_PROSE = [r"whole\s+(\d+)-second\s+scheduler\s+ticks", r"one\s+(\d+)-second\s+scheduler\s+tick\b"]
+# The cost, as the carry's growth over the windows before #903: the two must
+# add up to the carry.
+HELD_LONGER_PROSE = [r"carried\s+(\d+)\s+minutes(?:\s+(\d+)\s+seconds)?\s+longer\s+than\s+the\s+(\d+)-minute\s+windows"]
 BOUND_PROSE = [r"add\s+up\s+to\s+at\s+most\s+(\d+)\s+seconds"]
 TIMEOUT_PROSE = [r"\((\d+)\s+seconds\s+by\s+Prometheus's\s+default\)"]
 DEPLOYED_PROSE = [r"default\)\s+takes\s+(\d+)\s+seconds"]
@@ -531,6 +558,9 @@ def check_held_prose():
                 "DEFAULT_SCRAPE_TIMEOUT_SECONDS", docs=HELD_RUNBOOK)
     check_prose(DEPLOYED_PROSE, SCRAPE_SECONDS + DEFAULT_SCRAPE_TIMEOUT_SECONDS, "the deployed scrape and timeout",
                 "SCRAPE_SECONDS + DEFAULT_SCRAPE_TIMEOUT_SECONDS", docs=HELD_RUNBOOK)
+    check_prose(HELD_LONGER_PROSE, submission_held_carry_seconds(), f"{SUBMISSION_HELD_TITLE}'s added carry",
+                "submission_held_carry_seconds()", docs=HELD_RUNBOOK,
+                value=lambda match: int(match.group(1)) * 60 + int(match.group(2) or 0) + int(match.group(3)) * 60)
 
 
 def postgres_rules():

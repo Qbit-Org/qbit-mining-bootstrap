@@ -3975,7 +3975,7 @@
     }
   },
   {
-    "name": "#666 a failed scrape leaves a held frontend to the endpoint rules",
+    "name": "#666 a frontend never scraped successfully is left to the endpoint rules",
     "series": {
       "qbit_prism_block_submission_enabled{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "0x600",
       "up{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "0x600"
@@ -4199,6 +4199,22 @@
     "expect": {
       "PrismBlockSubmissionHeld": null,
       "PrismMetricsEndpointDown": null
+    },
+    "alerts": {
+      "PrismBlockSubmissionHeld": [],
+      "PrismMetricsEndpointDown": []
+    }
+  },
+  {
+    "name": "#903 a frontend still held after a six-minute scrape outage, longer than the carry, dwells again from the first successful scrape: still pending just under a minute later",
+    "series": {
+      "qbit_prism_block_submission_enabled{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "0x720 stale _x360 0x600",
+      "up{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "1x720 0x360 1x600"
+    },
+    "eval_time": "19m1s",
+    "expect": {
+      "PrismBlockSubmissionHeld": 1,
+      "PrismMetricsEndpointDown": 0
     },
     "alerts": {
       "PrismBlockSubmissionHeld": [],

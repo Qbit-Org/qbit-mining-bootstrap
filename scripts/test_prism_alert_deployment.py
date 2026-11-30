@@ -69,7 +69,9 @@ def main():
                      qbit_monitoring_stack_prism_alert_lease_monitor_wake_recovery_threshold=0.5,
                      qbit_monitoring_stack_alert_rule_group_name="qbit-prism-alerts")
     # #903: the generator's copies of qbit-tools' default intervals; the
-    # snapshot's templates name these variables but do not carry their values.
+    # snapshot's templates name these variables but do not carry their values,
+    # so nothing here checks the deployed ones. Rendering the two differently
+    # shows which variable each group is evaluated at.
     intervals = {"qbit_monitoring_stack_grafana_alert_standard_evaluation_interval": f"{STANDARD_EVALUATION_MINUTES}m",
                  "qbit_monitoring_stack_grafana_alert_paging_evaluation_interval": f"{PAGING_EVALUATION_SECONDS}s"}
     assert intervals.keys() <= variables.keys(), sorted(intervals.keys() - variables.keys())
@@ -149,8 +151,9 @@ def main():
             # after it starts, on a successful scrape within the carry: the
             # gauge is fixed at start, so neither a stale snapshot nor one
             # failed scrape may hide it or restart its dwell. #903: the carry
-            # is the listener rule's, so a held frontend whose scrapes stop
-            # pages until PrismMetricsEndpointDown fires for it.
+            # is the listener rule's plus one paging interval, so a held
+            # frontend whose scrapes stop pages until PrismMetricsEndpointDown,
+            # in another group, fires for it.
             held = json.dumps(paging["qbit-prism-block-submission-held"])
             assert paging["qbit-prism-block-submission-held"]["for"] == "1m"
             assert "last_over_time(qbit_prism_block_submission_enabled{" in held and "!= bool 1" in held
@@ -160,9 +163,9 @@ def main():
             assert held.count(f"[{promql_duration(submission_held_carry_seconds())}]") == 2
             # #903: the held page is evaluated in the paging group and
             # PrismMetricsEndpointDown in the standard group, each at its own
-            # interval and schedule, which is why the page's window adds a
-            # paging interval; the listener rule shares the endpoint's group
-            # and tick (#869).
+            # interval variable and schedule, which is why the page's window
+            # adds a paging interval; the listener rule shares the endpoint's
+            # group and tick (#869).
             group_of = {rule["uid"]: group for group in new["groups"] for rule in group["rules"]}
             held_group = group_of["qbit-prism-block-submission-held"]
             endpoint_group = group_of["qbit-prism-metrics-endpoint-down"]
