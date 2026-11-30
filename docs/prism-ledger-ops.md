@@ -621,47 +621,109 @@ confirmation.
 From 3.1.2, a window that holds work whose payout address is the pool fee's
 own program builds: that work's gross is paid in the fee output
 ([pool-fee changes](#offline-pool-fee-and-ctv-fee-rate-changes)). Every audit
-bundle publishes the fee program, so any miner can authorize with it. A
-frontend, dual-writer node or verifier before 3.1.2 still refuses such a
-window with `pool fee account duplicates a miner payout account`. So while
-3.1.1 and 3.1.2 frontends serve together and such work is in the window:
+bundle publishes the fee program, so any miner can authorize with it. 3.1.1
+refuses such a window at every build and every rebuild with `pool fee account
+duplicates a miner payout account`: its work refresh, its candidate landing,
+its dual-writer adoption, its `qbit-prism-audit-verify` and its
+`backfill-ctv`. `AUDIT_BUILDER_VERSION` was not raised and is 1 in both
+releases, so every other candidate and prepared record stays usable by either
+release; the cost is that a 3.1.1 frontend does not set a 3.1.2 candidate
+aside as another builder's, but tries to rebuild it, fails, and parks it as
+described below.
 
-- each 3.1.1 frontend fails every work build, as 3.1.1 does; the 3.1.2 ones
-  build the window;
-- a block found on that work is offered as usual, since `submitblock` doesn't
-  wait for a rebuild. But any frontend's submit loop claims whichever
-  candidate row is due, whoever found it, so a 3.1.1 frontend can claim the
-  row without any frontend failing. It offers the block if nobody has yet,
-  then its rebuild fails, and it logs
+All of this needs a share paid to the fee program in the window while 3.1.1
+and 3.1.2 run side by side, or after a rollback. The block's coinbase is right
+in every case and nothing wrong is written: what waits is that block's ledger
+accounting, its landed audit and its payout and carry rows. Upgrade one
+frontend at a time (in a dual-writer pair, one node at a time), and replace
+the second soon after the first.
+
+**While 3.1.1 and 3.1.2 serve together:**
+
+- **Work.** A 3.1.1 frontend whose window holds such a share fails every work
+  build, as 3.1.1 does, until the share leaves the window: it logs the WARN
+  `template refresh deferred` with that refusal at the end of its error,
+  publishes no new work, and `PrismWorkRefreshStalledCritical` pages for it.
+  The 3.1.2 frontends build the window. Peer sync copies shares, so in a
+  dual-writer pair this holds on the 3.1.1 node whichever node accepted the
+  share.
+- **Frontends that share one database.** Any frontend's submit loop claims
+  whichever candidate row is due, whoever found it. A 3.1.1 frontend that
+  claims a candidate a 3.1.2 frontend built on such a window offers the block
+  if nobody has yet (an offer needs no rebuild), then its rebuild fails and it
+  logs at ERROR
 
   ```
   ALERT: offered candidate could not be processed; kept for reconciliation, never offered again
   ```
 
-  with a reason that starts `post-offer processing failed (…)` and ends with
-  that refusal. The row waits in `reconciliation`, retried
-  `min(3600, 10 × attempt_count)` s apart and never offered again; nothing
-  wrong is written. The next claim by a 3.1.2 frontend lands it, while each
-  3.1.1 claim fails again and lengthens the wait. If pool blocks confirm in the
-  meantime, the block's confirmation can record a divergence and debt
-  ([the overpay a captured block can cause](#the-overpay-a-captured-block-can-cause));
-- a 3.1.1 dual-writer node cannot adopt such a block from its peer's prepared
-  record ([blocks found by a dying node](#blocks-found-by-a-dying-node-s8)):
-  it logs `ALERT: a pool block on the active chain has no landing rows here
-  and no adoptable prepared record` with the same refusal as its reason, and
-  tries again;
-- 3.1.1's `qbit-prism-audit-verify` and `backfill-ctv` refuse the block's
-  bundle.
+  with a reason that starts `post-offer processing failed (…)` and ends
+  `pool fee account duplicates a miner payout account`. `candidates list`
+  shows the row in `reconciliation` with that `last_error`; it is retried
+  `min(3600, 10 × attempt_count)` s apart and never offered again, and while it
+  waits `PrismBlockCandidateLandingFailed` warns and
+  `PrismBlockCandidateLandingFailedCritical` pages. The next claim by a 3.1.2
+  frontend lands it; each 3.1.1 claim fails again and lengthens the wait. If
+  pool blocks confirm in the meantime, the block's confirmation can record a
+  divergence and debt
+  ([the overpay a captured block can cause](#the-overpay-a-captured-block-can-cause)).
+- **A dual-writer pair.** Each node's outbox is local and never copied, so
+  only the node's own frontend claims its rows, and a 3.1.1 node never builds
+  such a candidate. What the mixed pair adds is adoption: a 3.1.1 node cannot
+  adopt a block its 3.1.2 peer found on such work and did not land
+  ([blocks found by a dying node](#blocks-found-by-a-dying-node-s8)). It logs
+  `ALERT: a pool block on the active chain has no landing rows here and no
+  adoptable prepared record; its payout data exists only on the node that
+  found it`, with a reason naming the record and `rebuild failed: …` ending in
+  the same refusal, and tries again every 10 minutes. It clears when the peer
+  returns and lands the block, which peer sync then copies, or when this node
+  runs 3.1.2 and adopts it.
+- **Verifiers.** 3.1.1's `qbit-prism-audit-verify` and `backfill-ctv` refuse
+  such a block's bundle. Verify those bundles with the `qbit-prism-audit-verify`
+  of 3.1.2 or later, and tell third-party verifiers to use it.
 
-**What to do.** Finish replacing the frontends. For the ALERT with this reason, check that a 3.1.2
-frontend serves, then run `qbit-prism-server candidates list` once the row's
-`next_attempt` has passed: the row is gone after a 3.1.2 frontend has claimed
-it. Never abandon it. Verify such bundles with a 3.1.2 or later
-`qbit-prism-audit-verify`, and tell third-party verifiers so. A rollback to
-3.1.1 brings all of this back while such work is in the window, and no 3.1.1
-frontend can land such a row. `AUDIT_BUILDER_VERSION` stays 1 on purpose: a
-new version would make 3.1.1 refuse every candidate 3.1.2 builds, and the
-bundles of windows without such work are unchanged.
+Each of these clears once that frontend or node runs 3.1.2. So keep the mixed
+window short: finish the second frontend.
+
+**Before rolling a node back to 3.1.1.** A rollback brings all of the above
+back while such a share is in the window, and adds a case that does not clear
+by itself: a node rolled back while its own outbox holds an unfinished
+candidate whose window holds such work. Its 3.1.1 frontend parks that row in
+`reconciliation` with the ALERT above at every retry, and only a 3.1.2
+frontend on the same database could land it. In a dual-writer pair no such
+frontend exists, since the outbox is never copied: the row heals only while
+the peer still runs 3.1.2, which adopts the block once it is 60 blocks deep
+and lands it, and peer sync copies that landing back, so the parked row's next
+claim finds it and finishes. If both nodes run 3.1.1, the row waits until one
+runs 3.1.2 again.
+
+So roll back one node at a time, the second only once the first serves on
+3.1.1, so that the peer still on 3.1.2 can adopt. This repository has no
+command that tells whether a candidate's window holds fee-program work, so
+treat every unfinished candidate as one, and check each node before it goes
+back:
+
+1. Stop the node's 3.1.2 frontend. Nothing adds a row to a dual-writer node's
+   outbox while its own frontend is stopped.
+2. Against that node's own database (its `PRISM_DATABASE_URL`, the only
+   setting the command reads), run
+
+   ```sh
+   qbit-prism-server candidates list
+   ```
+
+3. If it prints `no unfinished candidates`, start 3.1.1 in its place. If it
+   lists a row, land it on 3.1.2 first: start the 3.1.2 frontend again, wait
+   until `candidates list` no longer shows the row (one parked in
+   `reconciliation` for another reason is handled as its `last_error` says),
+   and go back to step 1.
+
+Frontends that share one database need the check only before the last 3.1.2
+frontend goes back, since while one runs it lands what the others park. Rows
+that 3.1.1 frontends found are listed too and are harmless, but the list does
+not tell them apart, so wait for an empty list there as well. Never abandon
+a row to empty the list: a `pending` one is a block not yet offered, and
+`candidates abandon` refuses the others. Land it on 3.1.2.
 
 ### Candidate commands
 
@@ -2627,6 +2689,48 @@ the trusted ledger key, canonical digest, and recorded coinbase before repairing
 rows; matching existing artifacts are idempotent. It processes stored audits,
 replacing the former Python tool's individual-path and block-filter CLI.
 
+**A held row that is not the verified set stops the run (#739, #934).** From
+3.1.2, a held CTV set must equal the block's verified set in every column the
+set determines, with its text, jsonb and digest all in one form: 3.x's, or the
+sorted-key form 2.x stored. A row that is neither is refused and never
+rewritten, and so is an artifact that differs from its verified manifest. The
+command then fails with one of
+
+```
+existing CTV manifest set conflicts with verified audit: block <hash> differs from the verified set's <2.x|3.x> form in <columns>
+existing CTV artifact conflicts with verified audit: fanout <txid> of block <hash> differs from the verified manifest in <columns>
+existing CTV artifact conflicts with verified audit: another artifact holds chunk <n> of block <hash>, not fanout <txid>
+existing CTV artifact conflicts with verified audit: block <hash> holds <n> artifacts, the audit <m>
+```
+
+That block's transaction rolls back everything it wrote, and the run ends
+there: blocks before it, in `created_at` order, stay repaired, and blocks after
+it are not repaired. 3.1.1 accepted one such row: sorted-key text stored under
+the 3.x struct-order digest, which 2.x's `backfill_ctv_fanouts.py` could write
+from an operator-supplied `--path-manifest-set-sha256`. 3.1.2 refuses it as
+`… differs from the verified set's 3.x form in manifest_set_json`: it is one
+column from either form, and the message names the form whose digest the row
+holds.
+
+Before running `backfill-ctv` on a ledger with 2.x history, find such rows
+with this read-only query on a replica:
+
+```sql
+SELECT block_hash FROM qbit_ctv_fanout_sets
+ WHERE manifest_set_sha256 <> encode(sha256(convert_to(manifest_set_json,'UTF8')),'hex')
+    OR manifest_set_json::jsonb <> manifest_set
+UNION
+SELECT a.block_hash FROM qbit_ctv_fanout_artifacts a JOIN qbit_ctv_fanout_sets s USING (block_hash)
+ WHERE a.manifest_set_sha256 <> s.manifest_set_sha256
+    OR a.manifest_sha256 <> encode(sha256(convert_to(a.manifest_json,'UTF8')),'hex')
+    OR a.manifest_json::jsonb <> a.manifest;
+```
+
+Every block it lists stops the run when its turn comes. No command in this
+release repairs those rows. Do not edit or delete them to get past the
+refusal: record the blocks and the message, and take them to #934, which
+tracks them. With an empty result, run the command as usual.
+
 To process a single batch using the normal broadcaster policy:
 
 ```sh
@@ -2978,6 +3082,15 @@ logs an ERROR `found block not recorded: ...` with `block_hash`, `share_id`,
 `attempts` and `stopped` (`not-transient`, `shutdown`, `own-log`,
 `parent-changed`, `attempts`, `window` or `rebuild-failed`). That block is
 never offered.
+
+**Alert on `found block not recorded`.** That ERROR line is the only trace of
+such a block: no metric counts it, no alert rule reads it, and no outbox row
+exists for the candidate gauges, `candidates list` or the claim lanes to see.
+Match the message's start, `found block not recorded`, in the frontends' logs
+and page on it: each line is a block the pool found and will never offer.
+A found block whose first attempt met a deliberate refusal or a lasting error
+is not retried and does not log this line; it keeps the answer and the log
+line it had before.
 
 ### Deadlines
 

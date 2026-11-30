@@ -111,8 +111,12 @@ It reaches a deployment at its next re-vendor of these rules. A scraped
 frontend that does not export the gauge counts as down, so a deployment that
 re-vendors while a frontend still runs an image from before #834 sees this
 warning on it once it has served miners for 10 minutes; upgrade the frontends
-first. The same holds the other way: before frontends go back to an image
-from before #834, such as 3.1.1, roll this rule back or remove it. The
+first: re-vendor it only once every frontend runs 3.1.2. The same holds the
+other way: before a frontend goes back to an image from before #834, such as
+3.1.1, roll this rule back or remove it. Otherwise that frontend, once it has
+had an authorized miner in the last 15 minutes, warns when the 10-minute dwell
+ends, or up to 4 minutes later: once the gauge is gone, the rule still
+carries that frontend's last reading of 1 for 4 minutes (#869). The
 [ledger operations runbook](prism-ledger-ops.md#a-payout-revision-listener-that-stays-down-843)
 says what to check.
 
