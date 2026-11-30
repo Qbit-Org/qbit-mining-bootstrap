@@ -57,8 +57,11 @@ def popen(command, *args, **kwargs):
 
 def dumps(value, *args, **kwargs):
     text = real_dumps(value, *args, **kwargs)
-    if isinstance(value, dict) and value.get("cleanup", {}).get("state") == "not yet verified":
-        interrupt("census-before-start" if value["process_pid"] is None else "census-before-wait")
+    if isinstance(value, dict) and "owned_parent" in value:
+        if value["cleanup"].get("state") != "not yet verified":
+            interrupt("census-final")
+        else:
+            interrupt("census-before-start" if value["process_pid"] is None else "census-before-wait")
     return text
 
 
@@ -432,6 +435,21 @@ class QualificationTests(unittest.TestCase):
                 self.assertIn("KeyboardInterrupt", stderr)
                 self.assertFalse(out.exists())
                 self.assertIsNone(child)
+
+    def test_signal_during_the_final_census_write_does_not_report_success(self):
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=signum.name), tempfile.TemporaryDirectory() as parent:
+                base = Path(parent)
+                write_fixture_binary(base / "pg_ctl", finish=True)
+                returncode, stderr, out, child = self.run_hooked_wrapper(base, "census-final", signum)
+                # After the last read of the flag: the wrapper unwinds instead of
+                # exiting 0, and the census it finished still says what happened.
+                self.assertNotEqual(returncode, 0)
+                self.assertIn("KeyboardInterrupt", stderr)
+                census = json.loads((out / "resource-census.json").read_text())
+                self.assertEqual(census["process_pid"], child)
+                self.assertEqual(census["process_exit"], 0)
+                self.assertTrue(census["cleanup"]["owned_parent_removed"])
 
     def test_ctrl_c_ignored_by_the_caller_stays_ignored(self):
         with tempfile.TemporaryDirectory() as parent:

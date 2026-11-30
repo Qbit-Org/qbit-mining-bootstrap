@@ -15,9 +15,10 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 FRONTENDS = ("prism-coordinator", "prism-coordinator-2")
 # Set by interrupt_run while main runs `run`. Python runs that handler in the
-# main thread between bytecodes, so run() sees a whole update. Once run() owns
-# resources ("deferred"), it reads the flag at fixed steps (before the start,
-# between waits, after clean-up) instead of being unwound wherever a signal lands.
+# main thread between bytecodes, so run() sees a whole update. While run() owns
+# resources ("deferred", until its final census), it reads the flag at fixed steps
+# (before the start, between waits, after clean-up) instead of being unwound
+# wherever a signal lands.
 INTERRUPTION = {"requested": False, "deferred": False}
 INTERRUPT_POLL_SECONDS = 0.2
 
@@ -233,6 +234,12 @@ def run(args):
             failure = f"{failure}; {diagnostic_failure}" if failure else diagnostic_failure
         census.update(process_exit=status, cleanup=cleanup, failure=failure)
         (args.out / "resource-census.json").write_text(json.dumps(census, indent=2) + "\n")
+        # The census is final and run() stops or cleans up nothing more: a signal
+        # unwinds at once again. One that arrived after the check above, during
+        # that write, does the same rather than let the run report success.
+        INTERRUPTION["deferred"] = False
+        if INTERRUPTION["requested"] and not failure:
+            raise KeyboardInterrupt
     if status != 0 or failure or not cleanup["owned_parent_removed"]:
         raise RuntimeError("functional run failed or cleanup is unverified; inspect local evidence")
     evidence = json.loads((args.out / "functional" / "ha-functional.json").read_text())
