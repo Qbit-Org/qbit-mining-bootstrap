@@ -30,6 +30,65 @@ to a lane lands on `3.x.x` first and is then mirrored to `main`. The schedules
 build and test `3.x.x`. None of the lanes in `prism-load-nightly.yml` or
 `prism-load-l3.yml` is a required check.
 
+## Runners
+
+The `ci.yml` jobs below run on the organization's self-hosted runners
+(`runs-on: [self-hosted, linux, x64, qbit-trusted-ci]`). Every other job runs
+where it always has.
+
+| Key | `ci.yml` job | Its runner when sent back |
+|---|---|---|
+| `ci-python-tests` | `python-tests` (4 shards) | `blacksmith-2vcpu-ubuntu-2404`; `ubuntu-24.04` under a pass-marker skip, either way |
+| `ci-rust-tests` | `rust-tests` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-rust-fmt` | `rust-fmt` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-rust-clippy` | `rust-clippy` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-cargo-deny` | `cargo-deny` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-dockerfile-lint` | `dockerfile-lint` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-deleted-test-map-owner-issues` | `deleted-test-map-owner-issues` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-ckpool-rejects-observability` | `ckpool-rejects-observability` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-docker-builds` | `docker-builds` | `blacksmith-2vcpu-ubuntu-2404` |
+
+Not moved: the pass-marker jobs, `checks` and `prism-integration-proof` (they
+decide or collect); `prism-native-postgres`, `prism-dual-writer` and the
+nightly's live and dual-writer jobs (their tests start PostgreSQL clusters
+with `initdb`, which refuses to run as root); `qbit-runtime-image` and L6 (a
+cold `qbitd` source build at `-j"$(nproc)"`); `lint-compile-compose` (its
+single-threaded PromQL check takes about twice as long there); the load
+lanes, which measure their runner class; and every job with write access or a
+`pull_request_target` trigger.
+
+A listed job uses the self-hosted runners only for a `push`, `schedule`,
+`workflow_dispatch` or `merge_group` event, or a pull request from a branch of
+this repository; a fork's pull request and every other event use the runner
+in the table. A fork can edit that in its own pull request, so what keeps fork
+code off the self-hosted runners is the repository setting that makes a
+fork's pull request wait for approval.
+
+**Sending jobs back.** Set the variable `CI_POOL_OFF` (for this repository, or
+for the organization; a repository variable wins over an organization
+variable of the same name) to `all`, or to a comma-separated list of keys with
+no spaces. A key matches only whole; any other value changes nothing.
+
+```sh
+gh variable set CI_POOL_OFF --repo Qbit-Org/qbit-mining-bootstrap --body 'ci-rust-tests,ci-docker-builds'
+gh variable set CI_POOL_OFF --repo Qbit-Org/qbit-mining-bootstrap --body all
+gh variable delete CI_POOL_OFF --repo Qbit-Org/qbit-mining-bootstrap
+```
+
+A run reads the variable when it starts. A job already waiting for a
+self-hosted runner keeps waiting: cancel that run and run it again.
+
+**What differs there.** Each job gets a fresh Ubuntu 26.04 container with its
+own Docker daemon (Compose and Buildx included) and runs its steps as root,
+with no sudo or systemd. Its image is not GitHub's or Blacksmith's: Python
+3.14 is `python3`, coreutils are uutils, and there is no rustup, which
+`.github/actions/rust-toolchain` installs there (a pinned `rustup-init`). A
+job sees every core of its machine while other jobs run beside it, so
+`.github/actions/pool-runner` caps Cargo's build jobs, Rust's test threads,
+Python's `os.cpu_count()` and `nproc` at 8 there, and `docker-builds` uses a
+standard Buildx builder held to 8 CPUs, with no layer cache, instead of
+Blacksmith's.
+
 ## L0: existing CI
 
 **Runs:** `ci.yml` on every PR, as its merge result, and on pushes to the
