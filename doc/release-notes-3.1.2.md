@@ -10,7 +10,8 @@ release as it will ship with them:
 - #911 (partition maintenance and the rollup sweep begin their transactions
   shielded);
 - #906 (a found block the node never ran is offered again);
-- the pull request that gives operator route errors a `code`;
+- #940 (operator route errors carry a `code`, and a stopping frontend
+  answers `frontend_stopping`);
 - #939 (#933, busy authorization refusals are counted and logged);
 - the pull request for #903 (`PrismBlockSubmissionHeld` carries a reading
   through `PrismMetricsEndpointDown`'s dwell);
@@ -56,8 +57,8 @@ things around it ([Upgrading](#upgrading)):
   the binaries both ways: re-vendor it only once every frontend runs 3.1.2,
   and roll it back before a frontend returns to 3.1.1
   ([Alert rules](#alert-rules)).
-- **One log line to alert on:** `found block not recorded` (#904,
-  [Log lines to alert on](#log-lines-to-alert-on)).
+- **Log lines to alert on:** above all `found block not recorded` (#904),
+  and two more ([Log lines to alert on](#log-lines-to-alert-on)).
 
 Everything in the [3.1.1 notes](release-notes-3.1.1.md) applies, with the
 changes below.
@@ -213,9 +214,12 @@ changes below.
     again. `pg_terminate_backend` sends 57P01, as a shutting-down server
     does, so it no longer ends a found block's append while its parent is
     the tip. A found block whose first attempt fails with any error that is
-    not a passing condition (a cancelled statement, a read-only database, a
-    protocol error) is not run again and, as in 3.1.1, logs only the WARN
-    `share persistence failed`, which names no block hash.
+    not a passing condition is not run again, and logs only what 3.1.1 logged: the WARN `share persistence failed`, which
+    names no block hash, when the error came before the miner's answer
+    deadline, as a read-only database's 25006 does; when it came after, as an
+    expired `statement_timeout`'s 57014 does at the default settings, the WARN
+    `share outcome unknown at the acknowledgement deadline` with its
+    `block_hash`, then `unknown share outcome resolved` with `outcome=error`.
   - The miner's answer keeps its deadline: a block still being appended
     again at `PRISM_SHARE_COMMIT_TIMEOUT_SECONDS` is answered
     `ledger-outcome-unknown`, and the append carries on.
@@ -386,13 +390,15 @@ changes below.
   produced` as before, or a 503 when the run hit its 60 s.
   [Ledger operations](../docs/prism-ledger-ops.md#blocks-balances-and-reorgs)
   describes what runs past 60 s look like.
-- **Operator route error codes:** an operator route's error body carries its
-  error code. It keeps `"error": "<message>"` and gains a sibling `"code"`:
-  `read_timeout` for `/audit/latest` when its run hits its 60 s, and
-  `integrity_report_unavailable` for the integrity routes when a run
-  failed, timed out or was abandoned. A 404 keeps its resource key. Before,
-  only `/public/v1/*` errors carried a code, and an operator route's error
-  was `{"error": "<message>"}` alone; `/public/v1/*` responses are
+- **#940:** an operator route's error body carries its error code. Every
+  error from `/audit/*`, `/owed`, `/miners/<id>/status` and
+  `/payouts/<id>/status` keeps `"error": "<message>"` and gains a sibling
+  `"code"`, for example `{"code":"read_timeout","error":"the read timed out;
+  try again shortly"}`; a 404 keeps its resource key (`block_hash`,
+  `fanout_txid` or `audit_commitment_leaf_hex`). Before, only `/public/v1/*`
+  errors carried a code. A frontend that is stopping answers 503
+  `frontend_stopping` on `/audit/latest` and the integrity routes. The
+  listener's own 401 and 405 carry no code, and `/public/v1/*` responses are
   unchanged ([API behaviour](#api-behaviour)).
 - **#846 (#739):** `backfill-ctv` accepts a CTV set that a 2.x ledger stored
   under its sorted-key digest, and compares every column a verified set
@@ -677,14 +683,18 @@ No metric counts these yet; match them in the frontends' logs:
 
 ### API behaviour
 
-- **Operator route errors:** every error from an
-  operator route, one outside `/public/v1/*`, keeps its `"error"` message and
-  gains a sibling `"code"`. A probe or alert that matches on the code must
-  still accept a body without one while any 3.1.1 frontend answers, and
-  after a rollback. `/public/v1/*` errors are unchanged.
+- **Operator route errors** (#940): every error from an operator route,
+  one outside `/public/v1/*`, keeps its `"error"` message and gains a
+  sibling `"code"`: `bad_request` (400), `not_found` (404), `read_timeout`,
+  `integrity_report_unavailable` and `frontend_stopping` (503), or
+  `internal_error` (500). A probe that matches on the code must treat a
+  missing `code` as not reported, never as a match or as healthy, and fall
+  back to the status while any 3.1.1 frontend answers, and after a
+  rollback. `/public/v1/*` errors are unchanged.
 - **`/audit/carry-forward-integrity` and `/audit/ledger-integrity`** (#833):
-  a failed, timed-out or abandoned run answers 503 with the code
-  `integrity_report_unavailable`; its message names the step that failed,
+  a failed or timed-out run answers 503 with the code
+  `integrity_report_unavailable`, and one a stopping frontend abandoned,
+  `frontend_stopping`; its message names the step that failed,
   when that run started and when the next may start. A report is reused for
   5 minutes after its run ends, so it can be up to 5 minutes plus its run
   time old, and it adds three fields: `computed_at` (when its run started),
@@ -740,8 +750,9 @@ No metric counts these yet; match them in the frontends' logs:
      the tools and the `public-api` service. The mixed window below is
      supported, but keep it short.
   5. **Re-vendor the alert rules** once the last 3.1.1 frontend is gone
-     ([Alert rules](#alert-rules)), and add an alert on `found block not
-     recorded` ([Log lines to alert on](#log-lines-to-alert-on)).
+     ([Alert rules](#alert-rules)), and add alerts on the
+     [log lines to alert on](#log-lines-to-alert-on), above all `found
+     block not recorded`.
 
   **While 3.1.1 and 3.1.2 frontends serve together:**
   - only 3.1.2 frontends apply the authorize budget, share an address's
@@ -822,7 +833,10 @@ No metric counts these yet; match them in the frontends' logs:
 - **To 3.1.1:** replace the binaries with 3.1.1's, one node (one frontend)
   at a time. Nothing in the database needs undoing.
   - **Roll the alert rules back first,** or at least remove
-    `PrismPayoutRevisionListenerDown`. Otherwise each 3.1.1 frontend that
+    `PrismPayoutRevisionListenerDown`. Re-vendoring 3.1.1's rules does not
+    remove it from Grafana: provisioning deletes a rule only through
+    `deleteRules`, so delete its UID, `qbit-prism-revision-listener-down`,
+    explicitly. Otherwise each 3.1.1 frontend that
     has had a miner in the last 15 minutes warns when the 10-minute dwell
     ends, or up to 4 minutes later, because 3.1.1 doesn't export the gauge
     and the rule carries the last reading for 4 minutes (#869).
@@ -931,10 +945,12 @@ changes.
   before its append starts (#892); a block-only enqueue whose connection
   dropped mid-transaction, which is followed as unknown rather than run
   again; and a found block whose first append attempt fails with an error
-  that is not a passing condition, such as 57014 from an expired
-  `statement_timeout` or 25006 from a read-only database, which is not run
-  again and shows only as the WARN `share persistence failed`, with no
-  block hash. An append already past its own-log check can still
+  that is not a passing condition, such as 25006 from a read-only database
+  or 57014 from an expired `statement_timeout`, which is not run again and
+  shows only as 3.1.1 showed it: the WARN `share persistence failed` with no
+  block hash, or, for an error after the miner's answer deadline, the WARN
+  `share outcome unknown at the acknowledgement deadline` and then
+  `unknown share outcome resolved` with `outcome=error`. An append already past its own-log check can still
   commit after a frontend stop (#884).
 - **#860:** #868 runs issued-job saves two at a time; the issue stays open.
 - **#933's second item:** a failed `accept()` that never clears is logged

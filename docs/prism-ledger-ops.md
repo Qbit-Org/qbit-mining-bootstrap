@@ -3099,9 +3099,13 @@ Match the message's start, `found block not recorded`, in the frontends' logs
 and page on it: each line is a block the pool found and will never offer.
 A found block whose first attempt met a deliberate refusal or an error that
 is not a passing condition (57014, 25006, a protocol error) is not retried
-and does not log this line: it keeps the answer and the log line it had
-before, for a share-pass append the WARN `share persistence failed`, which
-names no block hash.
+and does not log this line: it keeps the answer and the log lines it had
+before. Those are the WARN `share persistence failed`, which names no block
+hash, when the error came before the miner's answer deadline (25006 from a
+read-only database, say), or, when it came after (57014 from an expired
+`statement_timeout`, at the default settings), the WARN `share outcome
+unknown at the acknowledgement deadline` with its `block_hash`, then
+`unknown share outcome resolved` with `outcome=error`.
 
 ### Deadlines
 

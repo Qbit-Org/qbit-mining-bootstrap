@@ -113,7 +113,10 @@ re-vendors while a frontend still runs an image from before #834 sees this
 warning on it once it has served miners for 10 minutes; upgrade the frontends
 first: re-vendor it only once every frontend runs 3.1.2. The same holds the
 other way: before a frontend goes back to an image from before #834, such as
-3.1.1, roll this rule back or remove it. Otherwise that frontend, once it has
+3.1.1, remove this rule. Re-vendoring the earlier rules is not enough, since
+omission alone does not remove an existing Grafana rule: delete its UID,
+`qbit-prism-revision-listener-down`, through provisioning's `deleteRules`, as
+for any retired UID above. Otherwise that frontend, once it has
 had an authorized miner in the last 15 minutes, warns when the 10-minute dwell
 ends, or up to 4 minutes later: once the gauge is gone, the rule still
 carries that frontend's last reading of 1 for 4 minutes (#869). The
