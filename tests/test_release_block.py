@@ -78,7 +78,23 @@ def fail(message):
 
 
 repo = state["repo"]
-if args[:2] == ["run", "list"]:
+if args[:2] == ["run", "list"] and option("--workflow") == "prism-load-l3.yml":
+    # The tag's own L3 runs: push runs on the commit, one per tag pushed there.
+    tag_l3 = state.get("tag_l3", "success")
+    if tag_l3 == "unreachable":
+        fail("HTTP 502")
+    if tag_l3 == "shape":
+        print(json.dumps({"workflow_runs": []}))
+        sys.exit(0)
+    status, conclusion = {
+        "success": ("completed", "success"), "other-tag": ("completed", "success"),
+        "failure": ("completed", "failure"), "in_progress": ("in_progress", ""),
+    }.get(tag_l3, (None, None))
+    print(json.dumps([] if status is None else [{
+        "databaseId": 700, "headBranch": "v0.0.1" if tag_l3 == "other-tag" else state["tag"],
+        "status": status, "conclusion": conclusion, "url": f"https://github.com/{repo}/actions/runs/700",
+    }]))
+elif args[:2] == ["run", "list"]:
     if state["ci"] == "unreachable":
         fail("error connecting to api.github.com")
     commit = option("--commit")
@@ -338,10 +354,10 @@ class ReleaseBlockTests(unittest.TestCase):
                 ["gpg", "--batch", "--with-colons", "--list-secret-keys"],
                 env=cls.env, check=True, capture_output=True, text=True, timeout=60,
             ).stdout
+            cls.key = next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
         except BaseException:
             cls.tearDownClass()
             raise
-        cls.key = next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -358,7 +374,7 @@ class ReleaseBlockTests(unittest.TestCase):
         self.tmp.mkdir()
         self.log = self.base / "gh.log"
         self.state_file = self.base / "gh-state.json"
-        self.state = {"repo": REPO, "origin": str(self.origin), "ci": "success", "l3": "passed", "l3_run": L3_RUN}
+        self.state = {"repo": REPO, "origin": str(self.origin), "tag": TAG, "ci": "success", "l3": "passed", "l3_run": L3_RUN}
         git("init", "--quiet", "--bare", str(self.origin), cwd=self.base, env=self.env)
         git("init", "--quiet", "-b", "main", str(self.work), cwd=self.base, env=self.env)
         for key, value in (
@@ -594,7 +610,7 @@ class ReleaseBlockTests(unittest.TestCase):
                 if l3 != "failed":
                     self.assertIn("a tag_dry_run can't: its suite run is not a pull request run", result.stderr)
                     self.assertIn("gets that run only from release-candidate applied after its last change", result.stderr)
-                self.assertNotIn("prism-l3-collated", [call[5] for call in self.gh_calls() if call[:2] == ["run", "download"]])
+                self.assertNotIn("prism-l3-collated", [call[6] for call in self.gh_calls() if call[:2] == ["run", "download"]])
 
     def test_tables_and_verdict_the_tag_would_promote_must_be_a_pass(self) -> None:
         # Attempt 1 of the run passed and uploaded both artifacts; a later
@@ -614,7 +630,8 @@ class ReleaseBlockTests(unittest.TestCase):
                 self.assertNotIn("L3 passed", result.stdout)
                 if collated != "unreachable":
                     self.assertIn(f"a tag on {self.release} would not carry a passing L3 verdict", result.stderr)
-                    self.assertIn(f"gh run rerun {L3_RUN} --repo {REPO} --failed", result.stderr)
+                    self.assertIn(f"re-run all its jobs (gh run rerun {L3_RUN} --repo {REPO}, not --failed)", result.stderr)
+                    self.assertIn("Get a new pull request run of the suite on this tree", result.stderr)
 
     def test_a_newer_verdict_whose_run_is_unknown_is_refused(self) -> None:
         cases = {
@@ -666,11 +683,19 @@ class ReleaseBlockTests(unittest.TestCase):
         self.assertIn(f"{TAG} is public, but gh release create failed", first.stderr)
         public = git("--git-dir", str(self.origin), "rev-parse", f"refs/tags/{TAG}", cwd=self.base, env=self.env)
         self.state["release_fails"] = False
+        # The rerun reads what the tag's own L3 run did, so a pull request
+        # verdict that a tag would no longer promote doesn't stop it.
+        self.state["l3"] = "missing"
         self.log.unlink()
         second = self.run_block(self.release)
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertIn(f"L3 passed on {TAG}: https://github.com/{REPO}/actions/runs/700", second.stdout)
         self.assertEqual(git("--git-dir", str(self.origin), "rev-parse", f"refs/tags/{TAG}", cwd=self.base, env=self.env), public)
-        self.assertEqual([call[:3] for call in self.gh_calls() if call[:2] == ["release", "create"]], [["release", "create", TAG]])
+        calls = self.gh_calls()
+        self.assertEqual([call[:3] for call in calls if call[:2] == ["release", "create"]], [["release", "create", TAG]])
+        self.assertIn(["run", "list", "--repo", REPO, "--workflow", "prism-load-l3.yml", "--commit", self.release,
+                       "--event", "push", "--limit", "100", "--json", "databaseId,headBranch,status,conclusion,url"], calls)
+        self.assertEqual([call for call in calls if call[:1] == ["api"] or call[:2] == ["run", "download"]], [])
         # The rerun checks everything again, so CI gone red refuses it too,
         # and says the tag is public.
         self.state["ci"] = "failure"
@@ -754,7 +779,53 @@ class ReleaseBlockTests(unittest.TestCase):
                 commit = self.head()
                 self.git("push", "--quiet", "origin", "main")
                 self.assertRefused(self.run_block(commit), wanted)
-                self.assertNotIn("prism-l3-collated", [call[5] for call in self.gh_calls() if call[:2] == ["run", "download"]])
+                self.assertNotIn("prism-l3-collated", [call[6] for call in self.gh_calls() if call[:2] == ["run", "download"]])
+
+    def make_the_tag_public_without_a_release(self) -> None:
+        self.state["release_fails"] = True
+        first = self.run_block(self.release)
+        self.assertIn(f"{TAG} is public, but gh release create failed", first.stderr)
+        self.state["release_fails"] = False
+        self.log.unlink()
+
+    def assertRefusedWithTheTagPublic(self, result: subprocess.CompletedProcess[str], *wanted: str) -> None:
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"Not creating the release for {TAG}, which is public at {self.release}: ", result.stderr)
+        self.assertNotIn("Not tagging", result.stderr)
+        for text in wanted:
+            self.assertIn(text, result.stderr)
+        self.assertNotIn(["release", "create"], [call[:2] for call in self.gh_calls()])
+
+    def test_a_rerun_with_the_tag_public_needs_the_tag_s_own_l3_run_to_pass(self) -> None:
+        self.make_the_tag_public_without_a_release()
+        cases = {
+            "in_progress": f"{TAG}'s L3 run https://github.com/{REPO}/actions/runs/700 is in_progress: wait for it",
+            "failure": f"{TAG}'s L3 run https://github.com/{REPO}/actions/runs/700 concluded failure",
+            "none": f"{TAG} has no L3 run",
+            "other-tag": f"{TAG} has no L3 run",
+            "shape": "gh listed the L3 runs in a shape this block doesn't know",
+            "unreachable": "could not list the tag's L3 runs",
+        }
+        for tag_l3, wanted in cases.items():
+            with self.subTest(tag_l3=tag_l3):
+                self.state["tag_l3"] = tag_l3
+                self.assertRefusedWithTheTagPublic(self.run_block(self.release), wanted)
+
+    def test_on_a_rerun_every_check_after_the_tag_lookup_says_the_tag_is_public(self) -> None:
+        self.make_the_tag_public_without_a_release()
+        self.assertRefusedWithTheTagPublic(
+            self.run_block(self.release, CARGO="/nonexistent/cargo"),
+            "check-version-skew: cannot run /nonexistent/cargo",
+        )
+
+    def test_only_the_release_tag_is_pushed_whatever_push_follow_tags_says(self) -> None:
+        # Another annotated v* tag in this clone, on an ancestor of the release.
+        self.git("config", "push.followTags", "true")
+        self.git("tag", "--annotate", "-m", "a stray tag", "v3.1.2-rc.9", self.c311)
+        result = self.run_block(self.release)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        pushed = git("--git-dir", str(self.origin), "tag", "--list", cwd=self.base, env=self.env)
+        self.assertEqual(pushed.splitlines(), [TAG])
 
 
 if __name__ == "__main__":

@@ -87,7 +87,13 @@ A `v*` tag on GitHub is permanent. The `release-tags` ruleset
 and has no bypass list, and no rule restricts creating one: any writer can
 create a `v*` tag at any commit, and then no one can take it back. So a `v*`
 tag reaches GitHub only through the block below, which pushes exactly
-`refs/tags/v<version>`, and only after its checks. From a clone, never run
+`refs/tags/v<version>` (`--no-follow-tags`, whatever the clone's
+`push.followTags`), and only after its checks. The block tags only a commit
+on `main`. A release tagged on its release or development branch instead, as
+3.0.0, 3.1.0 and the 3.x pre-releases were, has no block of its own: tagging
+one is the release coordinator's decision, after the same checks by hand,
+and its tag is pushed by name alone
+(`git push --no-follow-tags origin refs/tags/v<version>`). From a clone, never run
 `git push --tags`, `git push --follow-tags` (or push with `push.followTags`
 set) or `git push --mirror`, which push local tags as they are; push a branch
 by name (`git push origin <branch>`). Never run `gh release create` without
@@ -142,6 +148,25 @@ pre-release part, such as `3.2.0-rc.1`, is published as a pre-release:
     refuse "could not list origin's main: git says why above"
   grep -Fqx "$sha" "$tmp/main.txt" ||
     refuse "$sha is on origin's main only through a merge commit, so it is a pull request's head, not a commit GitHub made on main: tag the commit gh pr view <pr> --json mergeCommit prints"
+  remote=$(git ls-remote --tags origin "refs/tags/$tag") ||
+    refuse "could not read origin's tags: look with git ls-remote --tags origin $tag"
+  public=$(printf '%s\n' "$remote" | awk -v ref="refs/tags/$tag" '$2 == ref { print $1 }')
+  existing=
+  if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
+    at=$(git rev-parse "refs/tags/$tag^{commit}") || refuse "$tag does not point at a commit"
+    [ "$at" = "$sha" ] || [ -n "$public" ] ||
+      refuse "this clone has a tag $tag at $at that origin doesn't: delete it (git tag -d $tag) and run this again"
+    [ "$at" = "$sha" ] ||
+      refuse "origin's $tag is at $at, not $sha, and a v* tag can't be moved: inspect it (git show $tag)"
+    [ -z "$public" ] || [ "$public" = "$(git rev-parse "refs/tags/$tag")" ] ||
+      refuse "origin's $tag is not the tag this clone has: run this again"
+    git verify-tag "$tag" ||
+      refuse "$tag is at $sha, but its signature doesn't verify here: if someone else signed it, import their public key; if it is this clone's and unsigned, and origin doesn't have it, delete it (git tag -d $tag) and run this again"
+    existing=1
+    [ -z "$public" ] || stage="Not creating the release for $tag, which is public at $sha"
+  elif [ -n "$public" ]; then
+    refuse "origin has $tag, but this clone didn't fetch it: run this again"
+  fi
   got=$(git show "${sha}:VERSION" 2>/dev/null) || refuse "$sha has no VERSION file"
   [ "$got" = "$version" ] || refuse "VERSION at $sha is $got, not ${version}: check version= and sha="
   git show "${sha}:doc/release-notes-$version.md" > "$tmp/source.md" 2>/dev/null ||
@@ -158,25 +183,6 @@ pre-release part, such as `3.2.0-rc.1`, is published as a pre-release:
   python3 -I "$tmp/tree/scripts/check_version_skew.py" --root "$tmp/tree" ||
     refuse "the crates, Cargo.toml and both Cargo.lock files at $sha don't all say $version, or cargo couldn't read them: scripts/check_version_skew.py says which above (it needs cargo on PATH)"
   printf 'On main: %s, VERSION %s, notes dated\n' "$sha" "$version"
-  remote=$(git ls-remote --tags origin "refs/tags/$tag") ||
-    refuse "could not read origin's tags: look with git ls-remote --tags origin $tag"
-  public=$(printf '%s\n' "$remote" | awk -v ref="refs/tags/$tag" '$2 == ref { print $1 }')
-  existing=
-  if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
-    at=$(git rev-parse "refs/tags/$tag^{commit}") || refuse "$tag does not point at a commit"
-    [ "$at" = "$sha" ] || [ -n "$public" ] ||
-      refuse "this clone has a tag $tag at $at that origin doesn't: delete it (git tag -d $tag) and run this again"
-    [ "$at" = "$sha" ] ||
-      refuse "origin's $tag is at $at, not $sha, and a v* tag can't be moved: inspect it (git show $tag)"
-    [ -z "$public" ] || [ "$public" = "$(git rev-parse "refs/tags/$tag")" ] ||
-      refuse "origin's $tag is not the tag this clone has: run this again"
-    git verify-tag "$tag" ||
-      refuse "$tag is at $sha, but its signature doesn't verify here: if someone else made it, import their public key"
-    existing=1
-    [ -z "$public" ] || stage="Not creating the release for $tag, which is public at $sha"
-  elif [ -n "$public" ]; then
-    refuse "origin has $tag, but this clone didn't fetch it: run this again"
-  fi
   gh run list --repo "$repo" --workflow ci.yml --commit "$sha" --event push --limit 100 \
     --json databaseId,headSha,status,conclusion,url > "$tmp/ci.json" ||
     refuse "could not list CI's runs: check gh auth status, then look with gh run list --repo $repo --workflow ci.yml --commit $sha"
@@ -201,12 +207,37 @@ for run in runs:
         print(f"CI passed: {url}")
 sys.exit("\n".join(problems) or None)
 EOF
-  git show "${sha}:scripts/prism_l3_promote.py" > "$tmp/l3_promote.py" 2>/dev/null ||
-    refuse "$sha has no scripts/prism_l3_promote.py"
-  tree=$(git rev-parse "$sha^{tree}")
-  python3 -I "$tmp/l3_promote.py" --repo "$repo" --tree "$tree" --run-id 0 --out "$tmp/l3.json" >/dev/null ||
-    refuse "scripts/prism_l3_promote.py could not decide"
-  python3 -I - "$tmp/l3.json" "$tree" "$sha" "$repo" "$tmp/l3run.txt" <<'EOF' || refuse "a tag on $sha would not carry a passing L3 verdict"
+  if [ -n "$public" ]; then
+    gh run list --repo "$repo" --workflow prism-load-l3.yml --commit "$sha" --event push --limit 100 \
+      --json databaseId,headBranch,status,conclusion,url > "$tmp/tagl3.json" ||
+      refuse "could not list the tag's L3 runs: check gh auth status, then look with gh run list --repo $repo --workflow prism-load-l3.yml --commit $sha"
+    python3 -I - "$tmp/tagl3.json" "$tag" "$repo" <<'EOF' || refuse "the tag's own L3 run has not passed"
+import json, sys
+path, tag, repo = sys.argv[1:]
+runs = json.load(open(path, encoding="utf-8"))
+if not isinstance(runs, list) or not all(isinstance(run, dict) for run in runs):
+    sys.exit("gh listed the L3 runs in a shape this block doesn't know")
+runs = [run for run in runs if run.get("headBranch") == tag]
+if not runs:
+    sys.exit(f"{tag} has no L3 run: if its push started none yet, wait, and look with gh run list --repo {repo} --workflow prism-load-l3.yml --event push")
+problems = []
+for run in runs:
+    number, url = run.get("databaseId"), run.get("url")
+    if run.get("status") != "completed":
+        problems.append(f"{tag}'s L3 run {url} is {run.get('status')}: wait for it (gh run watch {number} --repo {repo}) and run this again")
+    elif run.get("conclusion") != "success":
+        problems.append(f"{tag}'s L3 run {url} concluded {run.get('conclusion')}: read it (gh run view {number} --repo {repo}); publishing the release anyway is the release coordinator's decision")
+    else:
+        print(f"L3 passed on {tag}: {url}")
+sys.exit("\n".join(problems) or None)
+EOF
+  else
+    git show "${sha}:scripts/prism_l3_promote.py" > "$tmp/l3_promote.py" 2>/dev/null ||
+      refuse "$sha has no scripts/prism_l3_promote.py"
+    tree=$(git rev-parse "$sha^{tree}")
+    python3 -I "$tmp/l3_promote.py" --repo "$repo" --tree "$tree" --run-id 0 --out "$tmp/l3.json" >/dev/null ||
+      refuse "scripts/prism_l3_promote.py could not decide"
+    python3 -I - "$tmp/l3.json" "$tree" "$sha" "$repo" "$tmp/l3run.txt" <<'EOF' || refuse "a tag on $sha would not carry a passing L3 verdict"
 import json, sys
 path, tree, sha, repo, out = sys.argv[1:]
 decision = json.load(open(path, encoding="utf-8"))
@@ -234,14 +265,14 @@ if type(run) is not int or run <= 0:
     sys.exit(f"L3: scripts/prism_l3_promote.py named run {run}, not a run id")
 open(out, "w", encoding="utf-8").write(f"{run}\n")
 EOF
-  read -r l3run < "$tmp/l3run.txt"
-  gh run download "$l3run" --repo "$repo" -n prism-l3-collated -D "$tmp/collated" ||
-    refuse "could not download prism-l3-collated from L3 run $l3run, which the tag's run promotes: look with gh run view $l3run --repo $repo, and run this again"
-  python3 -I - "$tmp/collated" "$tree" "$l3run" "$repo" <<'EOF' || refuse "a tag on $sha would not carry a passing L3 verdict"
+    read -r l3run < "$tmp/l3run.txt"
+    gh run download "$l3run" --repo "$repo" -n prism-l3-collated -D "$tmp/collated" ||
+      refuse "could not download prism-l3-collated from L3 run $l3run, which the tag's run promotes: look with gh run view $l3run --repo $repo, and run this again"
+    python3 -I - "$tmp/collated" "$tree" "$l3run" "$repo" <<'EOF' || refuse "a tag on $sha would not carry a passing L3 verdict"
 import json, os, sys
 folder, tree, run, repo = sys.argv[1:]
 url = f"https://github.com/{repo}/actions/runs/{run}"
-again = f"A later attempt of run {url} replaced the tables and verdict a tag promotes (prism-l3-collated) with ones that don't pass, as a re-run whose build failed after the binaries expired does, so the tag's run would fail. Re-run that run's failed jobs (gh run rerun {run} --repo {repo} --failed), which runs the suite again, or get a new pull request run (docs/releasing.md), and run this again"
+again = f"A later attempt of run {url} replaced the tables and verdict a tag promotes (prism-l3-collated) with ones that don't pass, as a re-run does when the 3-day binaries have expired and its build fails or doesn't run, so the tag's run would fail. Get a new pull request run of the suite on this tree (docs/releasing.md), or, while that run's pull request is still open, re-run all its jobs (gh run rerun {run} --repo {repo}, not --failed), and run this again"
 try:
     verdict = json.load(open(os.path.join(folder, "verdict.json"), encoding="utf-8"))
 except (OSError, ValueError) as error:
@@ -252,6 +283,7 @@ if not os.path.isfile(os.path.join(folder, "collated.md")):
     sys.exit(f"L3: prism-l3-collated has no collated.md, which the tag's run reads.\n{again}")
 print(f"L3 passed: {url}")
 EOF
+  fi
   if [ -z "$existing" ]; then
     git tag -s "$tag" "$sha" -m "qbit-mining-bootstrap $version"
     made=1
@@ -259,7 +291,7 @@ EOF
   fi
   if [ -z "$public" ]; then
     made=
-    git push origin "refs/tags/$tag"
+    git push --no-follow-tags origin "refs/tags/$tag"
   fi
   gh release create "$tag" --repo "$repo" --verify-tag --prerelease="$prerelease" \
     --title "qbit-mining-bootstrap $version" \
@@ -308,9 +340,16 @@ do, unless all of these hold:
   verdict for the tree: a re-run whose build fails after the binaries (kept 3
   days) have expired uploads tables with no verdict. The tag's run would then
   promote the run and fail on the missing verdict, after the release is
-  public.
-- `v<version>` doesn't exist yet, or it points at the commit and its
-  signature verifies (see below).
+  public. The block then says to get a new pull request run of the tree, or,
+  while that run's pull request is open, to re-run all its jobs: re-running
+  only the failed ones finds the expired binaries missing again.
+- `v<version>` doesn't exist yet, or it points at the commit, is the tag
+  `origin` has and its signature verifies (see below). The block looks
+  right after the commit's place on `main`, so on a rerun every later
+  refusal says the tag is public.
+- On a rerun once the tag is public, the tag's own L3 run has finished and
+  passed, in place of the L3 check above: the block reads what the tag's run
+  did instead of predicting it.
 
 Each check reads GitHub as it is when the block runs, so after fixing the
 cause, or once a run finishes, run the block again. While the tag doesn't
@@ -407,10 +446,14 @@ never be moved or deleted (`release-tags.json` in
 the block again: it finds the tag, requires it to point at the commit, be
 the tag `origin` has and verify, checks the commit again, skips `git tag`
 and `git push` for a tag that is already there, and creates the release from
-the same notes. A tag this clone has that `origin` doesn't, from a push that
-failed, it pushes once it verifies. If a check refuses on such a rerun, it
-says the tag is public and the release wasn't created: publishing the
-release anyway is the release coordinator's decision. If
+the same notes. For L3 it no longer asks what a tag would promote: it
+requires the tag's own run of `prism-load-l3.yml` (a push run on the commit
+for that tag) to have finished and passed, and while it is still going,
+says to wait. A tag this clone has that `origin` doesn't, from a push that
+failed, it pushes once it verifies, after the checks a tag that isn't public
+gets. If a check after its tag lookup refuses on such a rerun, it says the
+tag is public and the release wasn't created: publishing the release anyway is the release
+coordinator's decision. If
 `gh release view v<version>` already shows a release, inspect it instead.
 
 Pushing a `v*` tag also runs the L3 production-window matrix

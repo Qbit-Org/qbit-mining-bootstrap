@@ -97,7 +97,7 @@ def run_check(root: Path, **env_overrides: str) -> subprocess.CompletedProcess[s
 class CheckVersionSkewTests(unittest.TestCase):
     def test_matching_version_file_and_crates_pass(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             write_workspace(
                 root,
                 workspace_version="3.0.0",
@@ -118,7 +118,7 @@ class CheckVersionSkewTests(unittest.TestCase):
         # notices its lockfile keeping the previous release's version.
         for lockfile in ("Cargo.lock", FUZZ_LOCK):
             with self.subTest(lockfile=lockfile), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
+                root = Path(tmp).resolve()
                 write_workspace(
                     root,
                     workspace_version="3.1.2",
@@ -135,7 +135,7 @@ class CheckVersionSkewTests(unittest.TestCase):
 
     def test_a_registry_package_named_like_a_workspace_crate_is_not_its_entry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             write_workspace(
                 root,
                 workspace_version="3.1.2",
@@ -154,7 +154,7 @@ class CheckVersionSkewTests(unittest.TestCase):
         for lockfile in ("Cargo.lock", FUZZ_LOCK):
             for case, (packages, message) in cases.items():
                 with self.subTest(lockfile=lockfile, case=case), tempfile.TemporaryDirectory() as tmp:
-                    root = Path(tmp)
+                    root = Path(tmp).resolve()
                     write_workspace(
                         root,
                         workspace_version="3.1.2",
@@ -166,7 +166,7 @@ class CheckVersionSkewTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 1, result.stdout)
                     self.assertIn(f"{root / lockfile} {message}", result.stderr)
             with self.subTest(lockfile=lockfile, case="not TOML"), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
+                root = Path(tmp).resolve()
                 write_workspace(
                     root, workspace_version="3.1.2", version_file="3.1.2\n", crates={"alpha": None}
                 )
@@ -177,7 +177,7 @@ class CheckVersionSkewTests(unittest.TestCase):
 
     def test_missing_release_notes_for_version_fail(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             write_workspace(
                 root,
                 workspace_version="3.1.2",
@@ -193,7 +193,7 @@ class CheckVersionSkewTests(unittest.TestCase):
 
     def test_version_file_behind_the_workspace_names_every_crate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             write_workspace(
                 root,
                 workspace_version="3.0.0",
@@ -211,7 +211,7 @@ class CheckVersionSkewTests(unittest.TestCase):
         # skew this check exists for; the manifests are never grepped, so the
         # literal is caught through Cargo's own resolution.
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             write_workspace(
                 root,
                 workspace_version="3.0.0",
@@ -227,7 +227,7 @@ class CheckVersionSkewTests(unittest.TestCase):
     def test_empty_missing_or_malformed_version_file_fails(self) -> None:
         for content in ("", "\n", "3.0.0\n3.0.0\n", "v3.0.0\n", " 3.0.0\n", "three\n"):
             with self.subTest(content=content), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
+                root = Path(tmp).resolve()
                 write_workspace(
                     root,
                     workspace_version="3.0.0",
@@ -238,7 +238,7 @@ class CheckVersionSkewTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn("VERSION must hold exactly one SemVer line", result.stderr)
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             write_workspace(
                 root, workspace_version="3.0.0", version_file=None, crates={"alpha": None}
             )
@@ -248,7 +248,7 @@ class CheckVersionSkewTests(unittest.TestCase):
 
     def test_unusable_cargo_is_reported_rather_than_passing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             write_workspace(
                 root,
                 workspace_version="3.0.0",
