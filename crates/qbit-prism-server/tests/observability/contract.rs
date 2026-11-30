@@ -183,7 +183,7 @@ pub fn expected(populated: bool) -> Census {
         "counter",
         &labels(
             "reason",
-            "global_limit,username_limit,ip_limit,malformed_frame_budget,unknown_job_budget,authorize_budget",
+            "global_limit,username_limit,ip_limit,malformed_frame_budget,unknown_job_budget,authorize_budget,payout_validation_busy",
         ),
         &[],
     );

@@ -1034,8 +1034,12 @@ impl<C> Session<C> {
             Reason::MalformedFrameBudget => &mut self.malformed_frames,
             Reason::UnknownJobBudget => &mut self.unknown_jobs,
             Reason::AuthorizeBudget => &mut self.authorize_attempts,
-            // Admission limits are decided before a session exists.
-            Reason::GlobalLimit | Reason::UsernameLimit | Reason::IpLimit => return true,
+            // Admission limits are decided before a session exists, or by
+            // the backend for every session at once.
+            Reason::GlobalLimit
+            | Reason::UsernameLimit
+            | Reason::IpLimit
+            | Reason::PayoutValidationBusy => return true,
         };
         if budget.charge() {
             return true;

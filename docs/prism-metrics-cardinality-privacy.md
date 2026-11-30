@@ -7,14 +7,15 @@ generated from registry descriptors or the inventory document. The census
 compares every family name and type, requires one HELP and TYPE per family, and
 compares every sample name and complete label tuple. Duplicate samples fail.
 
-The current bound is **64 families and 679 series**, including histogram
-`_bucket`, `_sum`, `_count` and `le="+Inf"` series. Startup has **244 series**:
-first-offer, advisory-lock and refresh metadata exist, but their 434 derived
-series remain absent until observations occur, and the hashrate rollup lag declares metadata
+The current bound is **108 families and 1125 series**, including histogram
+`_bucket`, `_sum`, `_count` and `le="+Inf"` series. Startup has **329 series**:
+histogram metadata exists, but derived series remain absent until observations
+occur (434 for the first-offer, advisory-lock and refresh histograms alone),
+and the hashrate rollup lag declares metadata
 without a sample until its loop starts, which it never does while
 `PRISM_HASHRATE_ROLLUP_ENABLED=0`. The three node gauges are registered unknown
 at startup and carry no labels. All 14 rejection reasons, two ACK outcomes,
-two pool outcomes, six lock/outcome pairs, two collectors, ten task kinds, six
+two pool outcomes, six lock/outcome pairs, two collectors, ten task kinds, seven
 connection refusal reasons, four stale-job causes and three revision-work results are covered. Bucket bounds
 are independently pinned, including ACK's 15/20-second buckets and CTV chunk
 rows' one-row bucket and the landing ladder from 0.25 through 600 seconds.
@@ -57,6 +58,11 @@ enters them.
 `qbit_prism_stratum_difficulty_hints_total{outcome}`, whose eight closed
 outcomes are present at zero from startup: 8 startup and 8 populated series.
 A hint's worker, username and difficulty never enter the exposition.
+#933 adds one closed value to an existing family,
+`qbit_prism_stratum_connection_refusals_total{reason="payout_validation_busy"}`,
+present at zero from startup: 1 startup and 1 populated series, for 329 and
+1125 in all and still 108 families. The refused session's username and payout
+address enter neither the exposition nor the WARN that reports the refusals.
 Adjacent node/rollup additions are outside this branch's census and must be
 combined explicitly when integrating another metrics change.
 

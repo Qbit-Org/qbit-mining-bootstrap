@@ -4236,14 +4236,18 @@ impl MiningBackend for Coordinator {
         let flight = self.identities.flight(address);
         let _flight = tokio::time::timeout_at(deadline, flight.lock())
             .await
-            .map_err(|_| payout_identity::busy())?;
+            .map_err(|_| self.identities.refuse(&self.metrics))?;
         if let Some(identity) = self.identities.cached(address) {
             return Ok(worker(identity));
         }
         // One slot covers the address and, when the node refuses it, the
         // fallback, so a definitive refusal is never lost to a second wait
         // under the spent bound.
-        let slot = self.identities.validation_slot(deadline).await?;
+        let slot = self
+            .identities
+            .validation_slot(deadline)
+            .await
+            .ok_or_else(|| self.identities.refuse(&self.metrics))?;
         let resolve = |address: String| async move {
             let validation = self
                 .rpc
