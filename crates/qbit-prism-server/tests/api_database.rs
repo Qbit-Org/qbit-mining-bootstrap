@@ -807,7 +807,7 @@ async fn integrity_routes_run_one_report_at_a_time_under_their_own_timeout() {
         .expect("the request answers at the stop")
         .unwrap();
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{stopped}");
-    assert_eq!(stopped["code"], "integrity_report_unavailable", "{stopped}");
+    assert_eq!(stopped["code"], "frontend_stopping", "{stopped}");
     assert!(
         stopped["error"]
             .as_str()

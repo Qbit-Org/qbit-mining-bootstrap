@@ -1012,7 +1012,7 @@ impl LatestEvidence {
         let mut outcome = match next {
             NextEvidence::Reuse(run) => return run.response(),
             NextEvidence::Stopping => {
-                return Err(ApiError::upstream(
+                return Err(ApiError::frontend_stopping(
                     "the frontend is stopping, so it starts no latest-evidence run",
                 ))
             }
@@ -1082,7 +1082,7 @@ impl LatestEvidence {
                         ),
                     }),
                 },
-                () = evidence_stopping(stop) => Err(ApiError::upstream(
+                () = evidence_stopping(stop) => Err(ApiError::frontend_stopping(
                     "the frontend stopped during the latest-evidence run",
                 )),
             };

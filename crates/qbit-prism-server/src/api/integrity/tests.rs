@@ -301,7 +301,8 @@ async fn a_run_that_panics_leaves_nothing_in_flight() {
 
 /// A stopping frontend abandons its run in flight: the run's future, and so
 /// its connection, is dropped at once, the waiting request answers that the
-/// frontend stopped, and nothing is left in flight. It starts no run after.
+/// frontend stopped, with the code `frontend_stopping`, and nothing is left in
+/// flight. It starts no run after, and says so with the same code.
 #[tokio::test]
 async fn a_stop_abandons_the_run_in_flight_and_starts_none() {
     let (stop, stopping) = watch::channel(false);
@@ -326,7 +327,7 @@ async fn a_stop_abandons_the_run_in_flight_and_starts_none() {
         .unwrap()
         .unwrap()
         .unwrap_err();
-    assert_eq!(error.code, "integrity_report_unavailable");
+    assert_eq!(error.code, "frontend_stopping");
     assert!(
         error
             .message
@@ -345,11 +346,12 @@ async fn a_stop_abandons_the_run_in_flight_and_starts_none() {
     // The abandoned run's failure, while it is reused, and after that the
     // refusal to start one: either way no run starts.
     let refused = reports.answer_request_with(unstarted).await.unwrap_err();
-    assert_eq!(refused.code, "integrity_report_unavailable");
+    assert_eq!(refused.code, "frontend_stopping");
     // Longer than the abandoned run took, so its failure is no longer reused.
     let run = reports.lock().latest.clone().unwrap();
     tokio::time::sleep(run.ended - run.started + Duration::from_millis(10)).await;
     let refused = reports.answer_request_with(unstarted).await.unwrap_err();
+    assert_eq!(refused.code, "frontend_stopping");
     assert!(
         refused.message.starts_with("the frontend is stopping"),
         "{}",

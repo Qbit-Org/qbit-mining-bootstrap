@@ -197,8 +197,8 @@ async fn audit_latest_read_timeouts_answer_503_read_timeout() {
     );
 }
 
-/// The integrity routes answer a run that fails, and a frontend that starts
-/// none, with 503 and the code `integrity_report_unavailable`.
+/// The integrity routes answer a run that fails with 503 and the code
+/// `integrity_report_unavailable`.
 #[tokio::test]
 async fn integrity_routes_without_a_report_answer_503_integrity_report_unavailable() {
     let routes = router(
@@ -222,14 +222,68 @@ async fn integrity_routes_without_a_report_answer_503_integrity_report_unavailab
         );
         assert_eq!(body.as_object().unwrap().len(), 2, "{path}: {body}");
     }
+}
+
+/// A stopping frontend answers `/audit/latest` and the integrity routes with
+/// 503 and the code `frontend_stopping`: the requests waiting for a run it
+/// abandons, and those that find it stopping and start none.
+#[tokio::test]
+async fn a_stopping_frontend_answers_503_frontend_stopping() {
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    // Each run waits for a connection the 30 s default checkout never gets.
+    let routes = router(state().with_shutdown(stopping));
+    let latest = tokio::spawn(send(routes.clone(), "GET", "/audit/latest"));
+    let integrity = tokio::spawn(send(
+        routes.clone(),
+        "GET",
+        "/audit/carry-forward-integrity",
+    ));
+    // Both runs start before the stop.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stop.send_replace(true);
+    let (latest, integrity) = tokio::time::timeout(Duration::from_secs(5), async {
+        (latest.await.unwrap(), integrity.await.unwrap())
+    })
+    .await
+    .expect("the waiting requests answer at the stop");
+    assert_eq!(latest.0, StatusCode::SERVICE_UNAVAILABLE, "{}", latest.1);
+    assert_eq!(
+        latest.1,
+        r#"{"code":"frontend_stopping","error":"the frontend stopped during the latest-evidence run"}"#
+    );
+    assert_eq!(
+        integrity.0,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        integrity.1
+    );
+    let body: Value = serde_json::from_str(&integrity.1).unwrap();
+    assert_eq!(body["code"], "frontend_stopping", "{body}");
+    let message = body["error"].as_str().unwrap();
+    assert!(
+        message.starts_with("the frontend stopped during the carry-forward integrity report run; ")
+            && message.ends_with("; the frontend is stopping and starts no other run"),
+        "{message}"
+    );
+    assert_eq!(body.as_object().unwrap().len(), 2, "{body}");
+
     let (_stop, stopping) = tokio::sync::watch::channel(true);
     let routes = router(state().with_shutdown(stopping));
-    let (status, body) = send(routes, "GET", "/audit/carry-forward-integrity").await;
+    let (status, body) = send(routes.clone(), "GET", "/audit/latest").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(
         body,
-        r#"{"code":"integrity_report_unavailable","error":"the frontend is stopping, so it starts no carry-forward integrity report run"}"#
+        r#"{"code":"frontend_stopping","error":"the frontend is stopping, so it starts no latest-evidence run"}"#
     );
+    for path in ["/audit/carry-forward-integrity", "/audit/ledger-integrity"] {
+        let (status, body) = send(routes.clone(), "GET", path).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+        assert_eq!(
+            body,
+            r#"{"code":"frontend_stopping","error":"the frontend is stopping, so it starts no carry-forward integrity report run"}"#,
+            "{path}"
+        );
+    }
 }
 
 /// The `/public/v1` error body, and the public listener's refusal of an

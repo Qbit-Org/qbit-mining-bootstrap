@@ -114,7 +114,9 @@ impl Run {
 
     /// The route's answer: the report with when it was computed, its age now
     /// and how long the run took, or a 503 saying why there is none and when
-    /// another run may start, which a `stopping` frontend never does.
+    /// another run may start, which a `stopping` frontend never does. Without
+    /// a report, a `stopping` frontend answers `frontend_stopping`, whatever
+    /// ended the run, since it produces no other: ask another frontend.
     fn response(&self, reuse: Duration, stopping: bool) -> ApiResult<Value> {
         let now = Instant::now();
         let computed_at = self
@@ -141,10 +143,15 @@ impl Run {
                         next.as_secs_f64()
                     )
                 };
-                Err(ApiError::integrity_unavailable(format!(
+                let message = format!(
                     "{reason}; that run started at {computed_at}, {:.0} s ago, and no report is current; {next}",
                     age.as_secs_f64()
-                )))
+                );
+                Err(if stopping {
+                    ApiError::frontend_stopping(message)
+                } else {
+                    ApiError::integrity_unavailable(message)
+                })
             }
         }
     }
@@ -222,7 +229,7 @@ impl IntegrityReports {
         let mut outcome =
             match next {
                 Next::Reuse(run) => return run.response(self.reuse, self.stopped()),
-                Next::Stopping => return Err(ApiError::integrity_unavailable(
+                Next::Stopping => return Err(ApiError::frontend_stopping(
                     "the frontend is stopping, so it starts no carry-forward integrity report run",
                 )),
                 Next::Wait(outcome) => outcome,

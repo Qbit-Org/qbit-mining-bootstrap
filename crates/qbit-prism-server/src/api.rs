@@ -587,6 +587,15 @@ impl ApiError {
             message: message.into(),
         }
     }
+    /// This frontend is shutting down and starts no run for the route: ask
+    /// again later, or ask another frontend.
+    fn frontend_stopping(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "frontend_stopping",
+            message: message.into(),
+        }
+    }
     /// The `Retry-After` delay an error carries, in seconds.
     fn retry_after(&self) -> Option<u64> {
         (self.code == AUDIT_ARTIFACT_BUSY).then_some(AUDIT_ARTIFACT_RETRY_AFTER_SECONDS)

@@ -1658,8 +1658,9 @@ per twice the failed run's time: a run that keeps failing holds its
 connection at most about half the time. A frontend nobody asks runs none. For a report on demand, run `self-check`.
 
 A stopping frontend abandons its run in flight and starts no other: the
-waiting requests answer 503 `integrity_report_unavailable` at once, the
-run's connection closes, and PostgreSQL ends the report within about a second
+waiting requests answer 503 `frontend_stopping` at once, as does every later
+request while no report is current, the run's connection closes, and
+PostgreSQL ends the report within about a second
 (`client_connection_check_interval`, set for the run's connection where the
 server supports it, PostgreSQL 14 and later), so a stop never waits on a
 report.
@@ -1704,7 +1705,7 @@ frontend decodes each new piece of evidence once; a run that fails before the
 decode decodes nothing. A failure is never served again: the request that
 waited for it gets its error (404 `not_found` while no evidence exists, 503
 `read_timeout` when the run or one of its reads timed out, 503
-`upstream_unavailable` when the frontend stopped), and the next request starts
+`frontend_stopping` when the frontend stopped), and the next request starts
 a run. A stopping frontend abandons its run in flight and starts none.
 
 The 60 s is a fixed bound, as the integrity reports' is, not the run's worst
@@ -1810,21 +1811,26 @@ before. For example:
 {"block_hash":"<64 hex>","code":"not_found","error":"unknown PRISM block"}
 ```
 
-| `code` | Status | When |
-| --- | --- | --- |
-| `bad_request` | 400 | The route refuses a path segment or parameter, such as a malformed hash |
-| `not_found` | 404 | No such route, block, fanout or audit commitment; no evidence yet for `/audit/latest`; or an audit view whose stored body cannot be served (`error` says which) |
-| `read_timeout` | 503 | Any route but the integrity routes: a statement passed its statement timeout or a connection checkout waited out its pool's timeout; or an `/audit/latest` run passed its 60 s |
-| `integrity_report_unavailable` | 503 | The integrity routes have no current report: their run failed, timed out or ended without an outcome, or the frontend is stopping (`error` says which) |
-| `upstream_unavailable` | 503 | `/audit/latest` on a stopping frontend |
-| `internal_error` | 500 | Any other failure; the frontend's log has the cause |
+Every code an operator route sends, and the listener's own refusals, which
+send none:
+
+| `code` | Status | Meaning | What a probe does |
+| --- | --- | --- | --- |
+| `bad_request` | 400 | The route refuses a path segment or parameter, such as a malformed hash | Fix the request; retrying it unchanged fails the same way |
+| `not_found` | 404 | No such route, block, fanout or audit commitment; no evidence yet for `/audit/latest`; or an audit view whose stored body cannot be served (`error` says which) | Expected for an object that does not exist; investigate when it must exist, or when `error` names its audit bundle body |
+| `read_timeout` | 503 | Any route but the integrity routes: a statement passed its statement timeout or a connection checkout waited out its pool's timeout; or an `/audit/latest` run passed its 60 s | Ask again shortly; one that persists means a slow or saturated database or ledger pool |
+| `integrity_report_unavailable` | 503 | The integrity routes have no current report: their run failed, timed out or ended without an outcome (`error` says which, and when the next run may start) | Ask again after the time `error` gives; when it persists, read the failing step in `error` and run `self-check` |
+| `frontend_stopping` | 503 | This frontend is shutting down and starts no run for the route: the requests waiting on the run it abandons, and every later one that finds no current answer | Not a database or node fault: ask the other frontend, or this one again after its restart |
+| `internal_error` | 500 | Any other failure; the frontend's log has the cause | Alert; read the frontend's log |
+| none | 401 | `{"error":"unauthorized"}`: `PRISM_OPERATOR_BEARER_TOKEN` is set and the request does not present it | Fix the probe's credential |
+| none | 405 | `{"error":"method not allowed"}`: a method other than GET, HEAD or OPTIONS | Use GET or HEAD |
 
 A code is one of these fixed values and never carries request input. The
 message's wording may change between releases; match probes and alerts on
-the status and `code`, not on `error`. The integrity routes have one code
-for every way a run ends without a report, and `error` names which; on the
-other routes a timeout (`read_timeout`) and a server fault (`internal_error`)
-never share a code.
+the status and `code`, not on `error`. A timeout, a missing integrity report,
+a stopping frontend and a server fault each have their own code; within the
+integrity routes one code covers every way a run ends without a report, and
+`error` names which.
 
 The key is added; nothing is renamed or removed, so a client that reads
 `error` is unaffected. A frontend before 3.1.2 sends the same body without
@@ -1833,12 +1839,9 @@ to 3.1.1, a probe that matches on `code` must treat a missing `code` as not
 reported, never as a match or as healthy, and fall back to the status; from
 such a frontend only the message tells the 503 causes apart.
 
-The listener's own refusals carry no `code`: `401` `{"error":"unauthorized"}`
-when `PRISM_OPERATOR_BEARER_TOKEN` is set and the request does not present
-it, and `405` `{"error":"method not allowed"}` for a method other than GET,
-HEAD or OPTIONS. `/healthz` and `/metrics` keep their own bodies. The `/public/v1/*`
-routes, on either listener, keep their unchanged `prism.dashboard.error.v1`
-body, `{"schema":"prism.dashboard.error.v1","error":{"code":...,"message":...,"request_id":null}}`
+`/healthz` and `/metrics` keep their own bodies. The `/public/v1/*` routes, on
+either listener, keep their unchanged `prism.dashboard.error.v1` body,
+`{"schema":"prism.dashboard.error.v1","error":{"code":...,"message":...,"request_id":null}}`
 (see [the public dashboard API](public-dashboard-api/README.md)).
 
 ## Block capture and payout divergence (#478)
