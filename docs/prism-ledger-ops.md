@@ -3110,7 +3110,7 @@ None of this was observed in #447, and the exact reconciliation says the
 share path was never affected; it is why the outcome is guarded rather than
 only documented.
 
-**The guard.** Two places, one per form of `BEGIN`:
+**The guard.** Three places, one per form of `BEGIN`:
 
 - `ledger::shielded_begin` runs `Transaction::begin` on an already
   checked-out connection in a task of its own and joins it. `Ledger::begin`
@@ -3142,6 +3142,12 @@ only documented.
   completion only once the whole batch is in: a cancel after the `BEGIN`
   reply but before the end of the batch retires the connection as well. The
   test proves it by also holding only the batch's closing `ReadyForQuery`.
+- The difficulty-hint write (#872) opens its transaction with
+  `BEGIN; SET LOCAL statement_timeout = N; SET LOCAL synchronous_commit = local`
+  as one simple query, through `connect::CustomBegin`. It borrows the
+  connection as the append's guard does and retires it the same way once the
+  statement has been handed to SQLx, unless the reply was read whole. A
+  guard that sent nothing returns its connection untouched.
 
 On the successful path the guard changed nothing: before #802 an append was
 the same ten round trips on one connection, followed by SQLx's own release

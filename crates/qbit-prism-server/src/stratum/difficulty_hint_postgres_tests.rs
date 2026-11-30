@@ -159,22 +159,29 @@ async fn held_hint(raw: &str, admin: &PgPool, schema: &str) -> Result<()> {
             locker.rollback().await?;
             // The same pooled connection, idle outside any transaction (as
             // the server reports it above) and back at the pool's own timeout.
+            // The pool counts a returning connection idle just before it
+            // queues it, so a checkout in that instant opens another
+            // connection: look until the hint's own comes round.
+            let mut offered = None;
             for _ in 0..100 {
                 if pool.num_idle() > 0 {
-                    break;
+                    let mut connection = pool.acquire().await?;
+                    let (again, setting): (i32, String) = sqlx::query_as("SELECT pg_backend_pid(),current_setting('statement_timeout')||' '||current_setting('synchronous_commit')")
+                        .fetch_one(&mut *connection)
+                        .await?;
+                    if again == pid {
+                        offered = Some(setting);
+                        break;
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let mut connection = pool.acquire().await?;
-            let (again, setting): (i32, String) = sqlx::query_as("SELECT pg_backend_pid(),current_setting('statement_timeout')||' '||current_setting('synchronous_commit')")
-                .fetch_one(&mut *connection)
-                .await?;
-            ensure!(again == pid, "the hint ran on {pid}, the pool offered {again}");
+            let setting = offered
+                .with_context(|| format!("the hint ran on {pid}, which the pool never offered again"))?;
             ensure!(
                 setting == "15s remote_apply",
                 "the connection kept the hint's settings: {setting}"
             );
-            drop(connection);
             // The rolled-back decrease changed nothing.
             let kept = ledger.worker_difficulty("primary", "rig", 900).await?;
             ensure!(kept.as_ref().map(|hint| hint.difficulty) == Some(64.0), "{kept:?}");

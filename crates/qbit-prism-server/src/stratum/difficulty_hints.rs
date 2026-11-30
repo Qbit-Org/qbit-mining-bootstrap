@@ -639,7 +639,11 @@ impl DifficultyHints {
                 // connection; or the server's cancel, which SQLx takes for a
                 // broken connection and closes it (with a warning). A closed
                 // pool closes it at once. Either way the transaction ends on
-                // the server. Dropped during the `COMMIT`, the write may have
+                // the server, unless the connection itself has stalled: the
+                // `ROLLBACK` then cannot be sent, and the transaction stays
+                // open with its locks until the session ends, as any
+                // transaction on a stalled connection does. Dropped during
+                // the `COMMIT`, the write may have
                 // committed: `timed_out`, an unknown outcome, and the next
                 // hint applies on top of either (the ledger keeps the newer
                 // evidence and lowers only a higher row).
