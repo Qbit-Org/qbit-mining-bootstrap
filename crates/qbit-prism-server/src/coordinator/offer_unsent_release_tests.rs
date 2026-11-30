@@ -940,7 +940,8 @@ async fn a_shutdown_leaves_the_attempts_own_return_of_its_unsent_reservation_to_
                 let line = unsent_lost_line(&log, &block)
                     .with_context(|| format!("no ALERT for the unreturned reservation:\n{log}"))?;
                 ensure!(
-                    line.contains("failure=no stop budget was left to return it at shutdown"),
+                    line.contains("failure=no stop budget was left to return it at shutdown")
+                        && line.contains("refused before dispatch (HTTP 503 Service Unavailable)"),
                     "the ALERT does not say why: {line}"
                 );
                 ensure!(
@@ -1004,12 +1005,20 @@ async fn a_shutdown_leaves_the_attempts_own_return_of_its_unsent_reservation_to_
 /// the node never ran that it finally could not return to `pending`.
 const UNSENT_LOST: &str = "ALERT: the reservation of a found block whose submitblock call the node never ran could not be returned to pending; the block will be settled as delivery unknown and not offered again unless an operator recovers it";
 
-/// The line of `log` that logs [`UNSENT_LOST`] at ERROR for `block`.
+/// The line of `log` that logs [`UNSENT_LOST`] at ERROR for `block`, saying
+/// why nothing was sent.
 fn unsent_lost_line<'a>(log: &'a str, block: &str) -> Option<&'a str> {
     let block = format!("block={block}");
-    log.lines()
-        .find(|line| line.contains("ERROR") && line.contains(UNSENT_LOST) && line.contains(&block))
+    log.lines().find(|line| {
+        line.contains("ERROR")
+            && line.contains(UNSENT_LOST)
+            && line.contains(&block)
+            && line.contains("why=")
+    })
 }
+
+/// The `why` of an attempt dropped holding its unsent reservation.
+const DROPPED_BEFORE_THE_SEND: &str = "stopped before its submitblock call was sent";
 
 /// How the hand-back at shutdown fails, in the test below.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1103,8 +1112,8 @@ async fn an_unsent_reservation_the_hand_back_cannot_return_is_logged_as_an_alert
                     HandBack::TimesOut => "failure=its return at shutdown timed out",
                     HandBack::Fails => "failure=its return at shutdown failed",
                     _ => "failure=its reservation is held by another claim, or by none",
-                }),
-                "the ALERT does not say what failed: {line}"
+                }) && line.contains(DROPPED_BEFORE_THE_SEND),
+                "the ALERT does not say what failed, or why nothing was sent: {line}"
             );
             ensure!(
                 row.state == "offer_reserved" && row.token.is_some() && row.outcome.is_none(),
@@ -1227,8 +1236,8 @@ async fn an_unsent_reservation_whose_deferred_return_ends_unreturned_is_logged_a
                         "failure=its deferred return expired with the claim's lease at shutdown"
                     }
                     _ => "failure=its deferred return failed at shutdown",
-                }),
-                "the ALERT does not say what failed: {line}"
+                }) && line.contains(DROPPED_BEFORE_THE_SEND),
+                "the ALERT does not say what failed, or why nothing was sent: {line}"
             );
             ensure!(
                 row.state == "offer_reserved" && row.token.is_some() && row.outcome.is_none(),

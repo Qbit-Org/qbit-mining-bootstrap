@@ -150,15 +150,15 @@ impl UnsentOffer {
 }
 
 /// How a failed attempt's claim is released.
-#[derive(Clone, Copy)]
 enum Release {
     /// The ordinary release: the row keeps its state.
     Claim,
     /// The attempt held an offer reservation that provably never ran on the
     /// node: the release returns it to `pending`, due at once with
     /// `due_now`, else after the pending backoff; the reason starts with
-    /// `OFFER_NOT_SENT_REASON_PREFIX`.
-    Unsent { due_now: bool },
+    /// `OFFER_NOT_SENT_REASON_PREFIX`. `why` is what [`UnsentOffer::hold`]
+    /// recorded, for the `ALERT` if it can never be returned.
+    Unsent { due_now: bool, why: String },
 }
 
 /// A claimed row's processing, owning the claim while it runs.
@@ -228,7 +228,10 @@ impl Attempt {
         let (reason, release) = match self.unsent.take() {
             Some(Unsent { why, due_now, .. }) => {
                 tracing::warn!(%error,%block,"the attempt failed holding an offer reservation the node never ran; returning the reservation to pending");
-                (unsent_reason(&why, &error), Release::Unsent { due_now })
+                (
+                    unsent_reason(&why, &error),
+                    Release::Unsent { due_now, why },
+                )
             }
             None => {
                 tracing::warn!(%error,%block,"candidate remains recoverable");
@@ -267,7 +270,7 @@ impl Attempt {
                 Some(Unsent { why, .. }) => {
                     tracing::warn!(%block,"the shutdown stopped an attempt holding an offer reservation the node never ran; returning the reservation to pending");
                     let reason = unsent_reason(why, &anyhow::anyhow!("stopped at shutdown"));
-                    return_unsent_reservation(ledger, &self.claim, &reason, true).await
+                    return_unsent_reservation(ledger, &self.claim, why, &reason, true).await
                 }
                 None => {
                     ledger
@@ -281,27 +284,30 @@ impl Attempt {
         } else {
             tokio::time::timeout(budget, release).await.ok()
         };
-        match (released, unsent.is_some()) {
+        match (released, unsent.as_ref().map(|unsent| unsent.why.as_str())) {
             (Some(Ok(_)), _) => {}
-            (Some(Err(release)), true) => unsent_reservation_lost(
+            (Some(Err(release)), Some(why)) => unsent_reservation_lost(
                 block,
+                why,
                 format_args!("its return at shutdown failed: {release:#}"),
             ),
-            (Some(Err(release)), false) => {
+            (Some(Err(release)), None) => {
                 tracing::warn!(%release,%block,"candidate claim release at shutdown failed; the claim waits for its expiry")
             }
-            (None, true) if budget.is_zero() => unsent_reservation_lost(
+            (None, Some(why)) if budget.is_zero() => unsent_reservation_lost(
                 block,
+                why,
                 format_args!("no stop budget was left to return it at shutdown"),
             ),
-            (None, true) => unsent_reservation_lost(
+            (None, Some(why)) => unsent_reservation_lost(
                 block,
+                why,
                 format_args!("its return at shutdown timed out after {budget:?}"),
             ),
-            (None, false) if budget.is_zero() => {
+            (None, None) if budget.is_zero() => {
                 tracing::warn!(%block,"candidate claim release at shutdown had no budget left; the claim waits for its expiry")
             }
-            (None, false) => {
+            (None, None) => {
                 tracing::warn!(%block,"candidate claim release at shutdown timed out; the claim waits for its expiry")
             }
         }
@@ -313,9 +319,13 @@ impl FailedAttempt {
         &self.claim.candidate.block_hash
     }
 
-    /// The release returns an offer reservation the node never ran.
-    fn unsent(&self) -> bool {
-        matches!(self.release, Release::Unsent { .. })
+    /// Why nothing was sent, when the release returns an offer reservation
+    /// the node never ran.
+    fn unsent_why(&self) -> Option<&str> {
+        match &self.release {
+            Release::Unsent { why, .. } => Some(why),
+            Release::Claim => None,
+        }
     }
 
     fn lease_remaining_ms(&self) -> u128 {
@@ -380,10 +390,16 @@ impl FailedAttempt {
         at_shutdown: bool,
         stopping: bool,
     ) -> Result<bool> {
-        match self.release {
-            Release::Unsent { due_now } => {
-                return_unsent_reservation(ledger, &self.claim, &self.reason, due_now || stopping)
-                    .await
+        match &self.release {
+            Release::Unsent { due_now, why } => {
+                return_unsent_reservation(
+                    ledger,
+                    &self.claim,
+                    why,
+                    &self.reason,
+                    *due_now || stopping,
+                )
+                .await
             }
             Release::Claim if at_shutdown => {
                 ledger
@@ -406,11 +422,14 @@ impl FailedAttempt {
 /// return it, so the
 /// next claim, on any frontend, settles the block as delivery unknown and
 /// never offers it. Logged as an `ALERT` with the block hash, the same line
-/// on every path; `failure` says which. An ordinary claim release that fails
-/// the same way keeps its WARN.
-fn unsent_reservation_lost(block: &str, failure: std::fmt::Arguments<'_>) {
+/// on every path; `failure` says which, and `why` why nothing was sent
+/// ([`UnsentOffer::hold`]): a block the carry gate withdrew was withheld on
+/// purpose, and must not be submitted by hand. An ordinary claim release
+/// that fails the same way keeps its WARN.
+fn unsent_reservation_lost(block: &str, why: &str, failure: std::fmt::Arguments<'_>) {
     tracing::error!(
         %block,
+        %why,
         %failure,
         "ALERT: the reservation of a found block whose submitblock call the node never ran could not be returned to pending; the block will be settled as delivery unknown and not offered again unless an operator recovers it"
     );
@@ -465,6 +484,7 @@ fn unsent_reason(why: &str, error: &anyhow::Error) -> String {
 async fn return_unsent_reservation(
     ledger: &Ledger,
     claim: &CandidateClaim,
+    why: &str,
     reason: &str,
     due_now: bool,
 ) -> Result<bool> {
@@ -494,6 +514,7 @@ async fn return_unsent_reservation(
             if still_unsent {
                 unsent_reservation_lost(
                     &claim.candidate.block_hash,
+                    why,
                     format_args!("its reservation is held by another claim, or by none"),
                 );
             }
@@ -553,9 +574,10 @@ impl Unreleased {
         let now = tokio::time::Instant::now();
         self.deferred.retain(|deferred| {
             let live = now < deferred.failed.lease_end;
-            if !live && deferred.failed.unsent() {
+            if let (false, Some(why)) = (live, deferred.failed.unsent_why()) {
                 unsent_reservation_lost(
                     deferred.failed.block(),
+                    why,
                     format_args!("its deferred return expired with the claim's lease"),
                 );
             } else if !live {
@@ -632,9 +654,10 @@ impl Unreleased {
         for deferred in self.deferred.drain(..) {
             let failed = deferred.failed;
             if tokio::time::Instant::now() >= failed.lease_end {
-                if failed.unsent() {
+                if let Some(why) = failed.unsent_why() {
                     unsent_reservation_lost(
                         failed.block(),
+                        why,
                         format_args!(
                             "its deferred return expired with the claim's lease at shutdown"
                         ),
@@ -653,16 +676,19 @@ impl Unreleased {
                     block = %failed.block(),
                     "deferred candidate claim release at shutdown found the claim no longer held"
                 ),
-                Err(error) if failed.unsent() => unsent_reservation_lost(
-                    failed.block(),
-                    format_args!("its deferred return failed at shutdown: {error:#}"),
-                ),
-                Err(error) => tracing::warn!(
-                    %error,
-                    block = %failed.block(),
-                    lease_remaining_ms = failed.lease_remaining_ms(),
-                    "deferred candidate claim release failed at shutdown; the row waits for its lease"
-                ),
+                Err(error) => match failed.unsent_why() {
+                    Some(why) => unsent_reservation_lost(
+                        failed.block(),
+                        why,
+                        format_args!("its deferred return failed at shutdown: {error:#}"),
+                    ),
+                    None => tracing::warn!(
+                        %error,
+                        block = %failed.block(),
+                        lease_remaining_ms = failed.lease_remaining_ms(),
+                        "deferred candidate claim release failed at shutdown; the row waits for its lease"
+                    ),
+                },
             }
         }
     }

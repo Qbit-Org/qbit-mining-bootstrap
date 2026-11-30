@@ -1178,9 +1178,11 @@ ERROR, once, the same line on every path:
 ALERT: the reservation of a found block whose submitblock call the node never ran could not be returned to pending; the block will be settled as delivery unknown and not offered again unless an operator recovers it
 ```
 
-`block=` holds the block hash and `failure=` which try failed, as in `its
-return at shutdown timed out after 5s` or `its deferred return expired with
-the claim's lease`. An ordinary claim release that fails the same way keeps
+`block=` holds the block hash, `why=` why nothing was sent (as in `the
+attempt holding the reservation taken by <instance> stopped before its
+submitblock call was sent`, or a refusal the node answered), and `failure=`
+which try failed, as in `its return at shutdown timed out after 5s` or `its
+deferred return expired with the claim's lease`. An ordinary claim release that fails the same way keeps
 its WARN. Nothing in the pool returns the reservation after this line: the
 next claim, on any frontend, settles the block as delivery unknown and never
 calls `submitblock` for it. Act at once, because the block can only win
@@ -1192,9 +1194,12 @@ while its parent is still the chain tip:
    `pending`, finished, or has an `offered_at_ms`, a write the frontend had
    stopped waiting for committed after all, or another frontend offered it:
    nothing to do.
-2. If it is still `offer_reserved`, or `reconciliation` with outcome
-   `unknown`, and has no `offered_at_ms`, the block was never sent. To offer
-   it, submit its stored bytes to the node by hand while its parent is still
+2. If `why=` says the carry gate moved, or this node's journal stopped
+   claiming ownership, the block was withheld on purpose (3.1 dual writer):
+   never submit it by hand; leave it to its settlement.
+3. Otherwise, if it is still `offer_reserved`, or `reconciliation` with
+   outcome `unknown`, and has no `offered_at_ms`, the block was never sent.
+   To offer it, submit its stored bytes to the node by hand while its parent is still
    the tip, on standard input, since a block's hex is larger than one
    command-line argument may be: `psql "$PRISM_DATABASE_URL" -Atc "SELECT
    encode(block_bytes,'hex') FROM qbit_block_candidate_outbox WHERE
@@ -1203,7 +1208,7 @@ while its parent is still the chain tip:
    so once the block is active the row lands and finishes `submitted`, as
    any recovered reservation does. Never set the row back to `pending` by
    hand: a claim may be settling it.
-3. If the parent is no longer the tip, the block cannot win: leave the row
+4. If the parent is no longer the tip, the block cannot win: leave the row
    to its settlement.
 
 **Parked candidates.** A claim parks a row it must not use instead of
