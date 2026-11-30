@@ -298,6 +298,9 @@ impl Attempt {
                 block,
                 format_args!("its return at shutdown timed out after {budget:?}"),
             ),
+            (None, false) if budget.is_zero() => {
+                tracing::warn!(%block,"candidate claim release at shutdown had no budget left; the claim waits for its expiry")
+            }
             (None, false) => {
                 tracing::warn!(%block,"candidate claim release at shutdown timed out; the claim waits for its expiry")
             }
@@ -397,8 +400,10 @@ impl FailedAttempt {
 }
 
 /// The final failure to return an offer reservation the node never ran: the
-/// hand-back at shutdown failed or timed out, or a deferred release ended
-/// with its lease or failed at shutdown. Nothing else will return it, so the
+/// hand-back at shutdown failed, timed out or had no budget, a deferred
+/// release ended with its lease or failed at shutdown, or the return found
+/// the reservation held by another claim, or by none. Nothing else will
+/// return it, so the
 /// next claim, on any frontend, settles the block as delivery unknown and
 /// never offers it. Logged as an `ALERT` with the block hash, the same line
 /// on every path; `failure` says which. An ordinary claim release that fails
@@ -448,7 +453,9 @@ fn unsent_reason(why: &str, error: &anyhow::Error) -> String {
 ///   token after the read;
 /// - another token, or none, holds the row: `Ok(false)`. A write whose
 ///   COMMIT committed although its reply was lost reads this way, which is
-///   the case.
+///   the case. A row that is still an unsent reservation, though, is now
+///   another holder's to settle as delivery unknown: that loss is logged
+///   ([`unsent_reservation_lost`]).
 ///
 /// If the read fails too, the write's error is kept and retried. The
 /// caller's deadline bounds all of it: a statement it cuts off is either
@@ -483,7 +490,15 @@ async fn return_unsent_reservation(
         Ok((true, ..)) | Ok((false, true, true)) | Err(_) => Err(error),
         Ok((false, true, false)) if due_now => ledger.release_recovery_claim(claim, reason).await,
         Ok((false, true, false)) => ledger.release_candidate_claim(claim, reason).await,
-        Ok((false, false, _)) => Ok(false),
+        Ok((false, false, still_unsent)) => {
+            if still_unsent {
+                unsent_reservation_lost(
+                    &claim.candidate.block_hash,
+                    format_args!("its reservation is held by another claim, or by none"),
+                );
+            }
+            Ok(false)
+        }
     }
 }
 

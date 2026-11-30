@@ -1082,9 +1082,11 @@ return it (an attempt that is sending or recording keeps the whole wait, and
 so does one that is writing its unsent reservation back to `pending` itself:
 cut, that write would run on in the database holding the row lock that the
 hand-back's same write then waits for). If the section's own bound ends
-during that write, the shutdown keeps driving it to the end of the 20 s
-budget, logging `shutdown leaves a found block's attempt to finish returning
-its unsent offer reservation to pending`. No new row is claimed
+during that write, the shutdown first logs its `ALERT` line saying recovery
+reconciles the offer as unknown, which then does not apply, and keeps
+driving the write to the end of the 20 s budget,
+logging `shutdown leaves a found block's attempt to finish returning its
+unsent offer reservation to pending`. No new row is claimed
 once the signal arrived. Only then does it stop;
 the landing that follows is left to the next claim, which lands the `offered`
 row without another offer. Without this, a restart between the reservation
@@ -1167,9 +1169,10 @@ leaves the write to finish within its 20 s budget rather than cutting it
 
 **An unsent reservation that could not be returned (3.1.2).** When the
 frontend's last try to return a reservation the node never ran fails (the
-hand-back at shutdown failed, ran out of its bound or had no budget left,
-or a deferred release ended with the claim's lease or failed at shutdown),
-it logs at ERROR, once, the same line on every path:
+hand-back at shutdown failed, ran out of its bound or had no budget left, a
+deferred release ended with the claim's lease or failed at shutdown, or the
+return found the reservation held by another claim, or by none), it logs at
+ERROR, once, the same line on every path:
 
 ```
 ALERT: the reservation of a found block whose submitblock call the node never ran could not be returned to pending; the block will be settled as delivery unknown and not offered again unless an operator recovers it
@@ -1192,9 +1195,11 @@ while its parent is still the chain tip:
 2. If it is still `offer_reserved`, or `reconciliation` with outcome
    `unknown`, and has no `offered_at_ms`, the block was never sent. To offer
    it, submit its stored bytes to the node by hand while its parent is still
-   the tip: `qbit-cli submitblock "$(psql "$PRISM_DATABASE_URL" -Atc "SELECT
+   the tip, on standard input, since a block's hex is larger than one
+   command-line argument may be: `psql "$PRISM_DATABASE_URL" -Atc "SELECT
    encode(block_bytes,'hex') FROM qbit_block_candidate_outbox WHERE
-   block_hash = '<hash>'")"`. The settlement reads the chain, not the offer,
+   block_hash = '<hash>'" | qbit-cli -stdin submitblock`. The settlement
+   reads the chain, not the offer,
    so once the block is active the row lands and finishes `submitted`, as
    any recovered reservation does. Never set the row back to `pending` by
    hand: a claim may be settling it.
