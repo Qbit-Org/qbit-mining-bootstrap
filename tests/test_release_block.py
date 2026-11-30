@@ -2,9 +2,12 @@
 """The release block in docs/releasing.md refuses before it tags anything.
 
 A pushed `v*` tag can't be moved or deleted (.github/rulesets/release-tags.json),
-so the block must refuse, before `git tag`, a commit that isn't on main, a
-VERSION that isn't the version, notes without a release date, CI that hasn't
-passed on the commit, and an L3 verdict that a tag wouldn't carry as a pass.
+so the block must refuse, before `git tag`, a commit that isn't on main or
+that only a merge commit brought onto it (a pull request's head), a VERSION
+that isn't the version, crates or lock files that say another version, notes
+without a release date, CI that hasn't passed on the commit, and an L3 run a
+tag wouldn't carry as a pass: its verdict for the tree, or the tables and
+verdict (`prism-l3-collated`) the tag's promote job downloads.
 
 These tests run the block exactly as the guide prints it, with only its
 `version=` and `sha=` lines filled in, in an interactive bash fed from stdin
@@ -13,8 +16,10 @@ subdirectory of a temporary clone. `origin` is a bare repository; `gh` is a
 fake, first on PATH, that answers from a state file; the signing key is a
 throwaway one in a temporary GNUPGHOME. Git and gpg read only the temporary
 HOME, GIT_CONFIG_GLOBAL and GNUPGHOME: never this checkout's or the host's
-configuration. L3's decision is the real scripts/prism_l3_promote.py, which
-the block reads from the commit it would tag.
+configuration. L3's decision is the real scripts/prism_l3_promote.py, and the
+version check the real scripts/check_version_skew.py (with the real cargo, on
+a one-crate workspace), both of which the block reads from the commit it
+would tag.
 """
 
 from __future__ import annotations
@@ -33,6 +38,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 GUIDE = ROOT / "docs" / "releasing.md"
 PROMOTE = ROOT / "scripts" / "prism_l3_promote.py"
+SKEW = ROOT / "scripts" / "check_version_skew.py"
+CRATE = "qbit-relblk"
+FUZZ_LOCK = "crates/qbit-prism-server/fuzz/Cargo.lock"
 REPO = "Qbit-Org/qbit-mining-bootstrap"
 VERSION = "3.1.2"
 TAG = f"v{VERSION}"
@@ -74,15 +82,20 @@ if args[:2] == ["run", "list"]:
     if state["ci"] == "unreachable":
         fail("error connecting to api.github.com")
     commit = option("--commit")
+    if state["ci"] == "shape":
+        print(json.dumps({"total_count": 0}))
+        sys.exit(0)
     runs = {
         "none": [],
         "success": [("completed", "success")],
         "failure": [("completed", "success"), ("completed", "failure")],
         "cancelled": [("completed", "cancelled")],
         "in_progress": [("in_progress", "")],
+        "other-commit": [("completed", "success")],
     }[state["ci"]]
+    head = "f" * 40 if state["ci"] == "other-commit" else commit
     print(json.dumps([
-        {"databaseId": 900 + n, "headSha": commit, "status": status, "conclusion": conclusion,
+        {"databaseId": 900 + n, "headSha": head, "status": status, "conclusion": conclusion,
          "url": f"https://github.com/{repo}/actions/runs/{900 + n}"}
         for n, (status, conclusion) in enumerate(runs)
     ]))
@@ -124,6 +137,33 @@ elif args[:1] == ["api"] and args[1] == f"repos/{repo}/actions/runs/{state['l3_r
         "html_url": f"https://github.com/{repo}/actions/runs/{state['l3_run']}",
         "pull_requests": [{"number": 900}],
     }))
+elif args[:2] == ["run", "download"] and option("-n") == "prism-l3-collated":
+    # What the tag's promote job downloads. "no-verdict" is what a later
+    # attempt whose build failed after the binaries expired leaves.
+    collated = state.get("collated", "ok")
+    if collated == "unreachable":
+        fail("HTTP 502")
+    asked = [json.loads(line) for line in log.read_text().splitlines()]
+    tree = next(
+        call[1].split("name=prism-l3-verdict-", 1)[1].split("&", 1)[0]
+        for call in reversed(asked)
+        if call[:1] == ["api"] and "artifacts?name=prism-l3-verdict-" in call[1]
+    )
+    folder = pathlib.Path(option("-D"))
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "plan.json").write_text("{}")
+    if collated != "no-tables":
+        (folder / "collated.md").write_text("## L3 suite `l3-full`\n")
+    if collated != "no-verdict":
+        (folder / "verdict.json").write_text(json.dumps({
+            "schema": "qbit.prism.l3-verdict.v1",
+            "tree": "0" * 40 if collated == "other-tree" else tree,
+            "suite": "l3-full",
+            "complete": True,
+            "planned": 33,
+            "gated_runs": 33,
+            "passed": collated != "failed",
+        }))
 elif args[:2] == ["run", "download"]:
     name = option("-n")
     pathlib.Path(option("-D"), "verdict.json").write_text(json.dumps({
@@ -157,6 +197,34 @@ for arg in "$@"; do
   [ "$arg" = --verify ] && exit 1
 done
 exec gpg "$@"
+"""
+
+
+# `git` first on PATH: the real one, except that the block's `git fetch` runs
+# FAKE_GIT_AFTER_FETCH once it has fetched, as another writer pushing a tag
+# to origin right after the block's fetch would.
+GIT_WRAPPER = """#!/bin/sh
+if [ "$1" = fetch ] && [ -n "$FAKE_GIT_AFTER_FETCH" ]; then
+  @GIT@ "$@" || exit $?
+  sh -c "$FAKE_GIT_AFTER_FETCH" >&2 || exit 99
+  exit 0
+fi
+exec @GIT@ "$@"
+"""
+
+# A scripts/prism_l3_promote.py a commit could carry that this block doesn't
+# know: CASE is "fails", "list", "tree" or "run".
+STUB_PROMOTE = """import json, sys
+args = sys.argv
+tree = args[args.index("--tree") + 1]
+if CASE == "fails":
+    sys.exit(3)
+decision = [] if CASE == "list" else {
+    "tree": "1" * 40 if CASE == "tree" else tree, "promote": True, "considered": [],
+    "source_run": True if CASE == "run" else 4242, "source_url": "https://example.invalid/run",
+    "verdict": {"tree": tree, "passed": True},
+}
+open(args[args.index("--out") + 1], "w").write(json.dumps(decision))
 """
 
 
@@ -226,7 +294,7 @@ class ReleaseBlockTextTests(unittest.TestCase):
 class ReleaseBlockTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        missing = [tool for tool in ("bash", "git", "gpg", "gpgconf") if shutil.which(tool) is None]
+        missing = [tool for tool in ("bash", "git", "gpg", "gpgconf", "cargo") if shutil.which(tool) is None]
         if missing:
             raise AssertionError(f"the release block test needs {', '.join(missing)} on PATH")
         cls.home = Path(tempfile.mkdtemp(prefix="relblk-"))
@@ -237,6 +305,9 @@ class ReleaseBlockTests(unittest.TestCase):
         (cls.bin / "gpg-no-verify").write_text(GPG_THAT_DOES_NOT_VERIFY, encoding="utf-8")
         (cls.bin / "gpg-no-verify").chmod(0o755)
         (cls.bin / "python3").symlink_to(sys.executable)
+        cls.real_git = shutil.which("git")
+        (cls.bin / "git").write_text(GIT_WRAPPER.replace("@GIT@", cls.real_git), encoding="utf-8")
+        (cls.bin / "git").chmod(0o755)
         (cls.home / "home").mkdir()
         gnupg = cls.home / "gnupg"
         gnupg.mkdir(mode=0o700)
@@ -250,7 +321,12 @@ class ReleaseBlockTests(unittest.TestCase):
             "PS1": "",
             "PS2": "",
             "LC_ALL": "C",
+            # HOME is a temporary one: rustup's cargo still needs its toolchains.
+            "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
+            "CARGO_HOME": os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")),
         }
+        if "RUSTUP_TOOLCHAIN" in os.environ:
+            cls.env["RUSTUP_TOOLCHAIN"] = os.environ["RUSTUP_TOOLCHAIN"]
         try:
             subprocess.run(
                 ["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "",
@@ -295,6 +371,12 @@ class ReleaseBlockTests(unittest.TestCase):
             self.git("config", key, value)
         (self.work / "scripts").mkdir()
         shutil.copy(PROMOTE, self.work / "scripts" / "prism_l3_promote.py")
+        shutil.copy(SKEW, self.work / "scripts" / "check_version_skew.py")
+        (self.work / "crates" / CRATE / "src").mkdir(parents=True)
+        (self.work / "crates" / CRATE / "src" / "lib.rs").write_text("")
+        (self.work / "crates" / CRATE / "Cargo.toml").write_text(
+            f'[package]\nname = "{CRATE}"\nversion.workspace = true\nedition = "2021"\n'
+        )
         (self.work / "doc").mkdir()
         (self.work / "doc" / "release-notes-3.1.1.md").write_text("# 3.1.1\n\nRelease date: 2026-10-29\n")
         self.commit("3.1.1", "3.1.1")
@@ -321,8 +403,17 @@ class ReleaseBlockTests(unittest.TestCase):
     def write_notes(self, date: str) -> None:
         (self.work / "doc" / f"release-notes-{VERSION}.md").write_text(NOTES.format(date=date))
 
-    def commit(self, version: str, message: str) -> None:
+    def commit(self, version: str, message: str, *, workspace: str | None = None, fuzz_lock: str | None = None) -> None:
+        """A commit whose VERSION is `version`; the workspace and both lock files agree unless told otherwise."""
         (self.work / "VERSION").write_text(version + "\n")
+        workspace = workspace or version
+        (self.work / "Cargo.toml").write_text(
+            f'[workspace]\nresolver = "2"\nmembers = ["crates/{CRATE}"]\n\n'
+            f'[workspace.package]\nversion = "{workspace}"\n'
+        )
+        for lock, locked in (("Cargo.lock", workspace), (FUZZ_LOCK, fuzz_lock or workspace)):
+            (self.work / lock).parent.mkdir(parents=True, exist_ok=True)
+            (self.work / lock).write_text(f'version = 4\n\n[[package]]\nname = "{CRATE}"\nversion = "{locked}"\n')
         self.git("add", "-A")
         self.git("commit", "--quiet", "-m", message)
 
@@ -382,6 +473,10 @@ class ReleaseBlockTests(unittest.TestCase):
                        "--event", "push", "--limit", "100", "--json",
                        "databaseId,headSha,status,conclusion,url"], calls)
         self.assertIn(["api", f"repos/{REPO}/actions/artifacts?name=prism-l3-verdict-{tree}&per_page=100"], calls)
+        # It reads what the tag's promote job will: the source run's collated tables and verdict.
+        self.assertIn(["run", "download", str(L3_RUN), "--repo", REPO, "-n", "prism-l3-collated", "-D"],
+                      [call[:8] for call in calls])
+        self.assertIn(f"check-version-skew: VERSION {VERSION} matches every workspace crate: {CRATE}", result.stdout)
         create = [call for call in calls if call[:2] == ["release", "create"]]
         self.assertEqual(len(create), 1)
         self.assertEqual(create[0][2:9], [TAG, "--repo", REPO, "--verify-tag", "--prerelease=false",
@@ -406,6 +501,46 @@ class ReleaseBlockTests(unittest.TestCase):
         self.assertRefused(self.run_block(self.pr_head), f"{self.pr_head} is not on origin's main")
         unknown = "0123456789abcdef0123456789abcdef01234567"
         self.assertRefused(self.run_block(unknown), f"{unknown} is not a commit in this clone")
+        # A tag object's id names the release commit, but isn't a commit's id.
+        self.git("tag", "--annotate", "-m", "not the release", "pointer", self.release)
+        pointer = self.git("rev-parse", "refs/tags/pointer")
+        self.assertRefused(self.run_block(pointer), f"{pointer} is not a commit in this clone")
+
+    def test_a_pull_request_head_that_a_merge_brought_onto_main_is_refused(self) -> None:
+        # The merge button's merge commit puts the pull request's head on main,
+        # off its first-parent line: on main, but not a commit GitHub made there.
+        self.git("checkout", "--quiet", "-b", "side", self.later)
+        (self.work / "SIDE").write_text("a pull request's change\n")
+        self.commit(VERSION, "a pull request's head")
+        head = self.head()
+        self.git("checkout", "--quiet", "main")
+        self.git("merge", "--quiet", "--no-ff", "--no-edit", "side")
+        self.git("push", "--quiet", "origin", "main")
+        self.assertRefused(
+            self.run_block(head),
+            f"{head} is on origin's main only through a merge commit, so it is a pull request's head",
+        )
+
+    def test_crates_or_lock_files_that_say_another_version_are_refused(self) -> None:
+        cases = {
+            "workspace": ({"workspace": "3.1.1"}, f"check-version-skew: {CRATE} is 3.1.1 but VERSION is {VERSION}"),
+            "fuzz lock": ({"fuzz_lock": "3.1.1"}, f"check-version-skew: {FUZZ_LOCK} has {CRATE} 3.1.1 but VERSION is {VERSION}"),
+        }
+        for case, (skew, wanted) in cases.items():
+            with self.subTest(case=case):
+                self.commit(VERSION, f"skewed {case}", **skew)
+                skewed = self.head()
+                self.git("push", "--quiet", "origin", "main")
+                result = self.run_block(skewed)
+                self.assertRefused(result, wanted, f"Cargo.lock files at {skewed} don't all say {VERSION}")
+                self.assertNotIn(["run", "list"], [call[:2] for call in self.gh_calls()])
+
+    def test_a_version_check_that_cannot_run_cargo_is_refused(self) -> None:
+        self.assertRefused(
+            self.run_block(self.release, CARGO="/nonexistent/cargo"),
+            "check-version-skew: cannot run /nonexistent/cargo",
+            "it needs cargo on PATH",
+        )
 
     def test_a_version_mismatch_is_refused(self) -> None:
         self.assertRefused(self.run_block(self.notes_only), f"VERSION at {self.notes_only} is 3.1.1, not {VERSION}")
@@ -433,6 +568,8 @@ class ReleaseBlockTests(unittest.TestCase):
             "none": f"CI has no push run on {self.release}",
             "in_progress": "/actions/runs/900 is in_progress: wait for it",
             "unreachable": "could not list CI's runs",
+            "shape": "gh listed CI's runs in a shape this block doesn't know",
+            "other-commit": f"gh listed run https://github.com/{REPO}/actions/runs/900 for commit {'f' * 40}, not {self.release}",
         }
         for ci, wanted in cases.items():
             with self.subTest(ci=ci):
@@ -455,8 +592,29 @@ class ReleaseBlockTests(unittest.TestCase):
                 result = self.run_block(self.release)
                 self.assertRefused(result, wanted, f"a tag on {self.release} would not carry a passing L3 verdict")
                 if l3 != "failed":
-                    self.assertIn(f"-f ref={self.release} -f tag_dry_run=true", result.stderr)
+                    self.assertIn("a tag_dry_run can't: its suite run is not a pull request run", result.stderr)
                     self.assertIn("gets that run only from release-candidate applied after its last change", result.stderr)
+                self.assertNotIn("prism-l3-collated", [call[5] for call in self.gh_calls() if call[:2] == ["run", "download"]])
+
+    def test_tables_and_verdict_the_tag_would_promote_must_be_a_pass(self) -> None:
+        # Attempt 1 of the run passed and uploaded both artifacts; a later
+        # attempt replaced prism-l3-collated, which the tag's promote job reads.
+        cases = {
+            "no-verdict": "prism-l3-collated has no verdict.json the tag's run can read",
+            "failed": "passed False, not a pass on",
+            "other-tree": f"prism-l3-collated's verdict is for tree {'0' * 40}",
+            "no-tables": "prism-l3-collated has no collated.md",
+            "unreachable": f"could not download prism-l3-collated from L3 run {L3_RUN}",
+        }
+        for collated, wanted in cases.items():
+            with self.subTest(collated=collated):
+                self.state["collated"] = collated
+                result = self.run_block(self.release)
+                self.assertRefused(result, wanted)
+                self.assertNotIn("L3 passed", result.stdout)
+                if collated != "unreachable":
+                    self.assertIn(f"a tag on {self.release} would not carry a passing L3 verdict", result.stderr)
+                    self.assertIn(f"gh run rerun {L3_RUN} --repo {REPO} --failed", result.stderr)
 
     def test_a_newer_verdict_whose_run_is_unknown_is_refused(self) -> None:
         cases = {
@@ -545,6 +703,58 @@ class ReleaseBlockTests(unittest.TestCase):
         tagged = git("--git-dir", str(self.origin), "rev-parse", f"refs/tags/{TAG}^{{commit}}", cwd=self.base, env=self.env)
         self.assertEqual(tagged, self.notes_only)
         self.assertNotIn(["release", "create"], [call[:2] for call in self.gh_calls()])
+
+    def test_a_tag_whose_signature_does_not_verify_is_refused(self) -> None:
+        # An unsigned annotated tag at the right commit, left in this clone.
+        self.git("tag", "--annotate", "-m", f"qbit-mining-bootstrap {VERSION}", TAG, self.release)
+        result = self.run_block(self.release)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"Not tagging: {TAG} is at {self.release}, but its signature doesn't verify here", result.stderr)
+        self.assertEqual(self.tags()[1], "", "the block pushed a tag that doesn't verify")
+        self.assertNotIn(["release", "create"], [call[:2] for call in self.gh_calls()])
+
+    def origin_tag_after_fetch(self) -> str:
+        """A command that makes another `v<version>` tag on origin, at the release commit."""
+        return (f"{self.real_git} --git-dir {self.origin} -c user.name=Other -c user.email=other@example.invalid "
+                f"tag --annotate -m other {TAG} {self.release}")
+
+    def test_a_tag_that_reaches_origin_after_the_fetch_is_refused(self) -> None:
+        result = self.run_block(self.release, FAKE_GIT_AFTER_FETCH=self.origin_tag_after_fetch())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"Not tagging: origin has {TAG}, but this clone didn't fetch it: run this again", result.stderr)
+        self.assertEqual(self.tags()[0], "")
+        self.assertNotIn(["release", "create"], [call[:2] for call in self.gh_calls()])
+
+    def test_a_local_tag_that_is_not_origin_s_is_refused(self) -> None:
+        # This clone's signed tag at the release, and a different one that
+        # reaches origin between the block's fetch and its look at origin.
+        self.git("tag", "--sign", "-m", f"qbit-mining-bootstrap {VERSION}", TAG, self.release)
+        result = self.run_block(self.release, FAKE_GIT_AFTER_FETCH=self.origin_tag_after_fetch())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"Not tagging: origin's {TAG} is not the tag this clone has: run this again", result.stderr)
+        self.assertNotIn(["release", "create"], [call[:2] for call in self.gh_calls()])
+
+    def test_a_promotion_script_whose_decision_the_block_cannot_use_is_refused(self) -> None:
+        # The block runs the tagged commit's own script, whatever that commit carries.
+        cases = {
+            "missing": "has no scripts/prism_l3_promote.py",
+            "fails": "scripts/prism_l3_promote.py could not decide",
+            "list": "scripts/prism_l3_promote.py printed a decision this block doesn't know",
+            "tree": f"L3: the decision is for tree {'1' * 40}",
+            "run": "L3: scripts/prism_l3_promote.py named run True, not a run id",
+        }
+        script = self.work / "scripts" / "prism_l3_promote.py"
+        for case, wanted in cases.items():
+            with self.subTest(case=case):
+                if case == "missing":
+                    script.unlink()
+                else:
+                    script.write_text(f"CASE = {case!r}\n" + STUB_PROMOTE)
+                self.commit(VERSION, f"a promotion script: {case}")
+                commit = self.head()
+                self.git("push", "--quiet", "origin", "main")
+                self.assertRefused(self.run_block(commit), wanted)
+                self.assertNotIn("prism-l3-collated", [call[5] for call in self.gh_calls() if call[:2] == ["run", "download"]])
 
 
 if __name__ == "__main__":

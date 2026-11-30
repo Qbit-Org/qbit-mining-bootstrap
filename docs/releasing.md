@@ -82,11 +82,29 @@ maintainer's signed squash is a different commit from the promotion branch's
 earlier head, and GitHub's squash commit is another: the signed one stays as
 the pull request's head and isn't on `main`, so it is never the one to tag.
 
+A `v*` tag on GitHub is permanent. The `release-tags` ruleset
+([`.github/rulesets/`](../.github/rulesets/)) refuses moving or deleting one
+and has no bypass list, and no rule restricts creating one: any writer can
+create a `v*` tag at any commit, and then no one can take it back. So a `v*`
+tag reaches GitHub only through the block below, which pushes exactly
+`refs/tags/v<version>`, and only after its checks. From a clone, never run
+`git push --tags`, `git push --follow-tags` (or push with `push.followTags`
+set) or `git push --mirror`, which push local tags as they are; push a branch
+by name (`git push origin <branch>`). Never run `gh release create` without
+`--verify-tag`, or publish from GitHub's release form with a new tag: both
+create the tag on GitHub, at the default branch's head or the given target,
+with no check at all. A `v*` tag pushed by mistake stays where it is: report
+it to the release coordinator, don't create a release for it, and leave the
+L3 run its push started for the coordinator to cancel or keep. If it names
+the version being released at any other commit, the block refuses that
+version for good, and the release has to take the next version.
+
 Then run the block below. Put the version in place of `<version>` and that
 commit's full 40-character id in place of `<release-main-sha>`, in its
 `version=` and `sha=` lines, and paste it into bash or zsh, in any directory
 of a clone whose `origin` is this repository on GitHub, with `gh` signed in,
-`python3` on `PATH`, and your signing key set up for `git tag -s`. It makes
+`python3` 3.11 or later and `cargo` on `PATH`, and your signing key set up
+for `git tag -s`. It makes
 the tag as `v2.0.0` was made, a signed annotated tag with the message
 `qbit-mining-bootstrap <version>`; `v3.0.0` and `v3.1.0` are signed annotated
 tags on their branches' commits, with their own messages. A version with a
@@ -116,21 +134,29 @@ pre-release part, such as `3.2.0-rc.1`, is published as a pre-release:
   trap 'exit 1' HUP INT TERM
   git fetch origin '+refs/heads/main:refs/remotes/origin/main' --tags ||
     refuse "could not fetch main and the tags from origin: git says why above (a local tag that differs from origin's stops it)"
-  git cat-file -e "$sha^{commit}" 2>/dev/null ||
-    refuse "$sha is not a commit in this clone, so it is not on origin's main"
+  [ "$(git rev-parse --quiet --verify "$sha^{commit}")" = "$sha" ] ||
+    refuse "$sha is not a commit in this clone, so it is not on origin's main: check sha="
   git merge-base --is-ancestor "$sha" refs/remotes/origin/main ||
     refuse "$sha is not on origin's main: tag the commit main gained when the promotion merged, not the pull request's head or a 3.x.x commit"
+  git rev-list --first-parent refs/remotes/origin/main > "$tmp/main.txt" ||
+    refuse "could not list origin's main: git says why above"
+  grep -Fqx "$sha" "$tmp/main.txt" ||
+    refuse "$sha is on origin's main only through a merge commit, so it is a pull request's head, not a commit GitHub made on main: tag the commit gh pr view <pr> --json mergeCommit prints"
   got=$(git show "${sha}:VERSION" 2>/dev/null) || refuse "$sha has no VERSION file"
-  [ "$got" = "$version" ] || refuse "VERSION at $sha is $got, not $version"
+  [ "$got" = "$version" ] || refuse "VERSION at $sha is $got, not ${version}: check version= and sha="
   git show "${sha}:doc/release-notes-$version.md" > "$tmp/source.md" 2>/dev/null ||
     refuse "$sha has no doc/release-notes-$version.md"
   grep -Eq '^Release date: [0-9]{4}-[0-9]{2}-[0-9]{2}' "$tmp/source.md" ||
-    refuse "doc/release-notes-$version.md at $sha has no 'Release date: YYYY-MM-DD' line"
+    refuse "doc/release-notes-$version.md at $sha has no 'Release date: YYYY-MM-DD' line: date it through a reviewed pull request into main, and check the commit that lands"
   sed -E \
     -e "s|\]\(\.\./|](https://github.com/$repo/blob/$tag/|g" \
     -e "s|\]\(([^)#/:][^):]*)\)|](https://github.com/$repo/blob/$tag/doc/\1)|g" \
     "$tmp/source.md" > "$tmp/notes.md"
-  grep -q '[^[:space:]]' "$tmp/notes.md" || refuse "the release notes are blank"
+  mkdir "$tmp/tree"
+  git --git-dir="$(git rev-parse --absolute-git-dir)" archive --format=tar "$sha" | tar -xf - -C "$tmp/tree" ||
+    refuse "could not extract the files of $sha to check its versions"
+  python3 -I "$tmp/tree/scripts/check_version_skew.py" --root "$tmp/tree" ||
+    refuse "the crates, Cargo.toml and both Cargo.lock files at $sha don't all say $version, or cargo couldn't read them: scripts/check_version_skew.py says which above (it needs cargo on PATH)"
   printf 'On main: %s, VERSION %s, notes dated\n' "$sha" "$version"
   remote=$(git ls-remote --tags origin "refs/tags/$tag") ||
     refuse "could not read origin's tags: look with git ls-remote --tags origin $tag"
@@ -180,9 +206,9 @@ EOF
   tree=$(git rev-parse "$sha^{tree}")
   python3 -I "$tmp/l3_promote.py" --repo "$repo" --tree "$tree" --run-id 0 --out "$tmp/l3.json" >/dev/null ||
     refuse "scripts/prism_l3_promote.py could not decide"
-  python3 -I - "$tmp/l3.json" "$tree" "$sha" "$repo" <<'EOF' || refuse "a tag on $sha would not carry a passing L3 verdict"
+  python3 -I - "$tmp/l3.json" "$tree" "$sha" "$repo" "$tmp/l3run.txt" <<'EOF' || refuse "a tag on $sha would not carry a passing L3 verdict"
 import json, sys
-path, tree, sha, repo = sys.argv[1:]
+path, tree, sha, repo, out = sys.argv[1:]
 decision = json.load(open(path, encoding="utf-8"))
 if not isinstance(decision, dict):
     sys.exit("scripts/prism_l3_promote.py printed a decision this block doesn't know")
@@ -190,7 +216,7 @@ verdict = decision.get("verdict")
 if decision.get("promote") is not True or not isinstance(verdict, dict):
     lines = [f"L3: a tag would run l3-full again, after the release is public: {decision.get('reason')}"]
     lines += [f"  run {c.get('run')}: {c.get('rejected')}" for c in decision.get("considered") or [] if isinstance(c, dict)]
-    lines.append(f"If the L3 run of the pull request that landed this commit is still going, wait for it (gh run list --repo {repo} --workflow prism-load-l3.yml --event pull_request) and run this again. A pull request into main that doesn't change VERSION gets that run only from release-candidate applied after its last change, before it merges (docs/releasing.md). To see what a tag would do: gh workflow run prism-load-l3.yml --repo {repo} -f ref={sha} -f tag_dry_run=true")
+    lines.append(f"If the L3 run of the pull request that landed this commit is still going, wait for it (gh run list --repo {repo} --workflow prism-load-l3.yml --event pull_request) and run this again. Otherwise a pull request into main has to bring one, and a tag_dry_run can't: its suite run is not a pull request run. A pull request into main that doesn't change VERSION gets that run only from release-candidate applied after its last change, before it merges; then run this on the commit it lands as (docs/releasing.md says how).")
     sys.exit("\n".join(lines))
 if decision.get("tree") != tree or verdict.get("tree") != tree:
     sys.exit(f"L3: the decision is for tree {decision.get('tree')}, verdict tree {verdict.get('tree')}, not {tree}")
@@ -203,7 +229,28 @@ if unknown:
     sys.exit("\n".join([f"L3: a newer verdict for this tree than run {decision.get('source_run')}'s is not known yet, and the tag's run could promote it instead:"] + unknown + ["Wait until the run finishes, or GitHub answers, and run this again"]))
 if verdict.get("passed") is not True:
     sys.exit(f"L3: run {decision.get('source_url')} ran l3-full on this tree and not every run passed, so a tag would carry that failure")
-print(f"L3 passed: {decision.get('source_url')}")
+run = decision.get("source_run")
+if type(run) is not int or run <= 0:
+    sys.exit(f"L3: scripts/prism_l3_promote.py named run {run}, not a run id")
+open(out, "w", encoding="utf-8").write(f"{run}\n")
+EOF
+  read -r l3run < "$tmp/l3run.txt"
+  gh run download "$l3run" --repo "$repo" -n prism-l3-collated -D "$tmp/collated" ||
+    refuse "could not download prism-l3-collated from L3 run $l3run, which the tag's run promotes: look with gh run view $l3run --repo $repo, and run this again"
+  python3 -I - "$tmp/collated" "$tree" "$l3run" "$repo" <<'EOF' || refuse "a tag on $sha would not carry a passing L3 verdict"
+import json, os, sys
+folder, tree, run, repo = sys.argv[1:]
+url = f"https://github.com/{repo}/actions/runs/{run}"
+again = f"A later attempt of run {url} replaced the tables and verdict a tag promotes (prism-l3-collated) with ones that don't pass, as a re-run whose build failed after the binaries expired does, so the tag's run would fail. Re-run that run's failed jobs (gh run rerun {run} --repo {repo} --failed), which runs the suite again, or get a new pull request run (docs/releasing.md), and run this again"
+try:
+    verdict = json.load(open(os.path.join(folder, "verdict.json"), encoding="utf-8"))
+except (OSError, ValueError) as error:
+    sys.exit(f"L3: prism-l3-collated has no verdict.json the tag's run can read ({error}).\n{again}")
+if not isinstance(verdict, dict) or verdict.get("tree") != tree or verdict.get("passed") is not True:
+    sys.exit(f"L3: prism-l3-collated's verdict is for tree {verdict.get('tree') if isinstance(verdict, dict) else None}, passed {verdict.get('passed') if isinstance(verdict, dict) else None}, not a pass on {tree}.\n{again}")
+if not os.path.isfile(os.path.join(folder, "collated.md")):
+    sys.exit(f"L3: prism-l3-collated has no collated.md, which the tag's run reads.\n{again}")
+print(f"L3 passed: {url}")
 EOF
   if [ -z "$existing" ]; then
     git tag -s "$tag" "$sha" -m "qbit-mining-bootstrap $version"
@@ -225,12 +272,21 @@ Before it creates the tag, the block refuses, saying what is wrong and what to
 do, unless all of these hold:
 
 - `<version>` is a version, `<release-main-sha>` a full commit id, and
-  `origin` this repository on GitHub, over HTTPS or SSH.
+  `origin` this repository on GitHub, over HTTPS or SSH. It checks the two
+  lines it was given before it runs anything else.
 - The commit is on `origin`'s `main`, which the block fetches first into
-  `refs/remotes/origin/main`, whatever the clone's own fetch settings. A local
-  tag that differs from `origin`'s stops the fetch, and git names it.
+  `refs/remotes/origin/main`, whatever the clone's own fetch settings, and on
+  its first-parent line: a commit GitHub made on `main`, not a pull request's
+  head that a merge commit brought in. A local tag that differs from
+  `origin`'s stops the fetch, and git names it.
 - The commit's `VERSION` is the version, and its
   `doc/release-notes-<version>.md` has a `Release date: YYYY-MM-DD` line.
+- Every workspace crate, `[workspace.package].version` in `Cargo.toml` and
+  both `Cargo.lock` files say `VERSION`'s version. The block extracts the
+  commit's files and runs its own `scripts/check_version_skew.py` on them,
+  which reads the crates through `cargo metadata --no-deps`: no build, but
+  `cargo` must run, with the toolchain the commit's `rust-toolchain.toml`
+  pins.
 - CI (`ci.yml`) has at least one push run on the commit, and every one has
   finished and passed. CI isn't a required check, and it reads some things
   live, such as cargo-deny's advisories, so a commit can go red after it
@@ -239,12 +295,20 @@ do, unless all of these hold:
 - A tag on the commit would promote a passing L3 run. The block asks the
   commit's own `scripts/prism_l3_promote.py`, as the tag's run of
   `prism-load-l3.yml` will: it must name a finished same-repository pull
-  request run of `l3-full` on the commit's tree whose verdict passed. A failed
-  verdict refuses, since the tag's run would carry it; so does no promotable
-  run, a lookup that fails included, since the tag's run would then run the
-  suite only after the release is public. So does a newer verdict for the
-  tree whose run is still going or that GitHub didn't answer for, since the
-  tag's run could promote that one instead.
+  request run of `l3-full` on the commit's tree whose verdict
+  (`prism-l3-verdict-<tree>`) passed. A failed verdict refuses, since the
+  tag's run would carry it; so does no promotable run, a lookup that fails
+  included, since the tag's run would then run the suite only after the
+  release is public. So does a newer verdict for the tree whose run is still
+  going or that GitHub didn't answer for, since the tag's run could promote
+  that one instead. Then the block downloads that run's `prism-l3-collated`,
+  the tables and verdict the tag's run promotes, and requires a
+  `verdict.json` that passed on the tree, and a `collated.md`. A later attempt
+  of the run can replace `prism-l3-collated` and leave the earlier attempt's
+  verdict for the tree: a re-run whose build fails after the binaries (kept 3
+  days) have expired uploads tables with no verdict. The tag's run would then
+  promote the run and fail on the missing verdict, after the release is
+  public.
 - `v<version>` doesn't exist yet, or it points at the commit and its
   signature verifies (see below).
 
@@ -253,31 +317,63 @@ cause, or once a run finishes, run the block again. While the tag doesn't
 exist yet, a cause on `main`, such as the notes, is fixed through a reviewed
 PR into `main`, and the commit that PR lands as is the one to check and tag.
 
-The commit to tag needs a finished L3 run of `l3-full` on its tree, from the
-pull request that landed it: a run on that pull request's merge result after
-its last change, while `main` stays where it was until it merges (a
-maintainer's squash keeps the tree). The pull request must come from a
-branch of this repository, since a fork's run is never promoted. A promotion
-that changes `VERSION` runs the suite on every push, and the block refuses
-for L3 while that run is still going: wait for it, as it uploads its verdict
-at the end. A pull request into `main` that doesn't change `VERSION`, such as
-a second promotion of the same version or, as a fallback when the date
-wasn't set before the promotion merged, one that dates or fixes the notes,
-runs the suite only on the `labeled` event of `release-candidate`. After its
-last change, remove the label if it is there, apply it, and let the run
-finish before it merges. Applying a label the pull request already has
-starts nothing, and applying it again while its run is going cancels that
-run. If `main` moves before it merges, bring the branch up to date, squash
-and sign it again, and apply the label again. The block sees only verdicts already uploaded:
-between running it and the tag's run, don't start another pull request run
-of the suite on the same tree (by applying `release-candidate` again), since
-the tag's run promotes the newest verdict. Otherwise, run the L3 workflow with
-`tag_dry_run` on the commit, which makes the tag's decision without a tag and
-runs `l3-full` when there is nothing to promote. A dry run's own suite run is
-not a pull request run, so a tag doesn't promote it and the block still
-refuses after it: publishing on its verdict, with the tag's run repeating the
+`main` and `3.x.x` carry different copies of the workflows and scripts until
+a promotion lands, and the block uses none of the clone's checkout. The
+version check runs `scripts/check_version_skew.py`, and the L3 decision
+`scripts/prism_l3_promote.py`, from the commit it tags. CI is the push run of
+`ci.yml` on that commit, which ran the commit's own copy. The tag's run of
+`prism-load-l3.yml` is the commit's own copy too, since a tag push reads the
+workflow at the tagged commit; the block reads what that copy's promote job
+reads, `prism-l3-collated` with its `verdict.json` and `collated.md`, and
+refuses if they aren't there. The promoted pull request run ran the copy in
+its merge result, which has the tagged tree. A `tag_dry_run` dispatched with
+`gh workflow run` runs the default branch's copy, `main`'s, on the commit.
+
+The commit to tag needs a finished L3 run of `l3-full` on its tree, from a
+pull request into `main` from a branch of this repository (a fork's run is
+never promoted): a run on its merge result after its last change, while
+`main` stays where it was until it merges (a maintainer's squash keeps the
+tree). That is normally the promotion's run. A promotion changes `VERSION`,
+so it runs the suite on every push, and the block refuses for L3 while that
+run is still going: wait for it, as it uploads its verdict at the end, and
+run the block again.
+
+When there is no such run, the block keeps refusing until a pull request
+into `main` brings one: the promotion's run was cancelled or uploaded no
+verdict, `main` moved before it merged, its verdict expired after 90 days,
+or the commit to tag is one that a pull request not changing `VERSION`
+landed, such as one that dates or fixes the notes after the promotion
+merged, or a second promotion of the same version. (A failed verdict is
+another matter: the tag's run would carry it, so fix the cause on `3.x.x`
+and promote again.) A
+pull request into `main` that doesn't change `VERSION` runs the suite only
+on the `labeled` event of `release-candidate`. So the release owner:
+
+1. Opens a pull request into `main`, from a branch of this repository, with
+   what `main` needs: the fix, the release date, or, when it needs nothing
+   else, this guide's record of the release.
+2. After its last change, removes `release-candidate` if it is there,
+   applies it, and lets the run finish before it merges. Applying a label
+   the pull request already has starts nothing, and applying it again while
+   its run is going cancels that run. If `main` moves before it merges, they
+   bring the branch up to date, squash and sign it again, and apply the
+   label again.
+3. Runs the block on the commit it lands as.
+
+A dry run doesn't stand in for that run. `gh workflow run prism-load-l3.yml
+-f ref=<sha> -f tag_dry_run=true` makes the tag's decision without a tag, and
+runs `l3-full` when there is nothing to promote, but its suite run is a
+dispatch, not a pull request run, and `scripts/prism_l3_promote.py` promotes
+only pull request runs. So after a dry run, passing or not, the block still
+refuses. Publishing on a dry run's verdict, with the tag's run repeating the
 suite after publication, is the release coordinator's decision, not this
 block's.
+
+The block sees only verdicts already uploaded, and the tag's run reads
+GitHub again when it starts. Until it has decided, don't start another pull
+request run of the suite on the same tree (by applying `release-candidate`
+again) and don't re-run the promoted run: the tag's run promotes the newest
+verdict for the tree, and reads that run's `prism-l3-collated` as it is then.
 
 The `sed` points each inline relative link in the notes, `](path)`, at the
 tagged file, since a GitHub release body can't resolve one relative to the
@@ -288,14 +384,19 @@ which neither the patterns nor the replacements contain, so no `sed` has to
 tell a delimiter from a `#` in a bracket expression; keep `|` out of them.
 
 The block runs in a subshell that stops at the first failing command
-(`set -e`, and `pipefail` for its `printf | grep` checks), and keeps its
-files in a directory of its own from `mktemp -d`, which it removes however
-it exits. It has no
+(`set -e`, and `pipefail` for its `printf | grep` checks and its
+`git archive | tar`), and keeps its files, the commit's extracted ones
+included, in a directory of its own from `mktemp -d`, which it removes
+however it exits. It has no
 comments, which an interactive zsh doesn't recognize by default, no `!`
 other than in `!=`, which history expansion would change, and no `$name:`,
 which zsh reads as a modifier: it writes `${sha}:VERSION`. It writes
-the release notes from the commit it tags before tagging, and refuses blank
-ones. The commit it checks is the commit it tags: `"$sha"`, resolved once.
+the release notes from the commit it tags before tagging; their release date
+line means they are never blank. It extracts the commit's files with
+`git --git-dir=... archive`, since a plain `git archive` run in a
+subdirectory of the clone takes only that directory. The commit it checks is
+the commit it tags: `"$sha"`, resolved once, which must be a commit's own
+id, not a tag's or a tree's.
 
 When it stops after creating the tag, which only a failed `git verify-tag`
 does, it deletes the tag it created. When it stops at `git push` or after,
@@ -315,7 +416,7 @@ release anyway is the release coordinator's decision. If
 Pushing a `v*` tag also runs the L3 production-window matrix
 (`prism-load-l3.yml`), which promotes the promotion PR's run on the same tree
 or runs `l3-full` (#608). The block has checked that it promotes a run that
-passed.
+passed, and that the tables and verdict it promotes are there.
 
 Run publication commands only when authorized to publish. If a tag or release
 already exists, inspect its target and contents instead of replacing it.
