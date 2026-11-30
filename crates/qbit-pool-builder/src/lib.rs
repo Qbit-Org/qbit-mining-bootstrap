@@ -894,6 +894,65 @@ mod tests {
         ));
     }
 
+    /// A manifest signed by one release has to verify under another, so the
+    /// public key a seed gives and the signature bytes are pinned to RFC
+    /// 8032's test vectors (section 7.1, TEST 1 and TEST 2), which also have
+    /// to verify, and do not move with the ed25519-dalek version.
+    #[test]
+    fn signing_and_verification_match_the_rfc_8032_vectors() {
+        let vectors: [(&str, &str, &[u8], &str); 2] = [
+            (
+                "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                b"",
+                "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
+                 5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+            ),
+            (
+                "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+                "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+                &[0x72],
+                "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da\
+                 085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+            ),
+        ];
+        for (seed, public_key, message, signature) in vectors {
+            let key = ManifestSigningKey::from_seed_hex(seed).unwrap();
+            assert_eq!(key.public_key_hex(), public_key);
+            assert_eq!(key.sign_message_hex(message), signature);
+            verify_ed25519_message(public_key, message, signature).unwrap();
+            assert!(matches!(
+                verify_ed25519_message(public_key, b"another message", signature),
+                Err(BuilderError::SignatureVerificationFailed)
+            ));
+        }
+    }
+
+    /// A stored manifest that a build on ed25519-dalek 2.1.1 signed has to
+    /// verify here. This one is the signed coinbase manifest inside the audit
+    /// body at tests/fixtures/prism-legacy-v2-audit-body, made in October
+    /// 2026 while 2.1.1 was the pin. Its canonical bytes span several SHA-512
+    /// blocks, which the RFC vectors above do not.
+    #[test]
+    fn a_manifest_signed_on_ed25519_dalek_2_still_verifies() {
+        let body: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/prism-legacy-v2-audit-body/prism-audit-bundle-body-0000000000000000000000000000000000000000000000000000c8c8c8c8c8c8-65b11e1b7e2025472fad2e4cd6b555eaba5eab2a4903e17179ba792d58780a4b.json"
+        ))
+        .unwrap();
+        let mut signed: SignedPayoutManifest = serde_json::from_value(
+            body["bundle_without_shares"]["signed_coinbase_manifest"].clone(),
+        )
+        .unwrap();
+        assert!(canonical_manifest_bytes(&signed.manifest).unwrap().len() > 1024);
+        verify_signed_manifest(&signed).unwrap();
+
+        signed.manifest.block_height += 1;
+        assert!(matches!(
+            verify_signed_manifest(&signed),
+            Err(BuilderError::SignatureVerificationFailed)
+        ));
+    }
+
     #[test]
     fn allocation_sums_exactly_across_generated_cases() {
         let coinbase_values = [1_u64, 2, 17, 499, 50_000, 500_000_000, 21_000_000_000_000];
