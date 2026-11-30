@@ -834,9 +834,9 @@ async fn handle_inner(
 }
 /// An operator route's error body: the message under `error`, as before, and
 /// beside it the error's `code` (3.1.2), the stable value a probe or alert
-/// matches on while the message's wording may change. A code is always one of
-/// [`ApiError`]'s constants, never request input. A 404 for a block, a fanout
-/// or an audit commitment also names it.
+/// matches on while the message's wording may change. A code is a fixed
+/// string in this source (`ApiError::code` is `&'static str`), never request
+/// input. A 404 for a block, a fanout or an audit commitment also names it.
 fn operational_error(path: &str, error: &ApiError) -> Value {
     let mut payload = json!({"error":error.message,"code":error.code});
     if error.status != StatusCode::NOT_FOUND {

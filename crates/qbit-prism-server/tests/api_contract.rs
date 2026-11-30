@@ -13,7 +13,14 @@ fn app() -> Router {
     router(state())
 }
 fn state() -> ApiState {
+    // sqlx's default checkout timeout.
+    without_database(Duration::from_secs(30))
+}
+/// An operator listener whose ledger pool reaches no database and gives up a
+/// connection checkout after `checkout`.
+fn without_database(checkout: Duration) -> ApiState {
     let pool = PgPoolOptions::new()
+        .acquire_timeout(checkout)
         .connect_lazy("postgres://invalid:invalid@127.0.0.1:1/invalid")
         .unwrap();
     ApiState::new(
@@ -118,20 +125,6 @@ async fn validation_preserves_public_and_operator_error_shapes() {
     assert_eq!(body["error"]["code"], "not_found");
 }
 
-/// An operator listener whose ledger pool reaches no database and gives up a
-/// connection checkout after `checkout`.
-fn unreachable(checkout: Duration) -> ApiState {
-    let pool = PgPoolOptions::new()
-        .acquire_timeout(checkout)
-        .connect_lazy("postgres://invalid:invalid@127.0.0.1:1/invalid")
-        .unwrap();
-    ApiState::new(
-        pool,
-        ApiConfig::default(),
-        std::sync::Arc::new(qbit_prism_server::metrics::Metrics::default()),
-    )
-}
-
 /// The status and the exact body bytes of a request.
 async fn send(app: Router, method: &str, path: &str) -> (StatusCode, String) {
     let response = app
@@ -188,7 +181,7 @@ async fn audit_latest_read_timeouts_answer_503_read_timeout() {
         body,
         r#"{"code":"read_timeout","error":"the latest evidence run did not finish within its 1 s; try again shortly"}"#
     );
-    let routes = router(unreachable(Duration::from_millis(200)));
+    let routes = router(without_database(Duration::from_millis(200)));
     let (status, body) = send(routes, "GET", "/audit/latest").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(
@@ -202,7 +195,7 @@ async fn audit_latest_read_timeouts_answer_503_read_timeout() {
 #[tokio::test]
 async fn integrity_routes_without_a_report_answer_503_integrity_report_unavailable() {
     let routes = router(
-        unreachable(Duration::from_millis(200))
+        without_database(Duration::from_millis(200))
             .with_integrity_report_timing(Duration::from_secs(300), Duration::ZERO),
     );
     for path in ["/audit/carry-forward-integrity", "/audit/ledger-integrity"] {

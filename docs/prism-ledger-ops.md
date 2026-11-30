@@ -1658,9 +1658,8 @@ per twice the failed run's time: a run that keeps failing holds its
 connection at most about half the time. A frontend nobody asks runs none. For a report on demand, run `self-check`.
 
 A stopping frontend abandons its run in flight and starts no other: the
-waiting requests answer 503 `frontend_stopping` at once, as does every later
-request while no report is current, the run's connection closes, and
-PostgreSQL ends the report within about a second
+waiting requests answer 503 `frontend_stopping` at once, the run's
+connection closes, and PostgreSQL ends the report within about a second
 (`client_connection_check_interval`, set for the run's connection where the
 server supports it, PostgreSQL 14 and later), so a stop never waits on a
 report.
@@ -1703,10 +1702,11 @@ bundle, which counts its shares, but only when the newest block, its bundle
 digest or its payout manifest differs from the previous answer's, so a
 frontend decodes each new piece of evidence once; a run that fails before the
 decode decodes nothing. A failure is never served again: the request that
-waited for it gets its error (404 `not_found` while no evidence exists, 503
-`read_timeout` when the run or one of its reads timed out, 503
-`frontend_stopping` when the frontend stopped), and the next request starts
-a run. A stopping frontend abandons its run in flight and starts none.
+waited for it gets its error (404 `not_found` while no evidence exists or
+when the newest bundle's stored body cannot be served, 503 `read_timeout`
+when the run or one of its reads timed out, 503 `frontend_stopping` when the
+frontend stopped, 500 `internal_error` for any other failure, the run's task
+dying included), and the next request starts a run. A stopping frontend abandons its run in flight and starts none.
 
 The 60 s is a fixed bound, as the integrity reports' is, not the run's worst
 case. A run makes up to seven statements (the evidence key, the rollup check,
@@ -1817,20 +1817,26 @@ send none:
 | `code` | Status | Meaning | What a probe does |
 | --- | --- | --- | --- |
 | `bad_request` | 400 | The route refuses a path segment or parameter, such as a malformed hash | Fix the request; retrying it unchanged fails the same way |
-| `not_found` | 404 | No such route, block, fanout or audit commitment; no evidence yet for `/audit/latest`; or an audit view whose stored body cannot be served (`error` says which) | Expected for an object that does not exist; investigate when it must exist, or when `error` names its audit bundle body |
-| `read_timeout` | 503 | Any route but the integrity routes: a statement passed its statement timeout or a connection checkout waited out its pool's timeout; or an `/audit/latest` run passed its 60 s | Ask again shortly; one that persists means a slow or saturated database or ledger pool |
-| `integrity_report_unavailable` | 503 | The integrity routes have no current report: their run failed, timed out or ended without an outcome (`error` says which, and when the next run may start) | Ask again after the time `error` gives; when it persists, read the failing step in `error` and run `self-check` |
-| `frontend_stopping` | 503 | This frontend is shutting down and starts no run for the route: the requests waiting on the run it abandons, and every later one that finds no current answer | Not a database or node fault: ask the other frontend, or this one again after its restart |
+| `not_found` | 404 | No such route, block, fanout or audit commitment; no evidence yet for `/audit/latest`; or an audit view whose stored body cannot be served, as before 3.1.2 | Expected for an object that does not exist; investigate when it must exist. Only `error` tells a stored body that cannot be served from an absent object |
+| `read_timeout` | 503 | Any route but the integrity routes: a statement was cancelled, by its statement timeout or by an operator (`pg_cancel_backend`), or a connection checkout waited out its pool's timeout; or an `/audit/latest` run passed its 60 s | Ask again shortly; one that persists means a slow or saturated database or ledger pool |
+| `integrity_report_unavailable` | 503 | The integrity routes have no current report: their run failed, timed out or ended without an outcome (`error` says which, and when the next run may start), on a stopping frontend too | Ask again later: until the next run may start the same answer is served and no run starts, so polling sooner costs nothing. When it persists, read the failing step in `error` and run `self-check` |
+| `frontend_stopping` | 503 | This frontend is shutting down: a request it holds when it stops, waiting on the run the stop abandons or asking for a run it no longer starts | Not a database or node fault: ask the other frontend, or this one again after its restart |
 | `internal_error` | 500 | Any other failure; the frontend's log has the cause | Alert; read the frontend's log |
 | none | 401 | `{"error":"unauthorized"}`: `PRISM_OPERATOR_BEARER_TOKEN` is set and the request does not present it | Fix the probe's credential |
 | none | 405 | `{"error":"method not allowed"}`: a method other than GET, HEAD or OPTIONS | Use GET or HEAD |
 
 A code is one of these fixed values and never carries request input. The
-message's wording may change between releases; match probes and alerts on
-the status and `code`, not on `error`. A timeout, a missing integrity report,
-a stopping frontend and a server fault each have their own code; within the
-integrity routes one code covers every way a run ends without a report, and
-`error` names which.
+message is for the operator reading the answer, and its wording may change
+between releases; match probes and alerts on the status and `code`, not on
+`error`. A timeout, a missing integrity report, a stopping frontend and a
+server fault each have their own code; within the integrity routes one code
+covers every way a run fails, and `error` names which.
+
+A stopping frontend's operator listener accepts no new connection from the
+moment it stops, and answers only the requests it already holds, with
+`frontend_stopping` where they waited on a run. So during a planned restart
+a probe is mostly refused a connection rather than answered; treat that the
+same way, and ask the other frontend.
 
 The key is added; nothing is renamed or removed, so a client that reads
 `error` is unaffected. A frontend before 3.1.2 sends the same body without
