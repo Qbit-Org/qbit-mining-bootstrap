@@ -23,7 +23,7 @@ its promotion into `main`, as 3.1.1's did.
 3.1.2 is a patch release of [3.1.1](release-notes-3.1.1.md): fixes, bounds
 and measurements, with no migration and no new setting. One default changes:
 `mining.authorize` is now bounded per session (#823). These notes describe
-every change merged into `3.x.x` after the `v3.1.1` tag up to `4adba056`,
+every change merged into `3.x.x` after the `v3.1.1` tag up to `53f535ac`,
 and the pull requests listed above. The dual writer stays off by default:
 with `PRISM_DUAL_WRITER` unset, a frontend runs as one writer, as in 3.1.1.
 
@@ -197,8 +197,9 @@ changes below.
     server restart or shutdown), nothing recorded the block, and nothing
     offered it.
   - Now the coordinator runs the same append again: at most 16 attempts,
-    none starting more than 60 s after the share was admitted, only while
-    the block's parent is still the tip, and never after a shutdown starts.
+    with no pause that would end more than 60 s after the share was
+    admitted, only while the block's parent is still the tip, and never
+    after a shutdown starts.
     It cannot credit the share twice or record the block twice. Deliberate
     refusals (a closed commit gate, a moved payout revision with capture
     off, a window not held, a configuration fingerprint that is not this
@@ -206,7 +207,10 @@ changes below.
     `pg_cancel_backend` or an expired `statement_timeout`) are never run
     again. `pg_terminate_backend` sends 57P01, as a shutting-down server
     does, so it no longer ends a found block's append while its parent is
-    the tip.
+    the tip. A found block whose first attempt fails with any error that is
+    not a passing condition (a cancelled statement, a read-only database, a
+    protocol error) is not run again and, as in 3.1.1, logs only the WARN
+    `share persistence failed`, which names no block hash.
   - The miner's answer keeps its deadline: a block still being appended
     again at `PRISM_SHARE_COMMIT_TIMEOUT_SECONDS` is answered
     `ledger-outcome-unknown`, and the append carries on.
@@ -433,8 +437,8 @@ changes below.
     `?_=<timestamp>` cache-buster or a tracking tag, now shares the route's
     cached answer instead of recomputing it, and so no longer reaches the
     node or the database. A parameter the route reads is keyed by its first
-    non-empty value, exactly as sent, so `page=01` and `page=1` are still
-    separate entries. An unknown parameter is still ignored, a bad value of
+    non-empty value after URL decoding, so `page=%31` and `page=1` share an
+    entry, while `page=01` and `page=1` are still separate ones. An unknown parameter is still ignored, a bad value of
     a parameter the route reads is still a 400, and bodies and `ETag`s are
     unchanged. A CDN in front still keys on the whole query string unless
     it is told otherwise.
@@ -480,8 +484,11 @@ changes below.
   library that signs and verifies payout manifests, a major version. It
   brings `curve25519-dalek` 4.1.3 to 5.1.0 (RUSTSEC-2026-0620, in its
   AVX-512 backend, which builds on stable Rust did not compile in 4.1.3), and
-  `ed25519` 3.0.0 and `fiat-crypto` 0.3.0 with them. `url` moves from 2.5.8
-  to 2.5.9 (RUSTSEC-2026-0592) and `form_urlencoded` from 1.2.2 to 1.2.3.
+  `ed25519` 3.0.0 and `fiat-crypto` 0.3.0 with them, and adds `sha2` 0.11.3,
+  `digest` 0.11.3, `signature` 3.0.0, `block-buffer` 0.12.1,
+  `crypto-common` 0.2.2 and `hybrid-array` 0.4.15 to `Cargo.lock` beside the
+  versions other crates still use. `url` moves from 2.5.8 to 2.5.9
+  (RUSTSEC-2026-0592) and `form_urlencoded` from 1.2.2 to 1.2.3.
   Signatures are byte-identical across the two `ed25519-dalek` versions,
   and a manifest signed on 2.1.1 verifies on 3.0.0 (tested), so a mixed
   3.1.1/3.1.2 pair agrees, and a rollback needs nothing. No toolchain
@@ -505,8 +512,9 @@ No other manifest, lockfile or vendored source changed since `v3.1.1`.
 - **CI:** #839 (a pull request whose tree already passed skips the repeated
   work; the `run-full-ci` label runs everything), #845 (the lint job runs
   both generators' `--check`), #866 (the PostgreSQL service image is pinned
-  to 16.15, the version of the runner's own PostgreSQL tools), #836's
-  vendored sqlx-core check, and #920 (the sqlx-core pool regression test).
+  to 16.15, matching the PostgreSQL client tools CI uses), #836's vendored
+  sqlx-core check, #920 (the sqlx-core pool regression test) and #928
+  (CI's Linux build, test and lint jobs run on self-hosted runners).
 - **Release process and repository rules:** #831, #838 and #875 (`main` is
   a parent of `3.x.x`, the rulesets, and the `signed-landing` check a pull
   request into `3.x.x` must pass); #832 (#825, item 3: the release guide's
@@ -646,7 +654,9 @@ No metric counts these yet; match them in the frontends' logs:
 - **`found block not recorded`** (ERROR, #904): a found block whose append
   failed for a passing database condition and that the retry could not
   record. It is never offered. Page on it
-  ([runbook](../docs/prism-ledger-ops.md#found-blocks-append)).
+  ([runbook](../docs/prism-ledger-ops.md#found-blocks-append)). A found
+  block whose first attempt met any other error is not retried and does not
+  log this line (see Known issues).
 - **`Stratum listener accept failed`** (WARN, #901): a Stratum listener
   cannot accept new miners, most often for want of descriptors. The ERROR
   that starts the same way and goes on `on the listening socket itself`
@@ -824,7 +834,10 @@ No metric counts these yet; match them in the frontends' logs:
     3. if it prints `no unfinished candidates`, start 3.1.1 in its place;
        if it lists a row, land it on 3.1.2 first: start the 3.1.2 frontend
        again, wait until the row is gone from `candidates list`, and start
-       over.
+       over. A row that stays because it is parked for another reason (its
+       `last_error` says which) is handled as that reason requires; keep the
+       node on 3.1.2 while it is listed, since nothing tells whether its
+       window holds fee-program work.
 
     Roll back the second node only once the first serves on 3.1.1, so that
     a block stranded on one node can still be adopted by the other. In
@@ -905,9 +918,13 @@ changes.
   error. Partition maintenance keeps the lead attached ahead of the
   sequence.
 - **Found blocks that can still be lost:** a block-bearing submit aborted
-  before its append starts (#892), and a block-only enqueue whose
-  connection dropped mid-transaction, which is followed as unknown rather
-  than run again. An append already past its own-log check can still
+  before its append starts (#892); a block-only enqueue whose connection
+  dropped mid-transaction, which is followed as unknown rather than run
+  again; and a found block whose first append attempt fails with an error
+  that is not a passing condition, such as 57014 from an expired
+  `statement_timeout` or 25006 from a read-only database, which is not run
+  again and shows only as the WARN `share persistence failed`, with no
+  block hash. An append already past its own-log check can still
   commit after a frontend stop (#884).
 - **#860:** #868 runs issued-job saves two at a time; the issue stays open.
 - **#933's second item:** a failed `accept()` that never clears is logged

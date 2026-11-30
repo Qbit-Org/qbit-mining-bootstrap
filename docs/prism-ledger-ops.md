@@ -660,10 +660,10 @@ the second soon after the first.
   with a reason that starts `post-offer processing failed (…)` and ends
   `pool fee account duplicates a miner payout account`. `candidates list`
   shows the row in `reconciliation` with that `last_error`; it is retried
-  `min(3600, 10 × attempt_count)` s apart and never offered again, and while it
-  waits `PrismBlockCandidateLandingFailed` warns and
-  `PrismBlockCandidateLandingFailedCritical` pages. The next claim by a 3.1.2
-  frontend lands it; each 3.1.1 claim fails again and lengthens the wait. If
+  `min(3600, 10 × attempt_count)` s apart and never offered again. If it
+  waits long enough, `PrismBlockCandidateLandingFailed` warns (from 60 s, for
+  3 minutes) and `PrismBlockCandidateLandingFailedCritical` pages (from
+  307 s). The next claim by a 3.1.2 frontend lands it; each 3.1.1 claim fails again and lengthens the wait. If
   pool blocks confirm in the meantime, the block's confirmation can record a
   divergence and debt
   ([the overpay a captured block can cause](#the-overpay-a-captured-block-can-cause)).
@@ -694,8 +694,9 @@ frontend on the same database could land it. In a dual-writer pair no such
 frontend exists, since the outbox is never copied: the row heals only while
 the peer still runs 3.1.2, which adopts the block once it is 60 blocks deep
 and lands it, and peer sync copies that landing back, so the parked row's next
-claim finds it and finishes. If both nodes run 3.1.1, the row waits until one
-runs 3.1.2 again.
+claim finds it and finishes. If both nodes run 3.1.1, the row waits until
+its own node runs 3.1.2 again, or until the peer does while the block is
+still within adoption's 1,440-block lookback (about a day).
 
 So roll back one node at a time, the second only once the first serves on
 3.1.1, so that the peer still on 3.1.2 can adopt. This repository has no
@@ -714,9 +715,11 @@ back:
 
 3. If it prints `no unfinished candidates`, start 3.1.1 in its place. If it
    lists a row, land it on 3.1.2 first: start the 3.1.2 frontend again, wait
-   until `candidates list` no longer shows the row (one parked in
-   `reconciliation` for another reason is handled as its `last_error` says),
-   and go back to step 1.
+   until `candidates list` no longer shows the row, and go back to step 1.
+   A row that stays because it is parked in `reconciliation` for another
+   reason (its `last_error` says which) is handled as that reason requires;
+   keep the node on 3.1.2 while it is listed, since nothing tells whether
+   its window holds fee-program work.
 
 Frontends that share one database need the check only before the last 3.1.2
 frontend goes back, since while one runs it lands what the others park. Rows
@@ -2729,7 +2732,12 @@ SELECT a.block_hash FROM qbit_ctv_fanout_artifacts a JOIN qbit_ctv_fanout_sets s
 Every block it lists stops the run when its turn comes. No command in this
 release repairs those rows. Do not edit or delete them to get past the
 refusal: record the blocks and the message, and take them to #934, which
-tracks them. With an empty result, run the command as usual.
+tracks them. An empty result does not promise a clean run: the census finds
+rows whose text, jsonb and digest disagree, the case 3.1.1 let through, but
+`backfill-ctv` also refuses a row that differs from the verified set in
+another column (an amount, `parent_coinbase_tx_hex`, an artifact column, a
+chunk or the artifact count). Such a refusal names the block and the
+columns; handle it the same way.
 
 To process a single batch using the normal broadcaster policy:
 
@@ -2980,7 +2988,7 @@ Every later attempt is a separate public operation with its own claim.
 | Landing: `land_candidate`, `land_candidate_at_revision` | dependency reread, idempotent for an identical audit | none | Re-invocation re-reads the stored audit digest and header bits and accepts only an identical audit. A superseded payout revision is a reported error with no block, audit, payout, carry or fanout row written; recovery at a proven newer revision is an explicit call. | dynamic: `superseded_landing_reports_failure`; existing `ledger_postgres::active_candidate_can_land_at_proven_new_chain_revision` |
 | Expired or lost claim across a halt | never revived | none | Clearing `fatal_error` restores authority for new work only; the token that expired during the halt is still rejected by every operation and a new claim is required. | dynamic: `restored_authority_requires_fresh_claim` |
 | Share append: `append`, `append_at_revision` | public reinvocation, idempotent by share identity | none | A miner or frontend resubmission is a new call; the share identity and proof-hash registry return the existing row without a second credit. | inventory: `ledger_postgres::global_duplicates_idempotence_and_config_fencing`, `postgres_failover` |
-| Found block's append (coordinator): a share-pass append that carries a found block, or a block-only proof's duplicate probe and candidate enqueue | the one stated exception: bounded re-execution, idempotent by share identity and block hash | after a failure proven to precede `COMMIT` that is a passing database condition, at most 16 attempts in all, none starting later than 60 s after the share's admission, while the job's parent is the observed tip and no shutdown is signalled | The same append, with the same share, revision and candidate, in the task that ran the first attempt. Each attempt finds what is already recorded: the share-pass append probes the share ID under `ORDER_LOCK` and inserts the outbox row only if its block hash has none, and the block-only enqueue checks for the row under `ORDER_LOCK`. Deliberate refusals are never run again. See "Found block's append" below. | dynamic: `commit_reconcile_tests::found_block_retry::*`; classifier: `miner_tests::commit_reconcile::found_block_retry_runs_again_only_for_a_passing_database_failure` |
+| Found block's append (coordinator): a share-pass append that carries a found block, or a block-only proof's duplicate probe and candidate enqueue | the one stated exception: bounded re-execution, idempotent by share identity and block hash | after a failure proven to precede `COMMIT` that is a passing database condition, at most 16 attempts in all, no pause ending later than 60 s after the share's admission, while the job's parent is the observed tip and no shutdown is signalled | The same append, with the same share, revision and candidate, in the task that ran the first attempt. Each attempt finds what is already recorded: the share-pass append probes the share ID under `ORDER_LOCK` and inserts the outbox row only if its block hash has none, and the block-only enqueue checks for the row under `ORDER_LOCK`. Deliberate refusals are never run again. See "Found block's append" below. | dynamic: `commit_reconcile_tests::found_block_retry::*`; classifier: `miner_tests::commit_reconcile::found_block_retry_runs_again_only_for_a_passing_database_failure` |
 | Page traversal: `read_window`, `snapshot`, audit materialization | normal page traversal | none | A page is not a retry. `read_window` pages inside one `REPEATABLE READ READ ONLY` transaction and reports an incomplete range as an error instead of a partial window. `snapshot` fixes its anchor and revision in one short transaction, then pages immutable rows at or before that anchor in a second one. Audit materialization reads the snapshot row and the share range through separate checkouts; the share count, snapshot digest and bundle digest authenticate the result, and a mismatch is an error. | inventory: `window_reference`, `window_read_oracle` |
 | Dependency reread or repair: `save_issued_job` with a repair payload, `backfill_ctv`, `import_legacy_audits` | dependency reread/repair | none | Cold-path calls that re-read the durable dependency and verify its identity, or rebuild a missing row idempotently. None replays a failed write. | inventory: `issued_job_dependency`, `ledger_postgres::ctv_artifacts_wait_for_maturity_and_claims_are_fenced`, `ledger_postgres::legacy_audit_import_validates_envelope_hash_and_pinned_key` |
 | Reconciliation: `pool_blocks_for_reconcile`, `reconcile_blocks`, `reconcile_blocks_at_revision`, `observe_fanout` | public reinvocation, revision fenced | none | Periodic calls. `pool_blocks_for_reconcile` is one query. A stale expected revision (for `observe_fanout`, when the observation carries one) is an error that changes nothing. | inventory: `ledger_postgres::verified_landing_reconstructs_audit_and_reorgs_are_revision_fenced` |
@@ -3046,9 +3054,10 @@ again, inside the task that ran it, under these rules:
   server shutting down does, so terminating a found block's append does not
   end it: it runs again while its parent is the tip.
 - **Bounded.** Pauses of 0.25, 0.5, 1, 2, then 4 s between attempts; at most
-  16 attempts; no attempt starts later than 60 s (one block interval) after
-  the share's submit checks admitted it, enough for a lock stall, a
-  saturated pool or a failover. Attempts that wait out `lock_timeout` or
+  16 attempts; no pause that would end later than 60 s (one block interval)
+  after the share's submit checks admitted it, enough for a lock stall, a
+  saturated pool or a failover. The candidate is built again after the
+  pause, so an attempt can start a little past the 60 s. Attempts that wait out `lock_timeout` or
   the pool's acquire timeout meet the 60 s first; the
   count ends attempts that fail at once after about 48 s of pauses. An
   attempt already running keeps its own pool, lock and statement timeouts.
@@ -3088,9 +3097,11 @@ such a block: no metric counts it, no alert rule reads it, and no outbox row
 exists for the candidate gauges, `candidates list` or the claim lanes to see.
 Match the message's start, `found block not recorded`, in the frontends' logs
 and page on it: each line is a block the pool found and will never offer.
-A found block whose first attempt met a deliberate refusal or a lasting error
-is not retried and does not log this line; it keeps the answer and the log
-line it had before.
+A found block whose first attempt met a deliberate refusal or an error that
+is not a passing condition (57014, 25006, a protocol error) is not retried
+and does not log this line: it keeps the answer and the log line it had
+before, for a share-pass append the WARN `share persistence failed`, which
+names no block hash.
 
 ### Deadlines
 
