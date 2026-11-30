@@ -2697,6 +2697,44 @@ with matchers on the rehearsal frontends' `instance` labels, never on the alert
 name alone: that would also hide a production frontend left held, which is what
 `PrismBlockSubmissionHeld` exists to page.
 
+`PrismBlockSubmissionHeld` reads a frontend's last
+`qbit_prism_block_submission_enabled` sample in the past 4 minutes 30
+seconds, gated on a successful scrape in that window. So it rides over a
+failed scrape, and when a held frontend stops being scraped it carries the
+last reading for 4 minutes 30 seconds from the last successful scrape:
+`PrismMetricsEndpointDown`'s 3-minute dwell and one 1-minute evaluation
+interval, the standard rule group's default, as
+`PrismPayoutRevisionListenerDown` does (#869), and one paging evaluation
+interval (#903). The frontend keeps paging, its one-minute dwell completing on
+the carried reading if it had not yet, until `PrismMetricsEndpointDown` fires
+for it. The paging interval is in the window because this rule pages, so it
+is evaluated in the paging group, every 30 seconds by default, while
+`PrismMetricsEndpointDown` is evaluated in the standard group, and Grafana
+offsets each group's schedule by a hash of the group's name and folder, in
+whole 10-second scheduler ticks, unless `disable_jitter` is set in its
+`[unified_alerting]` settings, which qbit-tools does not set. The page can
+therefore resolve at a paging evaluation as little as 10 seconds before the
+standard evaluation at which `PrismMetricsEndpointDown` fires. Whatever the
+two groups' offsets, no evaluation is left uncovered while the scrape
+interval, its timeout and any ingestion or query lag add up to at most 40
+seconds, the paging interval plus one scheduler tick, and the standard
+interval divides the 3-minute dwell: the 15-second scrape interval with its
+timeout (10 seconds by Prometheus's default) takes 25 seconds. A longer
+timeout, other intervals or more lag can leave an evaluation between the two
+uncovered again. Both intervals are qbit-tools' defaults
+(`qbit_monitoring_stack_grafana_alert_standard_evaluation_interval` and
+`qbit_monitoring_stack_grafana_alert_paging_evaluation_interval`); nothing in
+this repository reads the deployed values. The cost is a stale reading
+carried two and a half minutes longer than the two-minute windows before
+#903: a frontend that stops being scraped while held pages on a reading up to
+4 minutes 30 seconds old, and a target removed from Prometheus's
+configuration while held keeps paging for the carry, with no
+`PrismMetricsEndpointDown` for its instance afterwards (only, as no data, for
+a network left with no target). Grafana resolves that page as a missing
+series once the carry ends: at the next paging evaluation when it was the
+network's only scraped frontend, or the second while another frontend is
+still scraped.
+
 After the rehearsal, do not start a frontend with submission enabled against
 the rehearsal database while held rows remain. That frontend would offer each
 one to its node, and a leased candidate skips the pre-offer staleness screen.

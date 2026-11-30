@@ -85,6 +85,25 @@ SCRAPE_SECONDS = 15
 # interval), with 30 seconds to spare for ingestion and query lag.
 ENDPOINT_TITLE = "PrismMetricsEndpointDown"
 STANDARD_EVALUATION_MINUTES = 1
+# #903: a rule that pages is provisioned in the paging group, evaluated every
+# qbit_monitoring_stack_grafana_alert_paging_evaluation_interval, qbit-tools'
+# default of 30 seconds, copied here as the standard interval is above (the
+# pinned snapshot's templates name both variables, not their values). Its
+# ticks are not the standard group's: Grafana 11.5, qbit-tools' image, offsets
+# each group's schedule by a hash of the group's name and folder, in whole
+# 10-second scheduler ticks, unless [unified_alerting] disable_jitter is set,
+# which qbit-tools does not set. A page that hands a frontend over to
+# PrismMetricsEndpointDown can therefore resolve at a paging evaluation as
+# little as one scheduler tick before the standard evaluation at which that
+# alert fires, so its window adds one paging interval to the listener rule's
+# carry. Whatever the two groups' offsets, no evaluation is then left
+# uncovered while a scrape interval, its timeout and any ingestion or query
+# lag add up to at most the paging interval plus one scheduler tick (40
+# seconds) and the standard interval divides the dwell: the 15-second scrape
+# interval with Prometheus's default 10-second timeout takes 25.
+PAGING_EVALUATION_SECONDS = 30
+GRAFANA_TICK_SECONDS = 10
+DEFAULT_SCRAPE_TIMEOUT_SECONDS = 10
 
 
 @functools.cache
@@ -100,7 +119,8 @@ def endpoint_dwell_minutes():
     return int(match.group(1))
 
 
-def listener_smoothing_minutes():
+def endpoint_carry_minutes():
+    """How long the listener rule carries a reading after scrapes stop (#869); a paging rule adds a paging interval."""
     return endpoint_dwell_minutes() + STANDARD_EVALUATION_MINUTES
 
 
@@ -108,7 +128,7 @@ def listener_down():
     """1 where the listener is down, or a scraped frontend does not report it, on a frontend with a recent miner."""
     listener = prism("qbit_prism_payout_revision_listener_up")
     up = prism("up")
-    smoothing = listener_smoothing_minutes()
+    smoothing = endpoint_carry_minutes()
     down = f"(last_over_time({listener}[{smoothing}m]) == bool 0)"
     # Present from startup on every frontend since #834, so a scraped target
     # without it runs an older image: unknown, which is not healthy.
@@ -118,7 +138,7 @@ def listener_down():
 
 def listener_basis():
     dwell, window = LISTENER_DOWN_MINUTES, MINER_WINDOW_MINUTES
-    smoothing, endpoint = listener_smoothing_minutes(), endpoint_dwell_minutes()
+    smoothing, endpoint = endpoint_carry_minutes(), endpoint_dwell_minutes()
     return (
         f"This frontend's payout-revision listener (#752) has not held its LISTEN for {dwell} minutes while it "
         "served miners (#843). While qbit_prism_payout_revision_listener_up reads 0, the frontend republishes after "
@@ -158,7 +178,7 @@ def listener_basis():
 
 
 def native_rules():
-    """Generate the revision-work and listener expressions; everything else is authored in the file."""
+    """Generate the revision-work, listener, append-slot and held-submission rules; the rest is authored in the file."""
     spec = load("docs/prism-native-alert-rules.json")
     assert spec["network_placeholder"] == "__NETWORK__"
     pending = prism("qbit_prism_accepted_block_revision_work_pending_seconds")
@@ -244,6 +264,7 @@ def native_rules():
     listener["expr"], listener["for"] = listener_down(), f"{LISTENER_DOWN_MINUTES}m"
     listener["basis"] = listener["description"] = listener_basis()
     admission_wait_rule(spec)
+    submission_held_rule(spec)
     return spec
 
 
@@ -321,6 +342,90 @@ def admission_wait_rule(spec):
         "no-data rules own missing measurements. " + rule["basis"])
 
 
+# #666: a frontend that holds block submission pages after its dwell.
+SUBMISSION_HELD_TITLE = "PrismBlockSubmissionHeld"
+SUBMISSION_HELD_FOR = "1m"
+
+
+def submission_held_carry_seconds():
+    """#903: the listener rule's carry and one paging interval, since this page is evaluated in the paging group."""
+    return endpoint_carry_minutes() * 60 + PAGING_EVALUATION_SECONDS
+
+
+def promql_duration(seconds):
+    minutes, seconds = divmod(seconds, 60)
+    return (f"{minutes}m" if minutes else "") + (f"{seconds}s" if seconds else "")
+
+
+def spoken_duration(seconds):
+    minutes, seconds = divmod(seconds, 60)
+    return " ".join(f"{count} {unit}{'' if count == 1 else 's'}"
+                    for count, unit in [(minutes, "minute"), (seconds, "second")] if count)
+
+
+def submission_held():
+    """Not 1 where a frontend holds block submission, on a frontend scraped within the carry (#666, #903)."""
+    window = promql_duration(submission_held_carry_seconds())
+    return (f"(last_over_time({prism('qbit_prism_block_submission_enabled')}[{window}]) != bool 1) "
+            f"and {TARGETS} (max_over_time({prism('up')}[{window}]) == 1)")
+
+
+def submission_held_rule(spec):
+    """Generate the held-submission page's expression, dwell and the texts that state its windows."""
+    (rule,) = [rule for rule in spec["rules"] if rule["title"] == SUBMISSION_HELD_TITLE]
+    carry, endpoint = spoken_duration(submission_held_carry_seconds()), endpoint_dwell_minutes()
+    bound = PAGING_EVALUATION_SECONDS + GRAFANA_TICK_SECONDS
+    rule["expr"], rule["for"] = submission_held(), SUBMISSION_HELD_FOR
+    # #903: a held frontend whose scrapes stop pages until
+    # PrismMetricsEndpointDown, in another group, takes it over.
+    carried = (
+        f"The windows carry the last reading for {carry} from the last successful scrape: {ENDPOINT_TITLE}'s "
+        f"{endpoint}-minute dwell and one {STANDARD_EVALUATION_MINUTES}-minute standard evaluation interval, as "
+        f"{LISTENER_TITLE}'s windows do (#869), and one {PAGING_EVALUATION_SECONDS}-second paging evaluation "
+        "interval (#903). So a frontend whose scrapes fail while it is held keeps paging, its dwell completing on "
+        f"the carried reading, until {ENDPOINT_TITLE} fires for it. The paging interval is there because this rule "
+        f"is evaluated in the paging group and {ENDPOINT_TITLE} in the standard group, and Grafana offsets each "
+        f"group's schedule, in {GRAFANA_TICK_SECONDS}-second scheduler ticks, so the page can resolve at a paging "
+        f"evaluation just before the standard one at which {ENDPOINT_TITLE} fires. Whatever the two offsets, no "
+        "evaluation is left uncovered while a scrape interval, its timeout and any ingestion or query lag add up "
+        f"to at most {bound} seconds and the standard interval divides the dwell: {SCRAPE_SECONDS}-second scrapes "
+        f"with Prometheus's default {DEFAULT_SCRAPE_TIMEOUT_SECONDS}-second timeout take "
+        f"{SCRAPE_SECONDS + DEFAULT_SCRAPE_TIMEOUT_SECONDS}. The cost: a reading up to {carry} old still pages, "
+        "and a target removed from Prometheus's configuration while held pages for the carry, with no "
+        f"{ENDPOINT_TITLE} for its instance after it.")
+    rule["basis"] = (
+        "qbit_prism_block_submission_enabled is 1 while a frontend offers found blocks, 0 while "
+        "PRISM_BLOCK_SUBMIT_ENABLED or the cluster's hold holds them, and -1 while the switch is on but the "
+        "frontend has not read the hold (#661, #664); a production frontend must never hold "
+        "(docs/mainnet-deployment.md go-live checks). The switch is fixed at process start and the hold changes "
+        "only by an operator command; -1 shows only until a frontend first reads the hold, which the one-minute "
+        "dwell covers after a restart. A later failed read keeps the last value read, so a database outage does "
+        "not page here, and the windows ride over a failed scrape, which would otherwise restart the dwell. "
+        f"{carried} #666.")
+    rule["description"] = (
+        "This frontend holds block submission: its PRISM_BLOCK_SUBMIT_ENABLED is off (#661, the #291 rehearsal "
+        "kill switch), or the cluster's block submission hold is set in the ledger (#664, qbit-prism-server "
+        "submission-hold set), so it offers no block it finds to its node's submitblock and sends no CTV fanout. "
+        "Its found blocks wait in the shared candidate outbox: a peer frontend that still submits offers them, and "
+        "when every frontend is held, as under the cluster hold, none is offered. This rule pages a minute after a "
+        "frontend is held, independently of whether it has found a block; the candidate rules page only once a "
+        "found block has waited (PrismBlockCandidateOldestPendingCritical: an age of 60 seconds, then a "
+        "three-minute dwell). A frontend that cannot yet show that it submits pages too (-1): its switch is on but "
+        "it has not read the cluster's hold yet. A later failed read keeps the last one, so a database outage does "
+        "not page here. The gauge is rendered at scrape time from the frontend's last health publication, so the "
+        f"rule reads its last sample in the past {carry} and is gated on a successful scrape in that "
+        "window rather than on a fresh snapshot: a held frontend keeps paging through a stale snapshot or an "
+        f"occasional failed scrape. {carried} A missing endpoint, no data and evaluation errors are OK, because "
+        f"{ENDPOINT_TITLE} and PrismMetricsNoData own them, and an image older than #661 exports no series. A "
+        "rehearsal against the production network holds its frontends on purpose: scrape them under another job "
+        "or network, or silence this rule with matchers on the rehearsal frontends' instance labels, never on the "
+        "alert name alone, which would also hide a production frontend left held (docs/prism-ledger-ops.md, block "
+        "submission kill switch for rehearsals). Remedy: when qbit-prism-server submission-hold show reports "
+        "\"held\": true, clear the hold with submission-hold clear --reason once the cutover is verified "
+        "(docs/prism-ledger-ops.md, holding the whole cluster); otherwise unset PRISM_BLOCK_SUBMIT_ENABLED or set "
+        "it to 1, restart the frontend, and confirm check-config prints no block submission WARNING. #666, #664.")
+
+
 # How the operator docs state the window; checked against MINER_WINDOW_MINUTES.
 WINDOW_PROSE = [r"authorized\s+miner\s+in\s+the\s+last\s+(\d+)\s+minutes",
                 r"whole\s+(\d+)-minute\s+miner\s+window",
@@ -350,13 +455,24 @@ LISTENER_WINDOW_PROSE = [r"carry\s+the\s+last\s+reading\s+for\s+(\d+)\s+minutes"
                          r"reading\s+up\s+to\s+(\d+)\s+minutes\s+old",
                          r"up\s+to\s+(\d+)\s+minutes\s+after\s+the\s+dwell"]
 ENDPOINT_DWELL_PROSE = [re.escape(ENDPOINT_TITLE) + r"`?'s\s+(\d+)-minute\s+dwell",
-                        r"divide\s+the\s+(\d+)-minute\s+dwell"]
+                        r"divides?\s+the\s+(\d+)-minute\s+dwell"]
 EVALUATION_PROSE = [r"one\s+(\d+)-minute\s+evaluation\s+interval",
                     r"stay\s+within\s+(\d+)\s+minutes?,\s+the\s+margin"]
 SCRAPE_PROSE = [r"(\d+)-second\s+scrape\s+interval"]
+# How the kill-switch runbook states PrismBlockSubmissionHeld's carry and the
+# intervals its hand-off to PrismMetricsEndpointDown depends on (#903).
+HELD_RUNBOOK = {"docs/prism-ledger-ops.md": "## Block submission kill switch for rehearsals\n"}
+HELD_CARRY_PROSE = [r"sample\s+in\s+the\s+past\s+(\d+)\s+minutes(?:\s+(\d+)\s+seconds)?",
+                    r"carries\s+the\s+last\s+reading\s+for\s+(\d+)\s+minutes(?:\s+(\d+)\s+seconds)?",
+                    r"reading\s+up\s+to\s+(\d+)\s+minutes(?:\s+(\d+)\s+seconds)?\s+old"]
+PAGING_PROSE = [r"every\s+(\d+)\s+seconds\s+by\s+default"]
+TICK_PROSE = [r"whole\s+(\d+)-second\s+scheduler\s+ticks", r"as\s+little\s+as\s+(\d+)\s+seconds\s+before"]
+BOUND_PROSE = [r"add\s+up\s+to\s+at\s+most\s+(\d+)\s+seconds"]
+TIMEOUT_PROSE = [r"\((\d+)\s+seconds\s+by\s+Prometheus's\s+default\)"]
+DEPLOYED_PROSE = [r"default\)\s+takes\s+(\d+)\s+seconds"]
 
 
-def check_prose(patterns, expected, what, constant, docs=PROSE_DOCS):
+def check_prose(patterns, expected, what, constant, docs=PROSE_DOCS, value=lambda match: int(match.group(1))):
     for path, heading in docs.items():
         text = (ROOT / path).read_text()
         if heading is not None:
@@ -366,7 +482,7 @@ def check_prose(patterns, expected, what, constant, docs=PROSE_DOCS):
             # never at a comment line inside a code block.
             section = re.sub(r"```.*?```", "", text.split(heading, 1)[1], flags=re.S)
             text = re.split(r"\n#{1,3} ", section, maxsplit=1)[0]
-        found = [int(match.group(1)) for pattern in patterns for match in re.finditer(pattern, text)]
+        found = [value(match) for pattern in patterns for match in re.finditer(pattern, text)]
         if not found:
             raise SystemExit(f"{path} no longer states {what}")
         if any(minutes != expected for minutes in found):
@@ -382,7 +498,7 @@ def check_listener_prose():
     """#843: the operator docs state the listener rule's dwell the generator writes."""
     check_prose(LISTENER_PROSE, LISTENER_DOWN_MINUTES, f"{LISTENER_TITLE}'s dwell", "LISTENER_DOWN_MINUTES")
     # #869: and the window that carries a reading after scrapes stop.
-    check_prose(LISTENER_WINDOW_PROSE, listener_smoothing_minutes(), f"{LISTENER_TITLE}'s smoothing window",
+    check_prose(LISTENER_WINDOW_PROSE, endpoint_carry_minutes(), f"{LISTENER_TITLE}'s smoothing window",
                 f"{ENDPOINT_TITLE}'s dwell + STANDARD_EVALUATION_MINUTES", docs=RUNBOOK_DOCS)
     check_prose(ENDPOINT_DWELL_PROSE, endpoint_dwell_minutes(), f"{ENDPOINT_TITLE}'s dwell",
                 f"{ENDPOINT_TITLE}'s for", docs=RUNBOOK_DOCS)
@@ -393,6 +509,28 @@ def check_listener_prose():
                 "STANDARD_EVALUATION_MINUTES", docs=APPEND_RUNBOOK)
     check_prose(APPEND_ENDPOINT_PROSE, endpoint_dwell_minutes(), f"{ENDPOINT_TITLE}'s dwell",
                 f"{ENDPOINT_TITLE}'s for", docs=APPEND_RUNBOOK)
+
+
+def check_held_prose():
+    """#903: the kill-switch runbook states the held-submission page's carry and its hand-off's bounds."""
+    check_prose(HELD_CARRY_PROSE, submission_held_carry_seconds(), f"{SUBMISSION_HELD_TITLE}'s carry",
+                "submission_held_carry_seconds()", docs=HELD_RUNBOOK,
+                value=lambda match: int(match.group(1)) * 60 + int(match.group(2) or 0))
+    check_prose(ENDPOINT_DWELL_PROSE, endpoint_dwell_minutes(), f"{ENDPOINT_TITLE}'s dwell",
+                f"{ENDPOINT_TITLE}'s for", docs=HELD_RUNBOOK)
+    check_prose(EVALUATION_PROSE, STANDARD_EVALUATION_MINUTES, "the standard evaluation interval",
+                "STANDARD_EVALUATION_MINUTES", docs=HELD_RUNBOOK)
+    check_prose(PAGING_PROSE, PAGING_EVALUATION_SECONDS, "the paging evaluation interval",
+                "PAGING_EVALUATION_SECONDS", docs=HELD_RUNBOOK)
+    check_prose(TICK_PROSE, GRAFANA_TICK_SECONDS, "Grafana's scheduler tick", "GRAFANA_TICK_SECONDS",
+                docs=HELD_RUNBOOK)
+    check_prose(BOUND_PROSE, PAGING_EVALUATION_SECONDS + GRAFANA_TICK_SECONDS, "the hand-off's bound",
+                "PAGING_EVALUATION_SECONDS + GRAFANA_TICK_SECONDS", docs=HELD_RUNBOOK)
+    check_prose(SCRAPE_PROSE, SCRAPE_SECONDS, "the scrape interval", "SCRAPE_SECONDS", docs=HELD_RUNBOOK)
+    check_prose(TIMEOUT_PROSE, DEFAULT_SCRAPE_TIMEOUT_SECONDS, "Prometheus's default scrape timeout",
+                "DEFAULT_SCRAPE_TIMEOUT_SECONDS", docs=HELD_RUNBOOK)
+    check_prose(DEPLOYED_PROSE, SCRAPE_SECONDS + DEFAULT_SCRAPE_TIMEOUT_SECONDS, "the deployed scrape and timeout",
+                "SCRAPE_SECONDS + DEFAULT_SCRAPE_TIMEOUT_SECONDS", docs=HELD_RUNBOOK)
 
 
 def postgres_rules():
@@ -576,6 +714,7 @@ def main():
     args = parser.parse_args()
     check_window_prose()
     check_listener_prose()
+    check_held_prose()
     update(ROOT / "docs/prism-native-alert-rules.json", json.dumps(native_rules(), indent=2) + "\n", args.check)
     update(ROOT / "docs/prism-postgres-alert-rules.json", json.dumps(postgres_rules(), indent=2) + "\n", args.check)
     doc = ROOT / "docs/prism-alert-migration.md"
