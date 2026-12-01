@@ -923,8 +923,20 @@ So is a 2.x v2 body that fails with `window proof share_parts_digest_hex
 mismatch`; [list those rows and write their sidecars](#2x-v2-bodies-whose-window-proof-parts-digest-3x-recomputes-differently-731).
 
 `backfill-ctv` scans verified stored bundles and restores missing fanout records.
-Run import first. It is idempotent for matching existing records and replaces the
-old Python repair command's individual-path/block selection interface.
+Run import first. It is idempotent for records that match the verified set and
+replaces the old Python repair command's individual-path/block selection
+interface. From 3.1.2 it compares every column a verified set determines and
+accepts a held set only in one whole form, 3.x's or the sorted-key one 2.x
+stored, text, jsonb and digest together (#739). A row that is neither, such as
+sorted-key text under the 3.x struct-order digest, which 2.x's
+`backfill_ctv_fanouts.py` could write from an operator-supplied
+`--path-manifest-set-sha256` and 3.1.1 accepted, fails the command with
+`existing CTV manifest set conflicts with verified audit: block <hash> differs
+from the verified set's <2.x|3.x> form in <columns>` (or the artifact
+equivalent), rolls back that block, and ends the run there: later blocks, in
+`created_at` order, are not repaired. Run the read-only census in
+[CTV recovery and broadcasting](prism-ledger-ops.md#ctv-recovery-and-broadcasting)
+on a replica first; it says what to do with the blocks it lists.
 
 Neither `import-audits` nor `backfill-ctv` registers a frontend. Both pass the
 frontend's startup gates (schema version, declared capabilities, migration
@@ -2220,7 +2232,11 @@ presence alone does not provide this lossless accounting failover guarantee.
 
 Exercise the actual database failover endpoint under controlled mining load.
 Reconcile ACKed proof IDs with the promoted database and inspect retry/dedupe,
-payout, and candidate outcomes. Use independent backups and WAL archives even
+payout, and candidate outcomes. Follow
+[the HA failover procedure](prism-ha-reference-architecture.md#promotion-fencing-and-the-stable-writer-endpoint):
+after an unclean loss whose fence leaves the frontends' established
+connections silent, its step 5 restarts both frontends once the writer
+endpoint has moved. Use independent backups and WAL archives even
 when replication is synchronous; replicas can reproduce operator mistakes.
 
 The repository also includes a disposable physical PostgreSQL failover test:
@@ -2658,6 +2674,9 @@ boundary is their first ACK, as on any served database
    verified audit at a time; after restoring missing evidence, rerun it safely.
    Check equality before running `backfill-ctv`, which can intentionally repair
    missing CTV rows; retain and explain that repair's later evidence delta.
+   From 3.1.2 it stops at the first block whose held CTV rows are not the
+   verified set in one whole form; run
+   [the census](prism-ledger-ops.md#ctv-recovery-and-broadcasting) first.
    After `migrate --defer-share-hashes`, the migrated summary marks
    `share_hashes` deferred, so compare every other record, and the share
    hashes once 2 is recorded, as
