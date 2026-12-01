@@ -311,7 +311,11 @@ jobs:
     name: Plan the preset matrix
     needs: guard
     if: ${{ needs.guard.outputs.skip != 'true' }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',prism-load-nightly-plan,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       sha: ${{ steps.plan.outputs.sha }}
@@ -1182,7 +1186,10 @@ jobs:
     name: Compare with the recorded trend (read-only)
     needs: [plan, run]
     if: ${{ !cancelled() && github.event_name != 'schedule' && needs.plan.result == 'success' }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',prism-load-nightly-evidence-preview,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
     timeout-minutes: 15
     permissions:
       actions: read

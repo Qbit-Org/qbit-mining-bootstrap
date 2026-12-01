@@ -54,6 +54,8 @@ where it always has.
 |---|---|---|
 | `prism-load-l3-changes` | `prism-load-l3.yml`: `changes` | `blacksmith-2vcpu-ubuntu-2404` |
 | `prism-load-nightly-changes` | `prism-load-nightly.yml`: `changes` (L6's path filter) | `blacksmith-2vcpu-ubuntu-2404` |
+| `prism-load-nightly-plan` | `prism-load-nightly.yml`: `plan` | `blacksmith-2vcpu-ubuntu-2404` |
+| `prism-load-nightly-evidence-preview` | `prism-load-nightly.yml`: `evidence-preview` | `blacksmith-2vcpu-ubuntu-2404` |
 
 The load workflows' scheduled runs, and a dispatch without `--ref`, read the
 workflow file on `main`, so those runs use the self-hosted runners only once
@@ -61,8 +63,9 @@ workflow file on `main`, so those runs use the self-hosted runners only once
 
 A job may wait for a self-hosted runner (usually seconds, minutes when they are
 busy). `checks` and `prism-integration-proof` start only once the jobs they
-need have finished, and each load workflow's `changes` decides what its run
-does, so their wait adds to a run's wall-clock time.
+need have finished, and each load workflow's `changes` and the nightly's
+`plan` decide what their run does, so their wait adds to a run's wall-clock
+time.
 
 Not moved: the pass-marker jobs (they decide whether a run skips);
 `prism-native-postgres`, `prism-dual-writer` and the
