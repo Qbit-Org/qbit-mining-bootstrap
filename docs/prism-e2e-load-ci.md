@@ -56,6 +56,7 @@ where it always has.
 | `prism-load-nightly-changes` | `prism-load-nightly.yml`: `changes` (L6's path filter) | `blacksmith-2vcpu-ubuntu-2404` |
 | `prism-load-nightly-plan` | `prism-load-nightly.yml`: `plan` | `blacksmith-2vcpu-ubuntu-2404` |
 | `prism-load-nightly-evidence-preview` | `prism-load-nightly.yml`: `evidence-preview` | `blacksmith-2vcpu-ubuntu-2404` |
+| `prism-load-nightly-stratum-fuzz` | `prism-load-nightly.yml`: `stratum-fuzz` | `blacksmith-8vcpu-ubuntu-2404` |
 
 The load workflows' scheduled runs, and a dispatch without `--ref`, read the
 workflow file on `main`, so those runs use the self-hosted runners only once
@@ -107,7 +108,11 @@ job sees every core of its machine while other jobs run beside it, so
 `.github/actions/pool-runner` caps Cargo's build jobs, Rust's test threads,
 Python's `os.cpu_count()` and `nproc` at 8 there, and `docker-builds` uses a
 standard Buildx builder held to 8 CPUs, with no layer cache, instead of
-Blacksmith's.
+Blacksmith's. `stratum-fuzz` builds its targets with at most 8 Cargo jobs
+there, and keeps its corpus in GitHub's Actions cache rather than
+Blacksmith's, so its first night there starts from the checked-in seeds. It
+uses the runner actions of the `ref` it fuzzes, so a dispatch of a `ref` from
+before #928 fails there: send the job back for such a run.
 
 ## L0: existing CI
 
