@@ -61,16 +61,15 @@ The load workflows' scheduled runs, and a dispatch without `--ref`, read the
 workflow file on `main`, so those runs use the self-hosted runners only once
 `3.x.x` is released to `main`.
 
-A job may wait for a self-hosted runner (usually seconds, minutes when they are
-busy). `checks` and `prism-integration-proof` start only once the jobs they
-need have finished, and each load workflow's `changes` and the nightly's
-`plan` decide what their run does, so their wait adds to a run's wall-clock
-time.
+A job may wait for a self-hosted runner. `checks` and
+`prism-integration-proof` start only once the jobs they need have finished,
+and each load workflow's `changes` and the nightly's `plan` decide what their
+run does, so their wait adds to a run's wall-clock time.
 
-Not moved: the pass-marker jobs (they decide whether a run skips);
-`prism-native-postgres`, `prism-dual-writer` and the
-nightly's live and dual-writer jobs (their tests start PostgreSQL clusters
-with `initdb`, which refuses to run as root); `qbit-runtime-image` and L6 (a
+Not moved: the pass-marker jobs (they decide whether a run skips, or record
+its result); `prism-native-postgres`, `prism-dual-writer` and the nightly's
+live and dual-writer jobs (their tests start PostgreSQL clusters with
+`initdb`, which refuses to run as root); `qbit-runtime-image` and L6 (a
 cold `qbitd` source build at `-j"$(nproc)"`); `lint-compile-compose` (its
 single-threaded PromQL check takes about twice as long there); the load
 lanes, which measure their runner class; L3's `plan` (it looks the pass
