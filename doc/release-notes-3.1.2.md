@@ -1,30 +1,13 @@
 # qbit-mining-bootstrap 3.1.2 Release Notes
 
-## Not yet merged when this was written
-
-The release coordinator removes this list before the tag. These pull requests
-were still open; the entries below that describe them are written for the
-release as it will ship with them:
-- #905 (#872, the server ends a difficulty-hint statement at the write's
-  bound);
-- #911 (partition maintenance and the rollup sweep begin their transactions
-  shielded);
-- #906 (a found block the node never ran is offered again);
-- #940 (operator route errors carry a `code`, and a stopping frontend
-  answers `frontend_stopping`);
-- #939 (#933, busy authorization refusals are counted and logged);
-- #941 (#903, `PrismBlockSubmissionHeld` carries a reading through
-  `PrismMetricsEndpointDown`'s dwell);
-- #899 (the release block's checks; the release process only).
-
 Release date: not yet set. Prepared on `3.x.x`; the tag `v3.1.2` goes on
 its promotion into `main`, as 3.1.1's did.
 
 3.1.2 is a patch release of [3.1.1](release-notes-3.1.1.md): fixes, bounds
 and measurements, with no migration and no new setting. One default changes:
 `mining.authorize` is now bounded per session (#823). These notes describe
-every change merged into `3.x.x` after the `v3.1.1` tag up to `a4eb227a`,
-and the pull requests listed above. The dual writer stays off by default:
+every change merged into `3.x.x` after the `v3.1.1` tag up to `69e25148`.
+The dual writer stays off by default:
 with `PRISM_DUAL_WRITER` unset, a frontend runs as one writer, as in 3.1.1.
 
 Operational reasons to take it:
