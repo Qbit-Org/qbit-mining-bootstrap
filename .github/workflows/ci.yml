@@ -498,7 +498,11 @@ jobs:
     name: Lint, compile, and test
     if: ${{ always() }}
     needs: [tree-marker, lint-compile-compose, python-tests, rust-tests, rust-fmt, rust-clippy, cargo-deny, dockerfile-lint, prism-dual-writer, prism-native-postgres, prism-integration-proof]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',ci-checks,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
+    timeout-minutes: 10
 
     steps:
       # Every job succeeded, or the marker skipped this run (the marker job
@@ -842,7 +846,11 @@ jobs:
     name: Prove every Rust PRISM gated test executed
     if: ${{ !cancelled() && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
     needs: [tree-marker, prism-native-postgres]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',ci-prism-integration-proof,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@v7

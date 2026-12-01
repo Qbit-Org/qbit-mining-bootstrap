@@ -121,8 +121,12 @@ The seeds are the requests and codec vectors of `tests/stratum_protocol.rs` and
 
 `stratum-fuzz` in `prism-load-nightly.yml` restores the previous night's
 corpus from the Actions cache, runs `.github/scripts/prism-stratum-fuzz.sh` for
-1,200 seconds per target on an 8 vCPU runner, merges each corpus down to the
-inputs that add coverage, saves it under a new cache key, and uploads the logs
-and any crashing, leaking, timing-out or out-of-memory inputs. It fails when any
-target found one. The script pins the nightly toolchain and the cargo-fuzz
-release (by sha256) it installs.
+1,200 seconds per target on the organization's self-hosted runners (an 8 vCPU
+Blacksmith runner when `CI_POOL_OFF` sends it back; each keeps its own corpus:
+[prism-e2e-load-ci.md](prism-e2e-load-ci.md), "Runners"), merges each corpus
+down to the inputs that add coverage, saves it under a new cache key, and
+uploads the logs and any crashing, leaking, timing-out or out-of-memory
+inputs. It fails when any target found one. The script pins the nightly
+toolchain and the cargo-fuzz release (by sha256) it installs. The schedule
+reads `main`'s copy of the workflow, so the nightly run moves to the
+self-hosted runners only once `3.x.x` is released to `main`.

@@ -32,7 +32,7 @@ build and test `3.x.x`. None of the lanes in `prism-load-nightly.yml` or
 
 ## Runners
 
-The `ci.yml` jobs below run on the organization's self-hosted runners
+The jobs below run on the organization's self-hosted runners
 (`runs-on: [self-hosted, linux, x64, qbit-trusted-ci]`). Every other job runs
 where it always has.
 
@@ -47,15 +47,36 @@ where it always has.
 | `ci-deleted-test-map-owner-issues` | `deleted-test-map-owner-issues` | `blacksmith-2vcpu-ubuntu-2404` |
 | `ci-ckpool-rejects-observability` | `ckpool-rejects-observability` | `blacksmith-2vcpu-ubuntu-2404` |
 | `ci-docker-builds` | `docker-builds` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-checks` | `checks` (the required "Lint, compile, and test") | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-prism-integration-proof` | `prism-integration-proof` | `blacksmith-2vcpu-ubuntu-2404` |
 
-Not moved: the pass-marker jobs, `checks` and `prism-integration-proof` (they
-decide or collect); `prism-native-postgres`, `prism-dual-writer` and the
-nightly's live and dual-writer jobs (their tests start PostgreSQL clusters
-with `initdb`, which refuses to run as root); `qbit-runtime-image` and L6 (a
+| Key | Load workflow job | Its runner when sent back |
+|---|---|---|
+| `prism-load-l3-changes` | `prism-load-l3.yml`: `changes` | `blacksmith-2vcpu-ubuntu-2404` |
+| `prism-load-nightly-changes` | `prism-load-nightly.yml`: `changes` (L6's path filter) | `blacksmith-2vcpu-ubuntu-2404` |
+| `prism-load-nightly-plan` | `prism-load-nightly.yml`: `plan` | `blacksmith-2vcpu-ubuntu-2404` |
+| `prism-load-nightly-evidence-preview` | `prism-load-nightly.yml`: `evidence-preview` | `blacksmith-2vcpu-ubuntu-2404` |
+| `prism-load-nightly-stratum-fuzz` | `prism-load-nightly.yml`: `stratum-fuzz` | `blacksmith-8vcpu-ubuntu-2404` |
+
+The load workflows' scheduled runs, and a dispatch without `--ref`, read the
+workflow file on `main`, so those runs use the self-hosted runners only once
+`3.x.x` is released to `main`.
+
+A job may wait for a self-hosted runner. `checks` and
+`prism-integration-proof` start only once the jobs they need have finished,
+and each load workflow's `changes` and the nightly's `plan` decide what their
+run does, so their wait adds to a run's wall-clock time.
+
+Not moved: the pass-marker jobs (they decide whether a run skips, or record
+its result); `prism-native-postgres`, `prism-dual-writer` and the nightly's
+live and dual-writer jobs (their tests start PostgreSQL clusters with
+`initdb`, which refuses to run as root); `qbit-runtime-image` and L6 (a
 cold `qbitd` source build at `-j"$(nproc)"`); `lint-compile-compose` (its
 single-threaded PromQL check takes about twice as long there); the load
-lanes, which measure their runner class; and every job with write access or a
-`pull_request_target` trigger.
+lanes, which measure their runner class; L3's `plan` (it looks the pass
+marker up), and its `collate` and `promote`, which run only with the suite or
+for a tag and have not been run on the self-hosted runners; and every job with
+write access or a `pull_request_target` trigger.
 
 A listed job uses the self-hosted runners only for a `push`, `schedule`,
 `workflow_dispatch` or `merge_group` event, or a pull request from a branch of
@@ -87,7 +108,11 @@ job sees every core of its machine while other jobs run beside it, so
 `.github/actions/pool-runner` caps Cargo's build jobs, Rust's test threads,
 Python's `os.cpu_count()` and `nproc` at 8 there, and `docker-builds` uses a
 standard Buildx builder held to 8 CPUs, with no layer cache, instead of
-Blacksmith's.
+Blacksmith's. `stratum-fuzz` builds its targets with at most 8 Cargo jobs
+there, and keeps its corpus in GitHub's Actions cache rather than
+Blacksmith's, so its first night there starts from the checked-in seeds. It
+uses the runner actions of the `ref` it fuzzes, so a dispatch of a `ref` from
+before #928 fails there: send the job back for such a run.
 
 ## L0: existing CI
 
