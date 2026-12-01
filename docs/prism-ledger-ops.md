@@ -3030,7 +3030,54 @@ network, or silence `PrismBlockSubmissionHeld` and the pending-candidate alerts
 for the rehearsal, so they do not reach production paging. Scope such a silence
 with matchers on the rehearsal frontends' `instance` labels, never on the alert
 name alone: that would also hide a production frontend left held, which is what
-`PrismBlockSubmissionHeld` exists to page.
+`PrismBlockSubmissionHeld` exists to page. Keep such a silence until
+`PrismBlockSubmissionHeld` has resolved for every rehearsal frontend once the
+rehearsal ends: a held frontend that stops being scraped keeps paging for the
+carry described below, and a paging evaluation or two more.
+
+`PrismBlockSubmissionHeld` reads a frontend's last
+`qbit_prism_block_submission_enabled` sample in the past 4 minutes 30 seconds,
+gated on a successful scrape in that window. So it rides over a failed scrape,
+and when a held frontend stops being scraped it carries the last reading for 4
+minutes 30 seconds from the last successful scrape:
+`PrismMetricsEndpointDown`'s 3-minute dwell and one 1-minute evaluation
+interval, the standard rule group's default, as
+`PrismPayoutRevisionListenerDown` does (#869), and one paging evaluation
+interval (#903). The frontend keeps paging, its dwell completing on the
+carried reading if it had not yet, until `PrismMetricsEndpointDown` fires for
+it. The paging interval is in the window because this rule pages, so it is
+evaluated in the paging group, every 30 seconds by default, while
+`PrismMetricsEndpointDown` is evaluated in the standard group, and Grafana
+offsets each group's schedule by a hash of the group's name and folder, in
+whole 10-second scheduler ticks, unless `disable_jitter` is set in its
+`[unified_alerting]` settings, which qbit-tools does not set. So the paging
+evaluation at which the page resolves need not line up with the standard one
+at which `PrismMetricsEndpointDown` fires: with the listener rule's carry
+alone, the margin left for a scrape interval, its timeout and any lag could
+shrink to one 10-second scheduler tick, less than the scrape interval itself.
+The extra paging interval restores it. Whatever the two groups' offsets, no
+evaluation is left uncovered while the scrape interval, its timeout and any
+ingestion or query lag add up to at most 40 seconds, the paging interval plus
+one scheduler tick, and the standard interval divides the 3-minute dwell: the
+15-second scrape interval with its timeout (10 seconds by Prometheus's
+default) takes 25 seconds. A longer timeout, other intervals or more lag can
+leave an evaluation between the two uncovered again. Both intervals are
+qbit-tools' defaults
+(`qbit_monitoring_stack_grafana_alert_standard_evaluation_interval` and
+`qbit_monitoring_stack_grafana_alert_paging_evaluation_interval`); nothing in
+this repository reads the deployed values. The cost is a stale reading carried
+2 minutes 30 seconds longer than the 2-minute windows before #903: a frontend
+that stops being scraped while held keeps paging on a reading up to 4 minutes
+30 seconds old (and for the evaluation or two Grafana takes to resolve the
+page after that), and a target removed from Prometheus's configuration while
+held keeps paging for the carry, with no `PrismMetricsEndpointDown` for its
+instance afterwards (only, as no data, for a network left with no target).
+Grafana resolves that page as a missing series once the carry ends: at the
+next paging evaluation when it was the network's only scraped frontend, or the
+second while another frontend is still scraped. A page that resolves while
+`PrismMetricsEndpointDown` fires for the same instance does not mean the hold
+was cleared: the frontend's state is unknown, and that warning is all that
+reports it.
 
 After the rehearsal, do not start a frontend with submission enabled against
 the rehearsal database while held rows remain. That frontend would offer each
@@ -3533,18 +3580,22 @@ was rejected too: it reaps an idle leftover only after its timeout, does
 nothing under load, where the leftover is reused within milliseconds, and
 would end legitimate transactions that idle between statements.
 
-**Residual.** `partitions::ensure_with_metrics` and the rollup writer open
-their transactions with a plain `Transaction::begin` on a fresh checkout. The
-former runs inside the persist task on the missing-partition retry path and
-could be aborted mid-`BEGIN` there; it needs a detached partition lead first.
-The issued-job batch writer's `BatchConnection` runs in a batch task the
-batcher spawns. Shutdown, the batch's shared deadline or the loss of all its
-callers can drop it mid-transaction; its drop rolls back explicitly, or
-retires the connection, before the batch's flight is released.
+**Residual.** Partition maintenance (`partitions::ensure_with_metrics`, which
+the share append's missing-partition retry also calls) and the rollup sweep
+(`rollups::advance_with_metrics`) open their transactions through
+`shielded_begin` as well, since 3.1.2, and `scripts/check_prism_pool_acquires.py`
+rejects a plain `Transaction::begin` on a fresh pool checkout. The issued-job
+batch writer's `BatchConnection` begins on the connection it holds, in a batch
+task the batcher spawns. Shutdown, the batch's shared deadline or the loss of
+all its callers can drop it mid-transaction; its drop rolls back explicitly, or
+retires the connection, before the batch's flight is released. The one plain
+`BEGIN` left under a timeout is on the peer pool: `PeerJournal::view`
+(`carry_owner.rs`). A leftover there ends with its session at the peer role's
+5 s `idle_in_transaction_session_timeout`.
 
 ```sh
 test/prism-native-tests.sh cargo-args --locked -p qbit-prism-server \
-  --test ledger_cancelled_begin -- --nocapture
+  --test ledger_cancelled_begin --test maintenance_cancelled_begin -- --nocapture
 ```
 
 ### Native snapshot rejection and legacy segments
@@ -4248,9 +4299,12 @@ left without having been archived and verified first.
 attached above the next `share_seq`, about 67 M rows of headroom at the
 defaults. Every instance calls it at startup and then every
 `PRISM_SHARE_PARTITION_ENSURE_INTERVAL_SECONDS`, default 60. The call takes
-the online migration runner's advisory lock, so it is serialized per schema,
-two frontends never race on one partition name, and no partition is created
-while a conversion is swapping the table. It creates
+an advisory lock of its own, class 1347571027 (0x50524D53) with the schema as
+the second key, which the conversion to partitions takes too, so it is
+serialized per schema, two frontends never race on one partition name, and no
+partition is created while a conversion is swapping the table. It is not the
+online migration runner's lock class (0x50524953), so the two do not
+serialize each other through it. It creates
 nothing when the lead is intact and returns the number it created.
 
 A new partition is a standalone table `LIKE` the parent with a validated bound
