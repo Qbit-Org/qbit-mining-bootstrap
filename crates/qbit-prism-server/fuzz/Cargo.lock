@@ -1409,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "qbit-pool-builder"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "qbit-prism"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "hex",
  "qbit-pool-builder",
@@ -1433,7 +1433,7 @@ dependencies = [
 
 [[package]]
 name = "qbit-prism-server"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "anyhow",
  "axum",

@@ -6,7 +6,7 @@ its promotion into `main`, as 3.1.1's did.
 3.1.2 is a patch release of [3.1.1](release-notes-3.1.1.md): fixes, bounds
 and measurements, with no migration and no new setting. One default changes:
 `mining.authorize` is now bounded per session (#823). These notes describe
-every change merged into `3.x.x` after the `v3.1.1` tag up to `69e25148`.
+every change merged into `3.x.x` after the `v3.1.1` tag up to `95438298`.
 The dual writer stays off by default:
 with `PRISM_DUAL_WRITER` unset, a frontend runs as one writer, as in 3.1.1.
 
@@ -521,9 +521,10 @@ but for the version number itself.
   both generators' `--check`), #866 (the PostgreSQL service image is pinned
   to 16.15, matching the PostgreSQL client tools CI uses), #836's vendored
   sqlx-core check, #920 (the sqlx-core pool regression test), #928
-  (CI's Linux build, test and lint jobs run on self-hosted runners) and
-  #931 (an interrupted HA qualification run always records the interruption
-  and still stops its child).
+  (CI's Linux build, test and lint jobs run on self-hosted runners), #942
+  (so do two more of CI's jobs and five of the load workflows' jobs) and
+  #931 (an interrupted HA qualification run always records
+  the interruption and still stops its child).
 - **Release process and repository rules:** #831, #838 and #875 (`main` is
   a parent of `3.x.x`, the rulesets, and the `signed-landing` check a pull
   request into `3.x.x` must pass); #832 (#825, item 3: the release guide's
