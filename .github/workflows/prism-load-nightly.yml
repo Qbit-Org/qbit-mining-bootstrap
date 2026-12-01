@@ -1232,7 +1232,11 @@ jobs:
       ${{ (github.event_name == 'pull_request' && github.event.action != 'labeled'
         && github.base_ref == '3.x.x')
       || github.event_name == 'push' }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',prism-load-nightly-changes,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
+    timeout-minutes: 10
     outputs:
       images: ${{ steps.match.outputs.images }}
     steps:
