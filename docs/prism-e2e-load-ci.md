@@ -47,9 +47,15 @@ where it always has.
 | `ci-deleted-test-map-owner-issues` | `deleted-test-map-owner-issues` | `blacksmith-2vcpu-ubuntu-2404` |
 | `ci-ckpool-rejects-observability` | `ckpool-rejects-observability` | `blacksmith-2vcpu-ubuntu-2404` |
 | `ci-docker-builds` | `docker-builds` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-checks` | `checks` (the required "Lint, compile, and test") | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-prism-integration-proof` | `prism-integration-proof` | `blacksmith-2vcpu-ubuntu-2404` |
 
-Not moved: the pass-marker jobs, `checks` and `prism-integration-proof` (they
-decide or collect); `prism-native-postgres`, `prism-dual-writer` and the
+A job may wait for a self-hosted runner (usually seconds, minutes when they are
+busy). `checks` and `prism-integration-proof` start only once the jobs they
+need have finished, so their wait adds to a run's wall-clock time.
+
+Not moved: the pass-marker jobs (they decide whether a run skips);
+`prism-native-postgres`, `prism-dual-writer` and the
 nightly's live and dual-writer jobs (their tests start PostgreSQL clusters
 with `initdb`, which refuses to run as root); `qbit-runtime-image` and L6 (a
 cold `qbitd` source build at `-j"$(nproc)"`); `lint-compile-compose` (its
