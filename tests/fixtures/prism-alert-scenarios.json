@@ -3975,7 +3975,7 @@
     }
   },
   {
-    "name": "#666 a failed scrape leaves a held frontend to the endpoint rules",
+    "name": "#666 a frontend never scraped successfully is left to the endpoint rules",
     "series": {
       "qbit_prism_block_submission_enabled{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "0x600",
       "up{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "0x600"
@@ -4043,6 +4043,182 @@
           "network": "mainnet"
         }
       ]
+    }
+  },
+  {
+    "name": "#903 a held frontend whose scrapes stop still pages at the last evaluation before PrismMetricsEndpointDown fires, so it paged at every evaluation since: once its carried reading is gone, no scrape brings it back",
+    "series": {
+      "qbit_prism_block_submission_enabled{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "0x720 stale",
+      "up{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "1x720 0x300"
+    },
+    "eval_time": "15m",
+    "expect": {
+      "PrismBlockSubmissionHeld": 1,
+      "PrismMetricsEndpointDown": 1
+    },
+    "alerts": {
+      "PrismBlockSubmissionHeld": [
+        {
+          "job": "qbit-prism",
+          "instance": "one",
+          "network": "mainnet"
+        }
+      ],
+      "PrismMetricsEndpointDown": []
+    }
+  },
+  {
+    "name": "#903 a held frontend whose scrapes stop: PrismMetricsEndpointDown fires three minutes after the first failed scrape, the hand-off, while this still pages",
+    "series": {
+      "qbit_prism_block_submission_enabled{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "0x720 stale",
+      "up{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "1x720 0x300"
+    },
+    "eval_time": "15m1s",
+    "expect": {
+      "PrismBlockSubmissionHeld": 1,
+      "PrismMetricsEndpointDown": 1
+    },
+    "alerts": {
+      "PrismBlockSubmissionHeld": [
+        {
+          "job": "qbit-prism",
+          "instance": "one",
+          "network": "mainnet"
+        }
+      ],
+      "PrismMetricsEndpointDown": [
+        {
+          "job": "qbit-prism",
+          "instance": "one",
+          "network": "mainnet"
+        }
+      ]
+    }
+  },
+  {
+    "name": "#903 a frontend first read as held at its last successful scrape completes its dwell on the carried reading and still pages at the last evaluation before PrismMetricsEndpointDown fires",
+    "series": {
+      "qbit_prism_block_submission_enabled{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "1x719 0 stale",
+      "up{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "1x720 0x300"
+    },
+    "eval_time": "15m",
+    "expect": {
+      "PrismBlockSubmissionHeld": 1,
+      "PrismMetricsEndpointDown": 1
+    },
+    "alerts": {
+      "PrismBlockSubmissionHeld": [
+        {
+          "job": "qbit-prism",
+          "instance": "one",
+          "network": "mainnet"
+        }
+      ],
+      "PrismMetricsEndpointDown": []
+    }
+  },
+  {
+    "name": "#903 a held frontend whose scrapes stop keeps paging beside PrismMetricsEndpointDown until four minutes thirty seconds after its last successful scrape, a paging interval past the listener rule's carry, for the paging group's offset from the standard group",
+    "series": {
+      "qbit_prism_block_submission_enabled{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "0x720 stale",
+      "up{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "1x720 0x300"
+    },
+    "eval_time": "16m29s",
+    "expect": {
+      "PrismBlockSubmissionHeld": 1,
+      "PrismMetricsEndpointDown": 1
+    },
+    "alerts": {
+      "PrismBlockSubmissionHeld": [
+        {
+          "job": "qbit-prism",
+          "instance": "one",
+          "network": "mainnet"
+        }
+      ],
+      "PrismMetricsEndpointDown": [
+        {
+          "job": "qbit-prism",
+          "instance": "one",
+          "network": "mainnet"
+        }
+      ]
+    }
+  },
+  {
+    "name": "#903 the held-submission page carries a frontend's last reading for four minutes thirty seconds after its last successful scrape and no longer, once PrismMetricsEndpointDown has fired",
+    "series": {
+      "qbit_prism_block_submission_enabled{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "0x720 stale",
+      "up{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "1x720 0x300"
+    },
+    "eval_time": "16m30s",
+    "expect": {
+      "PrismBlockSubmissionHeld": null,
+      "PrismMetricsEndpointDown": 1
+    },
+    "alerts": {
+      "PrismBlockSubmissionHeld": [],
+      "PrismMetricsEndpointDown": [
+        {
+          "job": "qbit-prism",
+          "instance": "one",
+          "network": "mainnet"
+        }
+      ]
+    }
+  },
+  {
+    "name": "#903 a target removed from Prometheus's configuration while held keeps paging for the carry, and PrismMetricsEndpointDown never fires for it",
+    "series": {
+      "qbit_prism_block_submission_enabled{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "0x720 stale",
+      "up{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "1x720 stale"
+    },
+    "eval_time": "16m29s",
+    "expect": {
+      "PrismBlockSubmissionHeld": 1,
+      "PrismMetricsEndpointDown": null
+    },
+    "alerts": {
+      "PrismBlockSubmissionHeld": [
+        {
+          "job": "qbit-prism",
+          "instance": "one",
+          "network": "mainnet"
+        }
+      ],
+      "PrismMetricsEndpointDown": []
+    }
+  },
+  {
+    "name": "#903 a target removed from Prometheus's configuration has no held-submission series once the carry ends",
+    "series": {
+      "qbit_prism_block_submission_enabled{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "0x720 stale",
+      "up{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "1x720 stale"
+    },
+    "eval_time": "16m30s",
+    "expect": {
+      "PrismBlockSubmissionHeld": null,
+      "PrismMetricsEndpointDown": null
+    },
+    "alerts": {
+      "PrismBlockSubmissionHeld": [],
+      "PrismMetricsEndpointDown": []
+    }
+  },
+  {
+    "name": "#903 a frontend still held after a six-minute scrape outage, longer than the carry, dwells again from the first successful scrape: still pending just under a minute later",
+    "series": {
+      "qbit_prism_block_submission_enabled{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "0x720 stale _x360 0x600",
+      "up{job=\"qbit-prism\",instance=\"one\",network=\"mainnet\"}": "1x720 0x360 1x600"
+    },
+    "eval_time": "19m1s",
+    "expect": {
+      "PrismBlockSubmissionHeld": 1,
+      "PrismMetricsEndpointDown": 0
+    },
+    "alerts": {
+      "PrismBlockSubmissionHeld": [],
+      "PrismMetricsEndpointDown": []
     }
   },
   {
