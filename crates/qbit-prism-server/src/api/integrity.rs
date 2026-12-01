@@ -97,6 +97,9 @@ struct Run {
     ended: Instant,
     /// The report, or why the run produced none.
     outcome: Result<Value, String>,
+    /// The frontend's stop abandoned the run, which is then all its outcome
+    /// says; a run that failed before the stop keeps its own failure.
+    stopped: bool,
 }
 
 impl Run {
@@ -114,7 +117,9 @@ impl Run {
 
     /// The route's answer: the report with when it was computed, its age now
     /// and how long the run took, or a 503 saying why there is none and when
-    /// another run may start, which a `stopping` frontend never does.
+    /// another run may start, which a `stopping` frontend never does. A run
+    /// the stop abandoned answers `frontend_stopping`; any other failure,
+    /// `integrity_report_unavailable`, a stop or not.
     fn response(&self, reuse: Duration, stopping: bool) -> ApiResult<Value> {
         let now = Instant::now();
         let computed_at = self
@@ -141,10 +146,15 @@ impl Run {
                         next.as_secs_f64()
                     )
                 };
-                Err(ApiError::integrity_unavailable(format!(
+                let message = format!(
                     "{reason}; that run started at {computed_at}, {:.0} s ago, and no report is current; {next}",
                     age.as_secs_f64()
-                )))
+                );
+                Err(if self.stopped {
+                    ApiError::frontend_stopping(message)
+                } else {
+                    ApiError::integrity_unavailable(message)
+                })
             }
         }
     }
@@ -222,7 +232,7 @@ impl IntegrityReports {
         let mut outcome =
             match next {
                 Next::Reuse(run) => return run.response(self.reuse, self.stopped()),
-                Next::Stopping => return Err(ApiError::integrity_unavailable(
+                Next::Stopping => return Err(ApiError::frontend_stopping(
                     "the frontend is stopping, so it starts no carry-forward integrity report run",
                 )),
                 Next::Wait(outcome) => outcome,
@@ -285,20 +295,21 @@ impl IntegrityReports {
         let task = async move {
             // Either way the run's future is dropped, and with it its
             // connection, which closes at once (see `run_report`).
-            let outcome = tokio::select! {
+            let (outcome, stopped) = tokio::select! {
                 // A run that has finished keeps its outcome, stop or not.
                 biased;
-                outcome = tokio::time::timeout_at(deadline + CANCEL_GRACE, running) => match outcome {
+                outcome = tokio::time::timeout_at(deadline + CANCEL_GRACE, running) => (match outcome {
                     Ok(Ok(report)) => Ok(report),
                     Ok(Err(error)) => Err(failure(&error, started.elapsed(), timeout)),
                     Err(_) => Err(format!(
                         "the carry-forward integrity report run did not finish within its {} s",
                         timeout.as_secs()
                     )),
-                },
-                () = stopping(stop) => {
-                    Err("the frontend stopped during the carry-forward integrity report run".to_owned())
-                }
+                }, false),
+                () = stopping(stop) => (
+                    Err("the frontend stopped during the carry-forward integrity report run".to_owned()),
+                    true,
+                ),
             };
             let run = Arc::new(Run {
                 number,
@@ -306,6 +317,7 @@ impl IntegrityReports {
                 started,
                 ended: Instant::now(),
                 outcome,
+                stopped,
             });
             let run_seconds = (run.ended - started).as_secs_f64();
             match &run.outcome {

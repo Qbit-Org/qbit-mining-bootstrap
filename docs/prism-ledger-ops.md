@@ -1747,9 +1747,12 @@ deadline, and at most one run at a time per frontend (#737). A run reads the
 `payout_divergence` line in that transaction first, under the session's
 statement timeout as before, then the report, and closes its connection when
 it ends. A
-request that arrives during a run waits for that run, up to its 300 s, and
-gets its outcome; a client that gives up sooner leaves the run going, and its
-outcome answers the next request. Each report served carries three fields
+request that arrives during a run waits for that run and gets its outcome.
+The server ends the report by the run's 300 s deadline, and the frontend
+gives up on the run 5 s after that, 305 s after it started, should the server
+or the network not have answered by then; so a request waits at most until
+then. A client that gives up sooner leaves the run going, and its outcome
+answers the next request. Each report served carries three fields
 more than before:
 
 - `computed_at`: when its run started (RFC 3339). Its figures were read from
@@ -1761,18 +1764,19 @@ more than before:
 
 A report is served for 5 minutes after its run ends; only the first request
 after that starts another run. A run that fails or times out answers 503 with
-the reason (the step that failed and how), when that run started and when the
-next may start, never a report. The routes answer the same for as long as
-that run took, at most 5 minutes, so a brief failure, a moment without a free
-connection say, is retried soon. So polling the routes, however often, starts
-a run on each frontend at most once per run time plus 5 minutes after a
-report, and after a failure at most once per twice the failed run's time: a
-run that keeps failing holds its connection at most about half the time. A
-frontend nobody asks runs none. For a report on demand, run `self-check`.
+the code `integrity_report_unavailable` and, in `error`, the reason (the step
+that failed and how), when that run started and when the next may start,
+never a report (see [operator route errors](#operator-route-errors)). The
+routes answer the same for as long as that run took, at most 5 minutes, so a
+brief failure, a moment without a free connection say, is retried soon. So
+polling the routes, however often, starts a run on each frontend at most once
+per run time plus 5 minutes after a report, and after a failure at most once
+per twice the failed run's time: a run that keeps failing holds its
+connection at most about half the time. A frontend nobody asks runs none. For a report on demand, run `self-check`.
 
 A stopping frontend abandons its run in flight and starts no other: the
-waiting requests answer 503 at once, the run's connection closes, and
-PostgreSQL ends the report within about a second
+waiting requests answer 503 `frontend_stopping` at once, the run's
+connection closes, and PostgreSQL ends the report within about a second
 (`client_connection_check_interval`, set for the run's connection where the
 server supports it, PostgreSQL 14 and later), so a stop never waits on a
 report.
@@ -1815,9 +1819,11 @@ bundle, which counts its shares, but only when the newest block, its bundle
 digest or its payout manifest differs from the previous answer's, so a
 frontend decodes each new piece of evidence once; a run that fails before the
 decode decodes nothing. A failure is never served again: the request that
-waited for it gets its error (404 while no evidence exists, 503 when the run
-timed out or the frontend stopped), and the next request starts a run. A
-stopping frontend abandons its run in flight and starts none.
+waited for it gets its error (404 `not_found` while no evidence exists or
+when the newest bundle's stored body cannot be served, 503 `read_timeout`
+when the run or one of its reads timed out, 503 `frontend_stopping` when the
+frontend stopped, 500 `internal_error` for any other failure, the run's task
+dying included), and the next request starts a run. A stopping frontend abandons its run in flight and starts none.
 
 The 60 s is a fixed bound, as the integrity reports' is, not the run's worst
 case. A run makes up to seven statements (the evidence key, the rollup check,
@@ -1828,7 +1834,7 @@ statement timeout (`PRISM_DATABASE_STATEMENT_TIMEOUT_MS`, 15 s by default).
 So while share appends keep every connection of that pool busy and checkouts
 queue for seconds, each under the 15 s at which one fails, or after the
 statement timeout has been raised, a valid run can pass 60 s every time. Then
-every request waits up to 60 s and gets `503` with error code `read_timeout`
+every request waits up to 60 s and gets `503` with the code `read_timeout`
 ("the latest evidence run did not finish within its 60 s"), nothing is
 served, and each abandoned run's statement in flight runs on and holds its
 writer-pool connection until it ends, while the next request starts the next
@@ -1907,6 +1913,59 @@ its balances stop contributing; it can reactivate. Terminal reversal preserves
 audit history and marks payout/carry rows reversed. A mature disconnect sets a
 shared fatal state and stops ordinary accounting until investigated. Other
 instances must not continue with a different interpretation of that event.
+
+### Operator route errors
+
+A route on the operator listener (`/audit/*`, `/owed`, `/owed-balances`,
+`/miners/<id>/status`, `/payouts/<id>/status`) answers an error with a JSON
+object: the message under `error`, as before, and since 3.1.2 the error's code
+under `code`. A 404 for a block, a fanout or an audit commitment also names
+it, under `block_hash`, `fanout_txid` or `audit_commitment_leaf_hex`, as
+before. For example:
+
+```json
+{"code":"read_timeout","error":"the latest evidence run did not finish within its 60 s; try again shortly"}
+{"block_hash":"<64 hex>","code":"not_found","error":"unknown PRISM block"}
+```
+
+Every code an operator route sends, and the listener's own refusals, which
+send none:
+
+| `code` | Status | Meaning | What a probe does |
+| --- | --- | --- | --- |
+| `bad_request` | 400 | The route refuses a path segment or parameter, such as a malformed hash | Fix the request; retrying it unchanged fails the same way |
+| `not_found` | 404 | No such route, block, fanout or audit commitment; no evidence yet for `/audit/latest`; or an audit view whose stored body cannot be served, as before 3.1.2 | Expected for an object that does not exist; investigate when it must exist. Only `error` tells a stored body that cannot be served from an absent object |
+| `read_timeout` | 503 | Any route but the integrity routes: a statement was cancelled, by its statement timeout or by an operator (`pg_cancel_backend`), or a connection checkout waited out its pool's timeout; or an `/audit/latest` run passed its 60 s | Ask again shortly; one that persists means a slow or saturated database or ledger pool |
+| `integrity_report_unavailable` | 503 | The integrity routes have no current report: their run failed, timed out or ended without an outcome (`error` says which, and when the next run may start), on a stopping frontend too | Ask again later: until the next run may start the same answer is served and no run starts, so polling sooner costs nothing. When it persists, read the failing step in `error` and run `self-check` |
+| `frontend_stopping` | 503 | This frontend is shutting down: a request it holds when it stops, waiting on the run the stop abandons or asking for a run it no longer starts | Not a database or node fault: ask the other frontend, or this one again after its restart |
+| `internal_error` | 500 | Any other failure; the frontend's log has the cause | Alert; read the frontend's log |
+| none | 401 | `{"error":"unauthorized"}`: `PRISM_OPERATOR_BEARER_TOKEN` is set and the request does not present it | Fix the probe's credential |
+| none | 405 | `{"error":"method not allowed"}`: a method other than GET, HEAD or OPTIONS | Use GET or HEAD |
+
+A code is one of these fixed values and never carries request input. The
+message is for the operator reading the answer, and its wording may change
+between releases; match probes and alerts on the status and `code`, not on
+`error`. A timeout, a missing integrity report, a stopping frontend and a
+server fault each have their own code; within the integrity routes one code
+covers every way a run fails, and `error` names which.
+
+A stopping frontend's operator listener accepts no new connection from the
+moment it stops, and answers only the requests it already holds, with
+`frontend_stopping` where they waited on a run. So during a planned restart
+a probe is mostly refused a connection rather than answered; treat that the
+same way, and ask the other frontend.
+
+The key is added; nothing is renamed or removed, so a client that reads
+`error` is unaffected. A frontend before 3.1.2 sends the same body without
+`code`. While a pair is upgraded one frontend at a time, or after a rollback
+to 3.1.1, a probe that matches on `code` must treat a missing `code` as not
+reported, never as a match or as healthy, and fall back to the status; from
+such a frontend only the message tells the 503 causes apart.
+
+`/healthz` and `/metrics` keep their own bodies. The `/public/v1/*` routes, on
+either listener, keep their unchanged `prism.dashboard.error.v1` body,
+`{"schema":"prism.dashboard.error.v1","error":{"code":...,"message":...,"request_id":null}}`
+(see [the public dashboard API](public-dashboard-api/README.md)).
 
 ## Block capture and payout divergence (#478)
 

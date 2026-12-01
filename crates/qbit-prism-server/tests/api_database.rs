@@ -131,7 +131,11 @@ async fn shared_database_serves_all_contracts_and_global_reward_ranks() {
     assert!(fresh["estimated_next_block"]["estimated_reward_bits"].is_null());
     let (status, missing) = get(&app, &format!("/audit/blocks/{}/bundle", "a".repeat(64))).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(missing["block_hash"], "a".repeat(64));
+    // The resource key and the message, as before, and the code (3.1.2).
+    assert_eq!(
+        missing,
+        json!({"block_hash":"a".repeat(64),"code":"not_found","error":"unknown PRISM block"})
+    );
     let hash = "a".repeat(64);
     let commitment = "c".repeat(64);
     let audit_hash = "d".repeat(64);
@@ -758,6 +762,7 @@ async fn integrity_routes_run_one_report_at_a_time_under_their_own_timeout() {
     let routes = app(2, 0);
     let (status, failed) = get(&routes, "/audit/carry-forward-integrity").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
+    assert_eq!(failed["code"], "integrity_report_unavailable", "{failed}");
     let message = failed["error"].as_str().unwrap();
     assert!(
         message.starts_with(
@@ -802,6 +807,7 @@ async fn integrity_routes_run_one_report_at_a_time_under_their_own_timeout() {
         .expect("the request answers at the stop")
         .unwrap();
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{stopped}");
+    assert_eq!(stopped["code"], "frontend_stopping", "{stopped}");
     assert!(
         stopped["error"]
             .as_str()

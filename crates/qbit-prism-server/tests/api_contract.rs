@@ -6,13 +6,21 @@ use axum::{
 use qbit_prism_server::api::{public_service, router, ApiConfig, ApiState};
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
+use std::time::Duration;
 use tower::ServiceExt;
 
 fn app() -> Router {
     router(state())
 }
 fn state() -> ApiState {
+    // sqlx's default checkout timeout.
+    without_database(Duration::from_secs(30))
+}
+/// An operator listener whose ledger pool reaches no database and gives up a
+/// connection checkout after `checkout`.
+fn without_database(checkout: Duration) -> ApiState {
     let pool = PgPoolOptions::new()
+        .acquire_timeout(checkout)
         .connect_lazy("postgres://invalid:invalid@127.0.0.1:1/invalid")
         .unwrap();
     ApiState::new(
@@ -110,11 +118,194 @@ async fn validation_preserves_public_and_operator_error_shapes() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
         body,
-        json!({"error":"block hash must be 64 hex characters"})
+        json!({"error":"block hash must be 64 hex characters","code":"bad_request"})
     );
     let (status, _, body) = get(app(), "/public/v1").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"]["code"], "not_found");
+}
+
+/// The status and the exact body bytes of a request.
+async fn send(app: Router, method: &str, path: &str) -> (StatusCode, String) {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+/// 3.1.2: an operator route's error body keeps its message under `error`,
+/// and a 404 its resource key, and carries the error's code beside them, as
+/// sent on the wire.
+#[tokio::test]
+async fn operator_error_bodies_carry_their_code_beside_the_message() {
+    let (status, body) = send(app(), "GET", "/audit/blocks/nope/bundle").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        r#"{"code":"bad_request","error":"block hash must be 64 hex characters"}"#
+    );
+    let (status, body) = send(app(), "GET", "/audit/nope").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, r#"{"code":"not_found","error":"unknown endpoint"}"#);
+    // A 404 under a block's path names the block, as it always has, an
+    // unknown view of it included.
+    let hash = "a".repeat(64);
+    let (status, body) = send(app(), "GET", &format!("/audit/blocks/{hash}/nope")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        body,
+        format!(r#"{{"block_hash":"{hash}","code":"not_found","error":"unknown endpoint"}}"#)
+    );
+}
+
+/// `/audit/latest` answers a read that times out with 503 and the code
+/// `read_timeout`: a run past its bound, and a connection checkout that waits
+/// out the pool's timeout.
+#[tokio::test]
+async fn audit_latest_read_timeouts_answer_503_read_timeout() {
+    // The checkout waits out its 30 s default, the run its 1 s bound first.
+    let routes =
+        router(state().with_latest_evidence_timing(Duration::from_secs(1), Duration::ZERO));
+    let (status, body) = send(routes, "GET", "/audit/latest").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(
+        body,
+        r#"{"code":"read_timeout","error":"the latest evidence run did not finish within its 1 s; try again shortly"}"#
+    );
+    let routes = router(without_database(Duration::from_millis(200)));
+    let (status, body) = send(routes, "GET", "/audit/latest").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(
+        body,
+        r#"{"code":"read_timeout","error":"the read timed out; try again shortly"}"#
+    );
+}
+
+/// The integrity routes answer a run that fails with 503 and the code
+/// `integrity_report_unavailable`.
+#[tokio::test]
+async fn integrity_routes_without_a_report_answer_503_integrity_report_unavailable() {
+    let routes = router(
+        without_database(Duration::from_millis(200))
+            .with_integrity_report_timing(Duration::from_secs(300), Duration::ZERO),
+    );
+    for path in ["/audit/carry-forward-integrity", "/audit/ledger-integrity"] {
+        let (status, body) = send(routes.clone(), "GET", path).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            body["code"], "integrity_report_unavailable",
+            "{path}: {body}"
+        );
+        let message = body["error"].as_str().unwrap();
+        assert!(
+            message.starts_with(
+                "the carry-forward integrity report run failed at its connection: no free ledger connection after "
+            ) && message.contains("no report is current"),
+            "{path}: {message}"
+        );
+        assert_eq!(body.as_object().unwrap().len(), 2, "{path}: {body}");
+    }
+}
+
+/// A stopping frontend answers `/audit/latest` and the integrity routes with
+/// 503 and the code `frontend_stopping`: the requests waiting for a run it
+/// abandons, and those that find it stopping and start none.
+#[tokio::test]
+async fn a_stopping_frontend_answers_503_frontend_stopping() {
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    // Each run waits for a connection the 30 s default checkout never gets.
+    let routes = router(state().with_shutdown(stopping));
+    let latest = tokio::spawn(send(routes.clone(), "GET", "/audit/latest"));
+    let integrity = tokio::spawn(send(
+        routes.clone(),
+        "GET",
+        "/audit/carry-forward-integrity",
+    ));
+    // Both runs start before the stop.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stop.send_replace(true);
+    let (latest, integrity) = tokio::time::timeout(Duration::from_secs(5), async {
+        (latest.await.unwrap(), integrity.await.unwrap())
+    })
+    .await
+    .expect("the waiting requests answer at the stop");
+    assert_eq!(latest.0, StatusCode::SERVICE_UNAVAILABLE, "{}", latest.1);
+    assert_eq!(
+        latest.1,
+        r#"{"code":"frontend_stopping","error":"the frontend stopped during the latest-evidence run"}"#
+    );
+    assert_eq!(
+        integrity.0,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        integrity.1
+    );
+    let body: Value = serde_json::from_str(&integrity.1).unwrap();
+    assert_eq!(body["code"], "frontend_stopping", "{body}");
+    let message = body["error"].as_str().unwrap();
+    assert!(
+        message.starts_with("the frontend stopped during the carry-forward integrity report run; ")
+            && message.ends_with("; the frontend is stopping and starts no other run"),
+        "{message}"
+    );
+    assert_eq!(body.as_object().unwrap().len(), 2, "{body}");
+
+    let (_stop, stopping) = tokio::sync::watch::channel(true);
+    let routes = router(state().with_shutdown(stopping));
+    let (status, body) = send(routes.clone(), "GET", "/audit/latest").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(
+        body,
+        r#"{"code":"frontend_stopping","error":"the frontend is stopping, so it starts no latest-evidence run"}"#
+    );
+    for path in ["/audit/carry-forward-integrity", "/audit/ledger-integrity"] {
+        let (status, body) = send(routes.clone(), "GET", path).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+        assert_eq!(
+            body,
+            r#"{"code":"frontend_stopping","error":"the frontend is stopping, so it starts no carry-forward integrity report run"}"#,
+            "{path}"
+        );
+    }
+}
+
+/// The `/public/v1` error body, and the public listener's refusal of an
+/// operator path, are byte for byte what 3.1.1 sent: the operator error's
+/// code is not added to them.
+#[tokio::test]
+async fn public_error_bodies_are_unchanged_byte_for_byte() {
+    let (status, body) = send(app(), "GET", "/public/v1/blocks?page=0").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        r#"{"error":{"code":"bad_request","message":"page must be >= 1","request_id":null},"schema":"prism.dashboard.error.v1"}"#
+    );
+    let (status, body) = send(app(), "GET", "/public/v1/nope").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        body,
+        r#"{"error":{"code":"not_found","message":"unknown public dashboard endpoint","request_id":null},"schema":"prism.dashboard.error.v1"}"#
+    );
+    let (status, body) = send(app(), "POST", "/public/v1/blocks").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        body,
+        r#"{"error":{"code":"bad_request","message":"method not allowed","request_id":null},"schema":"prism.dashboard.error.v1"}"#
+    );
+    let (public_app, _) = public_service::router(state(), public_service::ServiceConfig::default());
+    let (status, body) = send(public_app, "GET", "/audit/latest").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, r#"{"error":"unknown endpoint"}"#);
 }
 #[tokio::test]
 async fn cache_etag_and_cors_are_usable_by_dashboards() {
