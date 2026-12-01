@@ -62,7 +62,7 @@ This is useful for reviewers and operators who need implementation detail:
 - [prism-e2e-load-ci.md](prism-e2e-load-ci.md): the end-to-end and load CI
   lanes (#487 L0-L6): what each proves and does not, how to dispatch and read
   a run, where its evidence lives and how to reproduce it locally; and which
-  `ci.yml` jobs run on the organization's self-hosted runners, and how
+  CI jobs run on the organization's self-hosted runners, and how
   `CI_POOL_OFF` sends them back.
 - [ci-same-tree-skip.md](ci-same-tree-skip.md): how `ci.yml` and the L3
   workflow skip a pull request's repeated run on a tree that already passed
