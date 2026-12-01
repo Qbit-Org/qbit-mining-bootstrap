@@ -85,12 +85,12 @@ changes below.
   `qbit_prism_stratum_connection_refusals_total{reason="payout_validation_busy"}`,
   and reported in a WARN that starts `mining.authorize refused as busy`, at
   most once per 10 s, whose `refused` field counts the refusals since the
-  previous such line. Before, nothing recorded it. A rise after one
+  previous such line. Before #939, nothing recorded it. A rise after one
   frontend of a pair stops means the survivor's node is validating the
   reconnecting miners' new addresses too slowly. The answer to the miner,
-  the four validations and the 5 s are unchanged. A session whose initial
-  job deadline (`PRISM_STRATUM_INITIAL_JOB_TIMEOUT_SECONDS`, 30 s by
-  default) is 5 s or less is answered `payout address validation timed out`
+  the four validations and the 5 s are as #828 set them. A session whose
+  initial job deadline (`PRISM_STRATUM_INITIAL_JOB_TIMEOUT_SECONDS`, 30 s by
+  default) is under 5 s is answered `payout address validation timed out`
   first and is not counted.
 - **#827 (#822):** work on the pool fee's own P2MR program no longer fails
   template builds.
@@ -136,7 +136,7 @@ changes below.
   `statement_timeout` is what is left of the bound less 50 ms, so a hint
   that runs out of time no longer leaves its statement running, and its
   connection busy, after the frontend has given up on it. Such a hint is
-  still counted `timed_out`, and PostgreSQL logs `canceling statement due
+  counted `timed_out`, and PostgreSQL logs `canceling statement due
   to statement timeout` for it, in the server's `lc_messages` language. The
   hint's transaction commits with `synchronous_commit = local`: it waits
   for the local WAL flush, never for a synchronous standby, so a failover
@@ -162,7 +162,8 @@ changes below.
   - Before, any error accepting a Stratum connection ended its listener and
     the frontend. Now, out of descriptors or kernel memory (`EMFILE`,
     `ENFILE`, `ENOMEM`, `ENOBUFS`) and other passing errors, a listener keeps
-    its sessions, pauses 100 ms and accepts again. Only an error of the
+    its sessions, pauses 100 ms and accepts again (`ECONNABORTED` and
+    `EINTR` are retried at once, without the pause). Only an error of the
     listening socket itself (`EBADF`, `ENOTSOCK`, `EINVAL`, `EFAULT`,
     `EPERM`, `EACCES`) still stops it, with the ERROR `Stratum listener
     accept failed on the listening socket itself: the listener stops`.
@@ -231,11 +232,18 @@ changes below.
     now returns its reservation to `pending` too, and the block is offered
     again. A shutdown that stops waiting for such an attempt logs `shutdown
     stops waiting for a found block's offer that was never sent, so that its
-    reservation can be returned to pending`. If the return itself cannot be
-    written before the claim's lease ends, an `ALERT: the reservation of a
-    found block whose submitblock call the node never ran could not be
-    returned to pending; …` says so, and the block is settled as delivery
-    unknown, as before.
+    reservation can be returned to pending`. If the frontend's last try to
+    return it fails (the return cannot be written before the claim's lease
+    ends, the hand-back at shutdown fails or runs out of its bound, or the
+    return finds the reservation held by another claim), an `ALERT: the
+    reservation of a found block whose submitblock call the node never ran
+    could not be returned to pending; …` says so. Nothing in the pool offers
+    that block again: it is settled as delivery unknown, as before. On a
+    single-writer frontend an operator can still submit it by hand while
+    its parent is the chain tip; on a dual-writer frontend the row is left
+    to its settlement
+    ([runbook](../docs/prism-ledger-ops.md#candidate-commands), "An unsent
+    reservation that could not be returned").
   - A crash, a lost `COMMIT` reply on the reservation, or a database outage
     longer than the 120 s lease still leave the block delivery unknown.
 - **#834 (#816, item 3):** a `submitblock` that the HTTP client handed back
@@ -487,12 +495,16 @@ changes below.
   Signatures are byte-identical across the two `ed25519-dalek` versions,
   and a manifest signed on 2.1.1 verifies on 3.0.0 (tested), so a mixed
   3.1.1/3.1.2 pair agrees, and a rollback needs nothing. No toolchain
-  change.
+  change. The fuzz targets' own lockfile,
+  `crates/qbit-prism-server/fuzz/Cargo.lock`, takes the same `ed25519-dalek`
+  bump and keeps `url` 2.5.8 and `form_urlencoded` 1.2.2: the fuzz targets
+  are not shipped, and the dependency audit does not read that file.
 - **#880 (#878):** CI's dependency audit accepts RUSTSEC-2026-0543 (`chrono`
   is unmaintained; the advisory reports no vulnerability) until `chrono` is
   replaced, tracked in #878. Nothing changes at runtime.
 
-No other manifest, lockfile or vendored source changed since `v3.1.1`.
+No other manifest, lockfile or vendored source changed since `v3.1.1`,
+but for the version number itself.
 
 ### Tests, CI and the release process only
 
@@ -671,8 +683,16 @@ No metric counts these yet; match them in the frontends' logs:
   that starts the same way and goes on `on the listening socket itself`
   stops the frontend.
 - **`ALERT: the reservation of a found block whose submitblock call the node
-  never ran could not be returned to pending`** (ERROR, #906): that block is
-  settled as delivery unknown; reconcile it as any other.
+  never ran could not be returned to pending`** (ERROR, #906): the
+  frontend's last try to return an unsent reservation failed (at shutdown,
+  when the claim's lease ended, or because another claim held the
+  reservation). Nothing in the pool sends that block again; it is settled
+  as delivery unknown. On a single-writer frontend, act at once, as the
+  [runbook](../docs/prism-ledger-ops.md#candidate-commands) says under "An
+  unsent reservation that could not be returned": check the row, and submit
+  the block by hand while its parent is still the chain tip. On a
+  dual-writer frontend, never submit it by hand: leave the row to its
+  settlement.
 
 ### API behaviour
 
@@ -792,18 +812,25 @@ No metric counts these yet; match them in the frontends' logs:
       has no landing rows here and no adoptable prepared record` with the
       same refusal in its reason, and tries again every 10 minutes, until
       the peer lands the block and peer sync copies it, or this node runs
-      3.1.2 and adopts it;
+      3.1.2 and adopts it. Adoption looks back 1,440 blocks, about a day:
+      once the block is deeper than that, the node logs `ALERT: giving up
+      adopting a pool block that left the adoption lookback with no landing
+      rows here; its payout data exists only where it was found`, and
+      upgrading it no longer adopts the block. If the 3.1.2 peer stays
+      down, upgrade the surviving node within that time;
     - 3.1.1's `qbit-prism-audit-verify` and `backfill-ctv` refuse such a
       block's bundle. Verify bundles with the `qbit-prism-audit-verify` of
       3.1.2 or later, and tell third-party verifiers to use it.
 
-    Each of these clears once that frontend or node runs 3.1.2, which is
-    why the second frontend should follow the first promptly
+    Each of these clears once that frontend or node runs 3.1.2 (the
+    adoption only within its lookback), which is why the second frontend
+    should follow the first promptly
     ([ledger operations](../docs/prism-ledger-ops.md#work-paid-to-the-pool-fee-address-during-a-311-to-312-upgrade-822)).
     `AUDIT_BUILDER_VERSION` was not raised and is 1 in both releases, so
     every other candidate and prepared record stays usable by either; the
     cost is that 3.1.1 does not set a fee-program candidate aside as
-    another builder's, but tries to rebuild it, fails and parks it as above.
+    another builder's, but tries to rebuild it, fails and keeps it in
+    `reconciliation` as above.
 - **From 3.1.0:** as in the [3.1.1 notes](release-notes-3.1.1.md#upgrading),
   with 3.1.2 in 3.1.1's place: 3.1.2's `migrate` applies 032 while the
   3.1.0 frontends serve. Then the `.env` lines, the configuration checks and
@@ -838,7 +865,7 @@ No metric counts these yet; match them in the frontends' logs:
   - **Check each node before it goes back (#822).** A node rolled back
     while its own outbox holds an unfinished candidate whose window holds
     fee-program work keeps that block's landing waiting: its 3.1.1 frontend
-    parks the row in `reconciliation` with the ALERT above at every retry,
+    keeps the row in `reconciliation` with the ALERT above at every retry,
     and only a 3.1.2 frontend on the same database could land it. In a
     dual-writer pair no other node's frontend can claim it, since the
     outbox is never copied: it heals only while the peer still runs 3.1.2,
@@ -851,7 +878,7 @@ No metric counts these yet; match them in the frontends' logs:
     3. if it prints `no unfinished candidates`, start 3.1.1 in its place;
        if it lists a row, land it on 3.1.2 first: start the 3.1.2 frontend
        again, wait until the row is gone from `candidates list`, and start
-       over. A row that stays because it is parked for another reason (its
+       over. A row that stays for another reason (its
        `last_error` says which) is handled as that reason requires; keep the
        node on 3.1.2 while it is listed, since nothing tells whether its
        window holds fee-program work.
@@ -860,10 +887,12 @@ No metric counts these yet; match them in the frontends' logs:
     a block stranded on one node can still be adopted by the other. In
     frontends that share one database, the check matters before the last
     3.1.2 frontend goes back: while one runs, it lands what the others
-    park. Never abandon a row to empty the list
+    cannot. Never abandon a row to empty the list
     ([ledger operations](../docs/prism-ledger-ops.md#work-paid-to-the-pool-fee-address-during-a-311-to-312-upgrade-822)).
   - **#822 returns.** While a share paying the fee program is in the
-    window, every 3.1.1 frontend fails its work builds again, and 3.1.1's
+    window, every 3.1.1 frontend fails its work builds again (the check
+    above reads the outbox, not the window, so an empty list does not rule
+    this out), and 3.1.1's
     `qbit-prism-audit-verify` and `backfill-ctv` refuse the bundles of the
     fee-program blocks 3.1.2 landed: keep a 3.1.2 verifier for them.
   - **Settings:** 3.1.1 reads the same authorize setting and honours the
@@ -915,16 +944,22 @@ changes.
 (#854).
 
 **Still open:**
-- **After an unclean loss of the database primary,** when the fence leaves
+- **After an unclean loss of the database primary (#886),** when the fence leaves
   the frontends' established connections to it silent (a power-off, or a
   rule that drops packets without a reset), a frontend's ledger connection
   that had a request in flight has no TCP keepalive or user timeout to end
   it. It waits for the kernel's retransmissions to give up, at least about
   15 minutes with Linux's default `net.ipv4.tcp_retries2`, which the kernel
   documents as a lower bound, and while it waits it holds its pool slot
-  and, for a share append, its append slot. So a frontend can refuse shares
-  with `ledger-confirmation-failed` after a failover that otherwise
-  succeeded. As a precaution, the failover runbook
+  and, for a share append, its append slot. Under load new appends keep
+  landing on such connections, since one idle for under 100 ms is reused
+  without a probe, so within about a second every append slot is held:
+  the frontend then refuses every share with `ledger-confirmation-failed`
+  and its other ledger calls fail to get a connection, for as long as the
+  kernel waits, after a failover that otherwise succeeded. Every frontend
+  that was connected to the lost primary behaves the same way. This is
+  read from the code and has not been reproduced. As a precaution, the
+  failover runbook
   now restarts both frontends after moving the writer endpoint, unless the
   move resets every established connection
   ([step 5](../docs/prism-ha-reference-architecture.md#promotion-fencing-and-the-stable-writer-endpoint)).
@@ -934,7 +969,17 @@ changes.
   server whose `lc_messages` is not English it fails as any other ledger
   error. Partition maintenance keeps the lead attached ahead of the
   sequence.
-- **Found blocks that can still be lost:** a block-bearing submit aborted
+- **#930's first item, new with #905:** the difficulty-hint write now reads
+  the share ledger inside its own transaction. If the frontend's connection
+  to PostgreSQL stalls after one of those statements and before `COMMIT`,
+  the `ROLLBACK` cannot be sent, and the backend stays `idle in
+  transaction` until its session ends (TCP keepalive on the server, about
+  two hours by default). Until then it holds that worker's hint row lock,
+  so other frontends' hints for the worker time out, and `ACCESS SHARE` on
+  `qbit_share_ledger` and its partitions, so `share-archive detach` waits
+  for it. If a detach waits after a database or network interruption, look
+  for an `idle in transaction` backend in `pg_stat_activity` and end it.
+- **Found blocks that can still be lost (#932):** a block-bearing submit aborted
   before its append starts (#892); a block-only enqueue whose connection
   dropped mid-transaction, which is followed as unknown rather than run
   again; and a found block whose first append attempt fails with an error
@@ -947,10 +992,21 @@ changes.
   when a block-only proof's duplicate probe failed. An append already past its own-log check can still
   commit after a frontend stop (#884).
 - **#860:** #868 runs issued-job saves two at a time; the issue stays open.
-- **#933's second item:** a failed `accept()` that never clears is logged
+- **#933's open items:** no alert rule watches the new
+  `payout_validation_busy` refusals, and the four validations and the 5 s
+  wait are not settings; a failed `accept()` that never clears is logged
   only, with no metric, readiness change or alert; and a dual-writer
   listener's re-bind after a withdrawal can still stop the frontend on
   `EMFILE` (#916).
+- **#909:** #907 keeps `PrismShareAppendAdmissionWaitHigh`'s dwell through
+  a failed scrape. 22 other rules, five of which page
+  (`PrismSemanticWorkCoverageLossCritical`,
+  `PrismWorkRefreshStalledCritical`,
+  `PrismBlockCandidateOldestPendingCritical`,
+  `PrismBlockCandidateLandingFailedCritical`,
+  `PrismDatabaseAdvisoryLockFailuresCritical`), still start their dwell over
+  when a scrape fails on the rule's only series, as with a single frontend:
+  the alert comes up to one dwell late, at most 5 minutes.
 - **#934's second item, reported by the release review and not yet
   confirmed by a test:** with CTV settlement, a 0-bps fee and canonical
   output ordering, a small share paid to the fee program may still fail
@@ -961,8 +1017,10 @@ changes.
   share acknowledgements is not yet attributed. 3.1.2 adds the measurements
   and the warning above.
 - **#859's other routes:** `/owed` and `/miners/{id}/status` still read the
-  share writer's pool on every call, and `/audit/latest` does not reuse a
-  failed run (#873).
+  share writer's pool on every call. `/audit/latest` does not reuse a
+  failed run, a statement it abandons at its 60 s bound keeps its writer
+  connection until the statement ends or reaches its `statement_timeout`,
+  and the run's deadline is not carried into its statements (#873).
 - **#816's item 2:** a payout-revision wake that reaches a frontend whose
   node still lags the tip logs a spurious `template refresh deferred` WARN
   until the node catches up.

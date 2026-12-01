@@ -628,8 +628,8 @@ its dual-writer adoption, its `qbit-prism-audit-verify` and its
 `backfill-ctv`. `AUDIT_BUILDER_VERSION` was not raised and is 1 in both
 releases, so every other candidate and prepared record stays usable by either
 release; the cost is that a 3.1.1 frontend does not set a 3.1.2 candidate
-aside as another builder's, but tries to rebuild it, fails, and parks it as
-described below.
+aside as another builder's, but tries to rebuild it, fails, and keeps it in
+`reconciliation` as described below.
 
 All of this needs a share paid to the fee program in the window while 3.1.1
 and 3.1.2 run side by side, or after a rollback. The block's coinbase is right
@@ -677,23 +677,30 @@ the second soon after the first.
   found it`, with a reason naming the record and `rebuild failed: …` ending in
   the same refusal, and tries again every 10 minutes. It clears when the peer
   returns and lands the block, which peer sync then copies, or when this node
-  runs 3.1.2 and adopts it.
+  runs 3.1.2 and adopts it, while the block is still within adoption's
+  1,440-block lookback (about a day). After that the node logs `ALERT: giving
+  up adopting a pool block that left the adoption lookback with no landing
+  rows here; its payout data exists only where it was found`, and upgrading it
+  no longer adopts the block: if the 3.1.2 peer stays down, upgrade the
+  surviving node within that time.
 - **Verifiers.** 3.1.1's `qbit-prism-audit-verify` and `backfill-ctv` refuse
   such a block's bundle. Verify those bundles with the `qbit-prism-audit-verify`
   of 3.1.2 or later, and tell third-party verifiers to use it.
 
-Each of these clears once that frontend or node runs 3.1.2. So keep the mixed
-window short: finish the second frontend.
+Each of these clears once that frontend or node runs 3.1.2, the adoption only
+within its lookback. So keep the mixed window short: finish the second
+frontend.
 
 **Before rolling a node back to 3.1.1.** A rollback brings all of the above
 back while such a share is in the window, and adds a case that does not clear
 by itself: a node rolled back while its own outbox holds an unfinished
-candidate whose window holds such work. Its 3.1.1 frontend parks that row in
-`reconciliation` with the ALERT above at every retry, and only a 3.1.2
+candidate whose window holds such work. Its 3.1.1 frontend keeps that row in
+`reconciliation` with the ALERT above at every retry (`candidates list`
+shows its next retry time, not `parked`), and only a 3.1.2
 frontend on the same database could land it. In a dual-writer pair no such
 frontend exists, since the outbox is never copied: the row heals only while
 the peer still runs 3.1.2, which adopts the block once it is 60 blocks deep
-and lands it, and peer sync copies that landing back, so the parked row's next
+and lands it, and peer sync copies that landing back, so the row's next
 claim finds it and finishes. If both nodes run 3.1.1, the row waits until
 its own node runs 3.1.2 again, or until the peer does while the block is
 still within adoption's 1,440-block lookback (about a day).
@@ -716,13 +723,13 @@ back:
 3. If it prints `no unfinished candidates`, start 3.1.1 in its place. If it
    lists a row, land it on 3.1.2 first: start the 3.1.2 frontend again, wait
    until `candidates list` no longer shows the row, and go back to step 1.
-   A row that stays because it is parked in `reconciliation` for another
+   A row that stays in `reconciliation` for another
    reason (its `last_error` says which) is handled as that reason requires;
    keep the node on 3.1.2 while it is listed, since nothing tells whether
    its window holds fee-program work.
 
 Frontends that share one database need the check only before the last 3.1.2
-frontend goes back, since while one runs it lands what the others park. Rows
+frontend goes back, since while one runs it lands what the others cannot. Rows
 that 3.1.1 frontends found are listed too and are harmless, but the list does
 not tell them apart, so wait for an empty list there as well. Never abandon
 a row to empty the list: a `pending` one is a block not yet offered, and
@@ -1198,8 +1205,10 @@ return it (an attempt that is sending or recording keeps the whole wait, and
 so does one that is writing its unsent reservation back to `pending` itself:
 cut, that write would run on in the database holding the row lock that the
 hand-back's same write then waits for). If the section's own bound ends
-during that write, the shutdown first logs its `ALERT` line saying recovery
-reconciles the offer as unknown, which then does not apply, and keeps
+during that write, the shutdown first logs its `ALERT` line (`ALERT: shutdown
+stopped waiting for a found block's offer in flight; its reservation may have
+been sent or not, and recovery reconciles it as unknown`), which then does
+not apply, and keeps
 driving the write to the end of the 20 s budget,
 logging `shutdown leaves a found block's attempt to finish returning its
 unsent offer reservation to pending`. No new row is claimed
@@ -1211,9 +1220,9 @@ offered again. If the wait ends before the request was sent, the claim's
 hand-back returns the reservation to `pending`, due at once (since 3.1.2):
 the frontend logs `the shutdown stopped an attempt holding an offer
 reservation the node never ran`, after the cut's line above or, when the
-section's own bound ran out first, after the shutdown's `ALERT` line saying
-recovery reconciles it as unknown, which then does not apply, and the block
-is offered again. A hand-back that fails, runs out of its bound, or finds no
+section's own bound ran out first, after the shutdown's `ALERT: shutdown
+stopped waiting for a found block's offer in flight; …` line, which then does
+not apply, and the block is offered again. A hand-back that fails, runs out of its bound, or finds no
 budget left (an attempt whose own return was still running at the end of
 the budget) logs the `ALERT` below instead. A crash in the same window
 still recovers as delivery unknown.
@@ -1244,9 +1253,10 @@ that holds the
 reservation returns the row to `pending`, and the next claim runs the
 pre-offer phase again: an ordinary candidate whose parent was superseded
 meanwhile is abandoned there, and a leased candidate is offered without that
-screen, as every leased candidate is (#350). Nothing else is treated this way. A reset, any other closed connection, lost
+screen, as every leased candidate is (#350). Among connection failures, nothing else is treated this way. A reset, any other closed connection, lost
 reply or timeout after the connection was established, and any HTTP or
-JSON-RPC error, stay unknown and are never offered again, because the request
+JSON-RPC error but the node's own refusals before dispatch (3.1.2, below),
+stay unknown and are never offered again, because the request
 may have been written. That includes a connection the node closed before the
 client handed it the request at all, which the client reports as it would a
 close after the write. So does a deadline that passes on a request that went
@@ -3188,7 +3198,7 @@ offer reservation that was never sent, which the frontend's deferred-release
 loop runs again until the database answers or the lease ends (below, "Offer
 lifecycle"). (The share append also
 runs once more after the share ledger refused it for want of a partition,
-SQLSTATE 23514; see "Lead partitions".) After a `statement_timeout`
+SQLSTATE 23514 with PostgreSQL's English message; see "Lead partitions".) After a `statement_timeout`
 (`PRISM_DATABASE_STATEMENT_TIMEOUT_MS`, default 15000), a `lock_timeout`
 (`PRISM_DATABASE_LOCK_TIMEOUT_MS`, default 5000), a closed connection or a lost
 acknowledgement, the error reaches the caller and the ledger neither re-sends
@@ -3340,8 +3350,9 @@ failed.
 The legacy writer's final-partial-batch and progress-between-batches deadline
 workflow has no native counterpart. There is no batch writer: each accepted
 share commits in its own transaction, so no deadline can expire inside a
-batch and no batch is retried as a unit. Two native mechanisms stand in for
-it:
+batch and no batch is retried as a unit. The first two entries below are the
+native mechanisms that stand in for it; the last two record how
+`import-audits` rows and difficulty-hint writes are bounded:
 
 - Issued-job late expiry. `save_issued_job` checks the job's absolute
   deadline after taking the shared settlement lock and before locking its
@@ -3590,9 +3601,11 @@ rejects a plain `Transaction::begin` on a fresh pool checkout. The issued-job
 batch writer's `BatchConnection` begins on the connection it holds, in a batch
 task the batcher spawns. Shutdown, the batch's shared deadline or the loss of
 all its callers can drop it mid-transaction; its drop rolls back explicitly, or
-retires the connection, before the batch's flight is released. The one plain
-`BEGIN` left under a timeout is on the peer pool: `PeerJournal::view`
-(`carry_owner.rs`). A leftover there ends with its session at the peer role's
+retires the connection, before the batch's flight is released. The integrity
+report's run (`api/integrity.rs`) begins plainly on a connection of its own
+that closes when dropped, so it leaves nothing behind. The one plain
+`BEGIN` left under a timeout on a pooled connection is on the peer pool:
+`PeerJournal::view` (`carry_owner.rs`). A leftover there ends with its session at the peer role's
 5 s `idle_in_transaction_session_timeout`.
 
 ```sh
@@ -4322,7 +4335,10 @@ refusing to create share ledger partition qbit_share_ledger_p7: a relation alrea
 Should an insert ever find no partition for its `share_seq`, PostgreSQL
 refuses it with SQLSTATE 23514 and the append path runs `ensure` once and
 retries the share, so a lead that ran out costs one retry rather than a lost
-share. That is the recovery, not the plan: if it is reached, the ensure task is
+share. The append recognises that refusal by PostgreSQL's English message, `no
+partition of relation`: on a server whose `lc_messages` is not English it
+does not retry, and the share fails as on any other ledger error (#883).
+That is the recovery, not the plan: if it is reached, the ensure task is
 not running on any instance, or the lead is too small for the share rate.
 Alert on the distance between the highest attached `upper_seq` and
 `qbit_prism_share_next_seq()`, and raise `lead_partitions` rather than relying
