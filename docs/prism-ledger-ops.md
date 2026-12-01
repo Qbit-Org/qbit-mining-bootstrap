@@ -3331,7 +3331,9 @@ hash, when the error came before the miner's answer deadline (25006 from a
 read-only database, say), or, when it came after (57014 from an expired
 `statement_timeout`, at the default settings), the WARN `share outcome
 unknown at the acknowledgement deadline` with its `block_hash`, then
-`unknown share outcome resolved` with `outcome=error`.
+`unknown share outcome resolved` with `outcome=error`, or with
+`outcome=probe-error` when it was a block-only proof's duplicate probe that
+failed.
 
 ### Deadlines
 

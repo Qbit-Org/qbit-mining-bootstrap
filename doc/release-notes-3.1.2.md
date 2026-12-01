@@ -202,7 +202,8 @@ changes below.
     deadline, as a read-only database's 25006 does; when it came after, as an
     expired `statement_timeout`'s 57014 does at the default settings, the WARN
     `share outcome unknown at the acknowledgement deadline` with its
-    `block_hash`, then `unknown share outcome resolved` with `outcome=error`.
+    `block_hash`, then `unknown share outcome resolved` with `outcome=error`
+    (`outcome=probe-error` when a block-only proof's duplicate probe failed).
   - The miner's answer keeps its deadline: a block still being appended
     again at `PRISM_SHARE_COMMIT_TIMEOUT_SECONDS` is answered
     `ledger-outcome-unknown`, and the append carries on.
@@ -942,7 +943,8 @@ changes.
   shows only as 3.1.1 showed it: the WARN `share persistence failed` with no
   block hash, or, for an error after the miner's answer deadline, the WARN
   `share outcome unknown at the acknowledgement deadline` and then
-  `unknown share outcome resolved` with `outcome=error`. An append already past its own-log check can still
+  `unknown share outcome resolved` with `outcome=error`, or `outcome=probe-error`
+  when a block-only proof's duplicate probe failed. An append already past its own-log check can still
   commit after a frontend stop (#884).
 - **#860:** #868 runs issued-job saves two at a time; the issue stays open.
 - **#933's second item:** a failed `accept()` that never clears is logged
