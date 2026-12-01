@@ -396,19 +396,27 @@ pub(crate) fn unix_ms_now() -> Result<i64> {
 /// the submit deadline included, #762) or because the HTTP client handed the
 /// request back unwritten when its connection closed first (#816); the client
 /// refused to send it under `PRISM_BLOCK_SUBMIT_ENABLED`
-/// (`rpc::RpcRelayRefused`, #291); or the node answered it with
+/// (`rpc::RpcRelayRefused`, #291); the node answered it with
 /// `RPC_IN_WARMUP`, which qbitd returns before it dispatches any call
-/// (`rpc::RpcReplyError::in_warmup`, #526). Only a `submitblock` reply counts:
-/// a warmup answer to another call says nothing about this one. Every other
-/// result, any other error code, any other transport failure after the
-/// connection existed or the submit deadline included, may have run and is
-/// `None`.
+/// (`rpc::RpcReplyError::in_warmup`, #526); or the node refused it with one
+/// of its two exact HTTP 503 replies written before dispatch, a full work
+/// queue or a server shutting down (`rpc::RpcNotDispatchedError`). Only a
+/// `submitblock` reply counts: a warmup answer or a refusal of another call
+/// says nothing about this one. Every other result, any other error code,
+/// any other HTTP 503 body, any other transport failure after the connection
+/// existed or the submit deadline included, may have run and is `None`.
 fn offer_not_executed(result: &Result<Value>) -> Option<String> {
     let error = result.as_ref().err()?;
     if let Some(not_sent) = error.downcast_ref::<crate::rpc::RpcNotSentError>() {
         return Some(not_sent.to_string());
     }
     if let Some(refused) = error.downcast_ref::<crate::rpc::RpcRelayRefused>() {
+        return Some(refused.to_string());
+    }
+    if let Some(refused) = error
+        .downcast_ref::<crate::rpc::RpcNotDispatchedError>()
+        .filter(|refused| refused.method == "submitblock")
+    {
         return Some(refused.to_string());
     }
     error
@@ -423,7 +431,7 @@ fn offer_not_executed(result: &Result<Value>) -> Option<String> {
 /// may not have reached the node, and the row is reconciled against the
 /// chain rather than offered again. A call the node provably never ran
 /// ([`offer_not_executed`]) never reaches this classification: it returns
-/// the reservation to `pending` instead (#522, #526).
+/// the reservation to `pending` instead (#522, #526, and a pre-dispatch 503).
 fn classify_offer(result: &Result<Value>) -> (OfferOutcome, Option<String>) {
     match result {
         Ok(Value::Null) => (OfferOutcome::Accepted, None),
@@ -2590,8 +2598,15 @@ impl Coordinator {
         claim: &CandidateClaim,
         lease: CandidateLease,
     ) -> Result<()> {
-        self.with_candidate_heartbeat(claim, lease, self.process_candidate_inner(claim, lease))
-            .await
+        // No submit-loop attempt owns this claim, so no failed-attempt
+        // release reads whether its offer was sent.
+        let unsent = claim_release::UnsentOffer::default();
+        self.with_candidate_heartbeat(
+            claim,
+            lease,
+            self.process_candidate_inner(claim, lease, &unsent),
+        )
+        .await
     }
 
     /// Run `work` on a claimed row while the ordinary heartbeat renews its
@@ -3190,10 +3205,13 @@ impl Coordinator {
         Ok(landed.unwrap_or_else(|refusal| Landing::Refused(format!("{refusal:#}"))))
     }
 
+    /// `unsent` is the owning attempt's record of an offer reservation it
+    /// took and has not sent (see [`claim_release::UnsentOffer`]).
     async fn process_candidate_inner(
         &self,
         claim: &CandidateClaim,
         lease: CandidateLease,
+        unsent: &claim_release::UnsentOffer,
     ) -> Result<()> {
         // #291: a frontend with PRISM_BLOCK_SUBMIT_ENABLED off processes no
         // claim. Its submit loop takes none; any other caller is refused here,
@@ -3204,10 +3222,12 @@ impl Coordinator {
             claim.candidate.block_hash
         ))?;
         match claim.lifecycle.state {
-            CandidateState::Pending => self.offer_candidate(claim, lease).await,
+            CandidateState::Pending => self.offer_candidate(claim, lease, unsent).await,
             // A reservation this or another frontend took and never recorded
             // an outcome for: the call may or may not have been made. Never
-            // offered again; reconciled against the chain as unknown.
+            // offered again; reconciled against the chain as unknown. (A
+            // holder whose attempt knew it sent nothing returned the row to
+            // `pending` itself; one that crashed or lost its claim could not.)
             CandidateState::OfferReserved => {
                 let reserved_by = claim
                     .lifecycle
@@ -3243,7 +3263,19 @@ impl Coordinator {
     /// fenced immediately before the bounded RPC, and the node's answer is
     /// recorded. Builder admission, the rebuild, verification, landing and
     /// confirmation all follow in the post-offer phase.
-    async fn offer_candidate(&self, claim: &CandidateClaim, lease: CandidateLease) -> Result<()> {
+    ///
+    /// `unsent` holds the reservation while nothing has been sent: from the
+    /// moment it commits until immediately before the request can leave
+    /// ([`Coordinator::submit_block`]), and again once the node's answer
+    /// proves the call did not run. However the attempt ends meanwhile (an
+    /// error, its heartbeat dropping it, a shutdown), its owner then returns
+    /// the reservation to `pending` (`claim_release`).
+    async fn offer_candidate(
+        &self,
+        claim: &CandidateClaim,
+        lease: CandidateLease,
+        unsent: &claim_release::UnsentOffer,
+    ) -> Result<()> {
         let candidate = &claim.candidate;
         let parent = header_parent(&candidate.block_bytes)?;
         if !candidate.leased
@@ -3371,6 +3403,25 @@ impl Coordinator {
                 return Ok(());
             }
         }
+        // The reservation committed and nothing has been sent. Until the
+        // send clears this, an attempt that fails, or that its heartbeat or a
+        // graceful shutdown drops, has its owner return the reservation to
+        // `pending` (`claim_release`). Nothing returns it when the submit
+        // loop's task itself is aborted (`server.rs` aborts every task at
+        // once on a `FrontendStop`, and any still running once its 30 s
+        // shutdown join runs out) or panics: the owner goes with the task,
+        // and the row keeps its reservation and recovers as unknown, as
+        // after a crash. A reservation whose COMMIT reply was lost is an
+        // error above, before this is set: the row may still be `pending`,
+        // and it keeps the ordinary release (a committed one then recovers
+        // as unknown, as before).
+        unsent.hold(
+            format!(
+                "the attempt holding the reservation taken by {} stopped before its submitblock call was sent",
+                self.config.instance_id
+            ),
+            false,
+        );
         // #529: the reservation, and the candidate row before it, reach the
         // failover standby before the block leaves this frontend, within the
         // bound. The wait never holds the block: an unconfirmed one is logged
@@ -3427,24 +3478,47 @@ impl Coordinator {
                 crate::ledger::OFFER_NOT_SENT_REASON_PREFIX,
                 self.config.instance_id
             );
+            // If this write fails, or the heartbeat drops it, the owner's
+            // release returns the row instead, still due at once and with
+            // this reason; a shutdown leaves the write to finish.
+            unsent.returning(
+                format!(
+                    "the carry gate moved, or this node's journal stopped claiming ownership, after this carry-paying block was reserved as current work by {}, and its reservation was not offered",
+                    self.config.instance_id
+                ),
+                true,
+            );
             self.ledger.release_unmade_offer(claim, &reason).await?;
+            unsent.returned();
             tracing::warn!(block = %candidate.block_hash, %reason, "the carry gate moved before the offer; the next attempt decides it again, through the capture path");
             return Ok(());
         }
-        let (result, offered_at_ms) = self.submit_block(params).await?;
-        // #522, #526: a call whose connection was never established, or
-        // that the node answered from its warmup, provably did not run, so
-        // nothing was offered. The reservation goes back to `pending` for
-        // another attempt after the ordinary backoff, with no outcome, no
-        // call time and no first-offer sample. Every other failure may have
-        // run on the node and stays unknown below.
+        let (result, offered_at_ms) = self.submit_block(params, unsent).await?;
+        // #522, #526: a call whose connection was never established, that
+        // the node answered from its warmup, or that it refused with a
+        // pre-dispatch 503, provably did not run, so nothing was offered.
+        // The reservation goes back to `pending` for another attempt after
+        // the ordinary backoff, with no outcome, no call time and no
+        // first-offer sample. Every other failure may have run on the node
+        // and stays unknown below.
         if let Some(not_run) = offer_not_executed(&result) {
+            // Held again before the write: if it fails, or the heartbeat
+            // drops it, the owner's release returns the reservation instead;
+            // a shutdown leaves the write to finish.
+            unsent.returning(
+                format!(
+                    "{not_run}; the reservation taken by {} was not offered",
+                    self.config.instance_id
+                ),
+                false,
+            );
             let reason = format!(
                 "{}: {not_run}; the reservation taken by {} was returned to pending for another offer",
                 crate::ledger::OFFER_NOT_SENT_REASON_PREFIX,
                 self.config.instance_id
             );
             self.ledger.release_unsent_offer(claim, &reason).await?;
+            unsent.returned();
             tracing::warn!(block = %candidate.block_hash, %reason, "the node never ran the block offer; it will be offered again");
             return Ok(());
         }
@@ -3829,8 +3903,17 @@ impl Coordinator {
     /// clock is read immediately before the request is sent, after the token
     /// fence and after the request was prepared: the actual call boundary,
     /// which is what `offered_at_ms` records and where the sample starts.
-    async fn submit_block(&self, params: Value) -> Result<(Result<Value>, i64)> {
+    /// `unsent` is cleared at the same boundary: from here the request may
+    /// leave this process, and the reservation is no longer provably unsent.
+    async fn submit_block(
+        &self,
+        params: Value,
+        unsent: &claim_release::UnsentOffer,
+    ) -> Result<(Result<Value>, i64)> {
         let offered_at_ms = unix_ms_now()?;
+        // Synchronously before the call's future is first polled: nothing of
+        // the request is written before that poll.
+        unsent.sending();
         let result = self
             .rpc
             .call_timeout(
@@ -3892,12 +3975,67 @@ impl Coordinator {
                                 _ = shutdown.changed() => {
                                     // #578: an offer in flight is sent and
                                     // recorded before the attempt is dropped.
-                                    let left = unreleased
-                                        .stop_deadline()
-                                        .saturating_duration_since(tokio::time::Instant::now());
+                                    let stop = unreleased.stop_deadline();
+                                    let left =
+                                        stop.saturating_duration_since(tokio::time::Instant::now());
                                     let bound = self.offer_section_bound(lease).min(left);
-                                    let finished =
-                                        self.finish_offer_section(running.as_mut(), bound).await;
+                                    // An attempt that still holds a
+                                    // reservation it never sent once only the
+                                    // lease's bound of the stop budget is left
+                                    // is cut then, so the hand-back below has
+                                    // that bound to return it to `pending`.
+                                    // One that is sending or recording keeps
+                                    // the whole wait, and so does one that is
+                                    // returning its unsent reservation itself:
+                                    // cut, its write would run on in the
+                                    // server holding the row lock that the
+                                    // hand-back's same write then waits for.
+                                    let cut_at = stop.checked_sub(lease.timeout).unwrap_or(stop);
+                                    let unsent_at_cut = async {
+                                        tokio::time::sleep_until(cut_at).await;
+                                        while !attempt.holds_unsent_offer() {
+                                            tokio::time::sleep(Duration::from_millis(20)).await;
+                                        }
+                                        tracing::warn!(
+                                            left_ms = stop
+                                                .saturating_duration_since(tokio::time::Instant::now())
+                                                .as_millis() as u64,
+                                            "shutdown stops waiting for a found block's offer that was never sent, so that its reservation can be returned to pending"
+                                        );
+                                    };
+                                    let driven = async {
+                                        tokio::select! {
+                                            biased;
+                                            result = running.as_mut() => Some(result),
+                                            () = unsent_at_cut => None,
+                                        }
+                                    };
+                                    let mut finished = self
+                                        .finish_offer_section(std::pin::pin!(driven), bound)
+                                        .await
+                                        .flatten();
+                                    // The section's bound can end inside the
+                                    // attempt's own return of its unsent
+                                    // reservation. That write is left to
+                                    // finish within the stop budget (once it
+                                    // is done, the attempt only returns); a
+                                    // failed one goes to the failed attempt's
+                                    // release below, and one still running at
+                                    // the stop is dropped then, leaving the
+                                    // hand-back no budget to start another.
+                                    if finished.is_none()
+                                        && attempt.returns_unsent_offer()
+                                        && tokio::time::Instant::now() < stop
+                                    {
+                                        tracing::warn!(
+                                            left_ms = stop
+                                                .saturating_duration_since(tokio::time::Instant::now())
+                                                .as_millis() as u64,
+                                            "shutdown leaves a found block's attempt to finish returning its unsent offer reservation to pending"
+                                        );
+                                        finished =
+                                            tokio::time::timeout_at(stop, running.as_mut()).await.ok();
+                                    }
                                     break (finished, true);
                                 }
                                 result = &mut running => break (Some(result), false),
@@ -4169,30 +4307,49 @@ impl MiningBackend for Coordinator {
         Ok(hint.map(|hint| (hint.difficulty, Duration::from_millis(hint.age_ms))))
     }
 
+    /// Refused: the coordinator writes hints only through
+    /// [`MiningBackend::write_difficulty_hint`], whose statements PostgreSQL
+    /// ends by the writer's deadline (#872). The trait's default here would
+    /// silently write nothing, and the ledger's own calls write unbounded, so
+    /// a caller that reaches this fails, and its hint counts as `failed`.
     async fn remember_worker_difficulty(
+        &self,
+        _listener: &str,
+        _worker: &Worker,
+        _difficulty: f64,
+        _share_id: Option<&str>,
+        _downward_only: bool,
+    ) -> Result<()> {
+        anyhow::bail!("the coordinator writes difficulty hints only under the writer's deadline, through write_difficulty_hint")
+    }
+
+    async fn write_difficulty_hint(
         &self,
         listener: &str,
         worker: &Worker,
         difficulty: f64,
         share_id: Option<&str>,
-        downward_only: bool,
-    ) -> Result<()> {
-        if downward_only {
-            self.ledger
-                .lower_worker_difficulty(listener, &worker.username, difficulty)
-                .await?;
-        } else if let Some(share_id) = share_id {
+        ttl_seconds: u64,
+        deadline: crate::ledger::HintDeadline,
+    ) -> Result<Option<(f64, Duration)>> {
+        if let Some(share_id) = share_id {
             ensure!(
                 share_id.starts_with(&format!("{}:", worker.username)),
                 "difficulty evidence belongs to another worker"
             );
-            if let Some(evidence) = self.ledger.share_accepted_at_ms(share_id).await? {
-                self.ledger
-                    .record_worker_difficulty(listener, &worker.username, difficulty, evidence)
-                    .await?;
-            }
         }
-        Ok(())
+        let hint = self
+            .ledger
+            .write_worker_difficulty_hint(
+                listener,
+                &worker.username,
+                difficulty,
+                share_id,
+                ttl_seconds,
+                deadline,
+            )
+            .await?;
+        Ok(hint.map(|hint| (hint.difficulty, Duration::from_millis(hint.age_ms))))
     }
 
     async fn new_session_id(&self) -> Result<crate::ledger::SessionId, StratumError> {
@@ -4236,14 +4393,18 @@ impl MiningBackend for Coordinator {
         let flight = self.identities.flight(address);
         let _flight = tokio::time::timeout_at(deadline, flight.lock())
             .await
-            .map_err(|_| payout_identity::busy())?;
+            .map_err(|_| self.identities.refuse(&self.metrics))?;
         if let Some(identity) = self.identities.cached(address) {
             return Ok(worker(identity));
         }
         // One slot covers the address and, when the node refuses it, the
         // fallback, so a definitive refusal is never lost to a second wait
         // under the spent bound.
-        let slot = self.identities.validation_slot(deadline).await?;
+        let slot = self
+            .identities
+            .validation_slot(deadline)
+            .await
+            .ok_or_else(|| self.identities.refuse(&self.metrics))?;
         let resolve = |address: String| async move {
             let validation = self
                 .rpc

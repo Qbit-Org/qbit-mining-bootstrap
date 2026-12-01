@@ -443,6 +443,13 @@ impl ApiState {
         );
         self
     }
+    /// `/audit/latest` with another run bound than its 60 s and another reuse
+    /// window than its 10 s, for the tests.
+    #[doc(hidden)]
+    pub fn with_latest_evidence_timing(mut self, timeout: Duration, reuse: Duration) -> Self {
+        self.latest_evidence = Arc::new(self.latest_evidence.with_timing(timeout, reuse));
+        self
+    }
     /// The frontend's stop signal, `true` once it is stopping: the integrity
     /// routes and `/audit/latest` then abandon their run in flight and start
     /// none, so a stop never waits on a report (#737, #859). An abandoned
@@ -577,6 +584,15 @@ impl ApiError {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code: "integrity_report_unavailable",
+            message: message.into(),
+        }
+    }
+    /// This frontend is shutting down and starts no run for the route: ask
+    /// again later, or ask another frontend.
+    fn frontend_stopping(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "frontend_stopping",
             message: message.into(),
         }
     }
@@ -816,8 +832,13 @@ async fn handle_inner(
     }
     finish(response, &method)
 }
+/// An operator route's error body: the message under `error`, as before, and
+/// beside it the error's `code` (3.1.2), the stable value a probe or alert
+/// matches on while the message's wording may change. A code is a fixed
+/// string in this source (`ApiError::code` is `&'static str`), never request
+/// input. A 404 for a block, a fanout or an audit commitment also names it.
 fn operational_error(path: &str, error: &ApiError) -> Value {
-    let mut payload = json!({"error":error.message});
+    let mut payload = json!({"error":error.message,"code":error.code});
     if error.status != StatusCode::NOT_FOUND {
         return payload;
     }
