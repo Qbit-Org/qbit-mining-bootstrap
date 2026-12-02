@@ -295,6 +295,36 @@ fn an_envelope_never_exceeds_its_bound() {
 }
 
 #[test]
+fn the_codec_setting_refuses_a_value_that_is_not_unicode() {
+    use std::env::VarError;
+    assert_eq!(
+        AuditBodyCodec::from_env_value(Err(VarError::NotPresent)).unwrap(),
+        AuditBodyCodec::Raw
+    );
+    for blank in ["", "  ", "\t"] {
+        assert_eq!(
+            AuditBodyCodec::from_env_value(Ok(blank.to_owned())).unwrap(),
+            AuditBodyCodec::Raw
+        );
+    }
+    assert_eq!(
+        AuditBodyCodec::from_env_value(Ok("zstd".to_owned())).unwrap(),
+        AuditBodyCodec::Zstd
+    );
+    assert!(AuditBodyCodec::from_env_value(Ok(" zstd".to_owned())).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let stray = std::ffi::OsString::from_vec(b"zstd\xff".to_vec());
+        let message = format!(
+            "{:#}",
+            AuditBodyCodec::from_env_value(Err(VarError::NotUnicode(stray))).unwrap_err()
+        );
+        assert!(message.contains("not valid Unicode"), "{message}");
+    }
+}
+
+#[test]
 fn the_codec_setting_names_its_values() {
     assert_eq!(AuditBodyCodec::parse("raw").unwrap(), AuditBodyCodec::Raw);
     assert_eq!(AuditBodyCodec::parse("zstd").unwrap(), AuditBodyCodec::Zstd);

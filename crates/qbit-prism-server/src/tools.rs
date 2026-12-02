@@ -309,7 +309,9 @@ struct AuditBodiesConvertArgs {
     /// compress only: list, count and leave a raw row whose bytes do not match
     /// its digest, convert the rest, and still fail at the end, instead of
     /// stopping at it. Such a row already answers 500 on every release.
-    /// decompress always does this with a damaged envelope.
+    /// decompress always does this with a damaged envelope. Neither passes a
+    /// row whose conversion failed for another reason (no memory for its
+    /// decode, a failed encoder): that stops the run, and every rerun, there.
     #[arg(long)]
     skip_damaged: bool,
 }
@@ -772,7 +774,7 @@ async fn run(command: Command, transition: Option<(Config, Config)>) -> Result<(
                     crate::ledger::ImportAuditsOptions::DEFAULT_LOCK_TIMEOUT,
                     Duration::from_millis(100),
                 )?,
-                stop: Some(stop_on_signals()?),
+                stop: Some(stop_on_signals("import-audits")?),
                 body_codec: crate::ledger::audit_body::AuditBodyCodec::from_env()?,
             };
             let config = config::DatabaseConfig::from_env()?;
@@ -892,7 +894,7 @@ fn import_timeout(name: &str, default: Duration, floor: Duration) -> Result<Dura
 /// The stop signal of `import-audits` (#765) and `audit-bodies` (#913): the
 /// first SIGTERM or SIGINT asks the command to stop, and a second one exits
 /// at once, for a stop that something outside the command's bounds holds up.
-fn stop_on_signals() -> Result<tokio::sync::watch::Receiver<bool>> {
+fn stop_on_signals(command: &'static str) -> Result<tokio::sync::watch::Receiver<bool>> {
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let (signal, mut signals) = tokio::sync::mpsc::unbounded_channel::<()>();
     #[cfg(unix)]
@@ -925,7 +927,7 @@ fn stop_on_signals() -> Result<tokio::sync::watch::Receiver<bool>> {
         while signals.recv().await.is_some() {
             received += 1;
             if received > 1 {
-                refuse(1, "a second stop signal; exiting now".to_owned());
+                refuse(1, format!("{command}: a second stop signal; exiting now"));
             }
             stop.send_replace(true);
         }
@@ -1334,7 +1336,7 @@ async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
     // Every audit-bodies command handles SIGINT and SIGTERM: as a container's
     // PID 1 it would otherwise ignore a SIGTERM. A conversion stops before its
     // next row; anything else changes nothing and is abandoned at once.
-    let stop = stop_on_signals()?;
+    let stop = stop_on_signals("audit-bodies")?;
     let confirmed = matches!(conversion, Some((_, true)));
     let mut stopping = stop.clone();
     let ledger = crate::ledger::Ledger::connect_operator(&config.database_url, false).await?;
@@ -1422,9 +1424,10 @@ async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
     let result = result?;
     println!("{}", serde_json::to_string_pretty(&result)?);
     let failed = result["failed"].as_u64().unwrap_or(0);
+    let unchecked = result["unchecked"].as_u64().unwrap_or(0);
     ensure!(
-        failed == 0,
-        "{failed} stored audit bodies failed verification"
+        failed == 0 && unchecked == 0,
+        "{failed} stored audit bodies failed verification and {unchecked} could not be checked (listed as unchecked_rows)"
     );
     if result["schema"] == "qbit.prism.audit-bodies-convert.v2" {
         if let Some(refusal) = audit_bodies::convert_refusal(&result) {

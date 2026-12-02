@@ -4113,10 +4113,11 @@ impl Ledger {
             }
             let started = std::time::Instant::now();
             // Decode only one historical window at a time, even when importing
-            // years of inline JSON and canonical sidecars. Storing it as a zstd
-            // envelope holds it twice for a moment (the body and a second copy
-            // decoded from its envelope to check it), plus the compressor's
-            // tables.
+            // years of inline JSON and canonical sidecars. For that one row the
+            // fetched row (a legacy row's inline JSON included), the parsed
+            // bundle and the canonical bytes are held together; storing it as
+            // a zstd envelope adds the envelope and a second copy decoded from
+            // it to check it, plus the compressor's tables.
             let row = sqlx::query("SELECT block_hash,body_uri,audit_bundle,audit_bundle_sha256,coinbase_tx_hex FROM qbit_pool_audit_bundles WHERE canonical_audit_bytes IS NULL AND share_snapshot_sha256 IS NULL AND block_hash>$1 ORDER BY block_hash LIMIT 1")
                 .bind(&cursor).fetch_optional(&mut *self.acquire().await?).await?;
             let Some(row) = row else { break };

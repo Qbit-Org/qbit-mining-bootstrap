@@ -120,8 +120,10 @@ Every writer encodes, then decodes the envelope again with the same decoder
 and requires the original bytes back before anything is written. At that
 moment a writer holds the body, its envelope and a second, decoded copy of
 the body (about twice the body), plus the compressor's tables (about 75 MB
-for a 303 MB body): `share-archive seal` and `import-audits`, which otherwise
-hold one body at a time, briefly hold two when they write envelopes.
+for a 303 MB body), on top of what it already holds for that row: one row at
+a time, but for that row `share-archive seal` holds the rebuilt body, and
+`import-audits` the fetched row (a legacy row's inline JSON included), the
+parsed bundle and the canonical bytes.
 
 ## Codec
 
@@ -285,7 +287,11 @@ can alternate: each row says what it holds.
    every other row, and still fails at the end. A damaged envelope does not
    stop `decompress`: it answers 500 on every release whatever happens, so
    `decompress` always lists and counts it, leaves it, converts every other
-   row, and fails at the end.
+   row, and fails at the end. An error that is not a failed check of the value
+   (the decoder could not get the memory for a body's declared length, or the
+   encoder failed) is not passed over in either direction, `--skip-damaged`
+   or not: it stops the run at that row, and every rerun stops there too
+   until its cause, usually memory, is dealt with.
 4. Encode, then decode with the readers' decoder and require the original
    bytes back.
 5. In one short transaction: `UPDATE ... SET canonical_audit_bytes=<new> WHERE
@@ -412,7 +418,7 @@ of `benchmark`):
   imports, `decompress` needs about S of new space per physical copy, 2S on a
   volume holding a primary and its replica: several times what `compress`
   needed. Its WAL is about S + E too. The dry run prints the decoded size of
-  every envelope as an upper bound.
+  every envelope as an estimate (rollback step 2 says what it leaves out).
 - **Reads on a hot standby.** Vacuuming the dead TOAST chunks of converted
   rows is replayed on every hot standby, where it can conflict with a query
   still reading the old versions of those rows; past
