@@ -1817,9 +1817,9 @@ pub async fn seal(ledger: &Ledger, partition_name: &str) -> Result<Value> {
 
 /// Store the solver of every pool block that has none and whose solving
 /// share is online: migration 016's own attribution statement
-/// ([`super::migration::block_solvers::BATCH`]), the lookup its landing
+/// (`block_solvers::BATCH`), the lookup its landing
 /// trigger and the dashboards' fallback make, at most
-/// [`super::migration::block_solvers::BLOCKS`] blocks per statement in
+/// `block_solvers::BLOCKS` blocks per statement in
 /// `block_hash` order. Returns how many it stored.
 ///
 /// A block lands with its solver columns NULL when no accepted share ending
@@ -1831,57 +1831,98 @@ pub async fn seal(ledger: &Ledger, partition_name: &str) -> Result<Value> {
 /// node stores its own.
 ///
 /// Beside a serving frontend: each batch is its own short transaction on a
-/// pooled connection, under the pool's statement timeout. It first locks
-/// the batch's rows (`FOR NO KEY UPDATE`, at most a batch and only blocks
-/// with NULL columns) in the reorg reconciler's own order, `block_height`
-/// then `block_hash`, and then runs the statement, which updates those same
-/// rows. A settlement or an orphan disposition locks one block row, and the
+/// pooled connection, under the pool's statement timeout, and one
+/// `REPEATABLE READ` snapshot (`attribute_block_solver_batch`). It first
+/// locks the rows the statement's batch selects (`FOR NO KEY UPDATE`, at
+/// most a batch and only blocks with NULL columns) in the reorg
+/// reconciler's own order, `block_height` then `block_hash`, and the
+/// statement, in the same snapshot, selects and updates exactly those rows.
+/// A settlement or an orphan disposition locks one block row, and the
 /// reconciler locks the blocks it observes (every immature one, on a
 /// frontend's pass) in that same order before it changes or matures any of
 /// them, so neither can deadlock with a batch, as the statement alone,
-/// locking in `block_hash` order, could. A writer of one of those rows (the reconciler's or
-/// a settlement's `FOR UPDATE` read, a confirmation or a deactivation)
-/// waits for the batch to commit, and the batch waits in turn for such a
-/// writer's transaction. The update changes no chain state, so the
-/// carry-forward trigger does nothing, and a confirmed block already has
+/// locking in `block_hash` order, could. A row another transaction changed
+/// after the snapshot (a concurrent seal, a confirmation) fails the batch
+/// with a serialization failure instead of letting the statement select a
+/// different batch, and the batch runs again in a new snapshot, at most
+/// `SOLVER_BATCH_ATTEMPTS` times. A writer of one of those rows (the
+/// reconciler's or a settlement's `FOR UPDATE` read, a confirmation or a
+/// deactivation) waits for the batch to commit, and the batch waits in turn
+/// for such a writer's transaction. The update changes no chain state, so
+/// the carry-forward trigger does nothing, and a confirmed block already has
 /// its publication ordinal. The `WHERE solver_share_id IS NULL` keeps it
 /// idempotent.
 pub async fn attribute_block_solvers(ledger: &Ledger) -> Result<i64> {
-    use super::migration::block_solvers::{BATCH, BLOCKS};
     let mut after = String::new();
     let mut attributed = 0i64;
     loop {
-        let mut tx = ledger.begin().await?;
-        // The rows BATCH's own batch selects, locked in the reconciler's order.
-        sqlx::query(
-            "SELECT 1 FROM qbit_pool_blocks WHERE block_hash IN (\
-               SELECT block_hash FROM qbit_pool_blocks WHERE solver_share_id IS NULL AND block_hash>$1 \
-               ORDER BY block_hash LIMIT $2) \
-             ORDER BY block_height,block_hash FOR NO KEY UPDATE",
-        )
-        .bind(&after)
-        .bind(BLOCKS)
-        .execute(&mut *tx)
-        .await
-        .with_context(|| {
-            format!("locking the pool blocks without a solver after block_hash {after:?}")
-        })?;
-        let (last, solved): (Option<String>, i64) = sqlx::query_as(BATCH)
-            .bind(&after)
-            .bind(BLOCKS)
-            .fetch_one(&mut *tx)
-            .await
-            .with_context(|| {
-                format!(
-                    "storing the solvers of pool blocks without one, after block_hash {after:?}"
-                )
-            })?;
-        tx.commit().await?;
+        let mut attempt = 1;
+        let (last, solved) = loop {
+            match attribute_block_solver_batch(ledger, &after).await {
+                Ok(batch) => break batch,
+                Err(error)
+                    if attempt < SOLVER_BATCH_ATTEMPTS && solver_batch_conflicted(&error) =>
+                {
+                    attempt += 1;
+                }
+                Err(error) => {
+                    return Err(error.context(format!(
+                        "storing the solvers of pool blocks without one, after block_hash {after:?}"
+                    )))
+                }
+            }
+        };
         let Some(last) = last else { break };
         attributed += solved;
         after = last;
     }
     Ok(attributed)
+}
+
+/// How many snapshots one solver batch is tried in before the seal fails.
+const SOLVER_BATCH_ATTEMPTS: u32 = 8;
+
+/// One batch of [`attribute_block_solvers`]: migration 016's statement
+/// after the rows its batch selects are locked in the reconciler's order,
+/// both in one `REPEATABLE READ` snapshot, so the statement updates exactly
+/// the rows locked. Returns the statement's last block and count.
+async fn attribute_block_solver_batch(
+    ledger: &Ledger,
+    after: &str,
+) -> Result<(Option<String>, i64)> {
+    use super::migration::block_solvers::{BATCH, BLOCKS};
+    let mut tx = ledger.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await?;
+    // The rows BATCH's own batch selects, locked in the reconciler's order.
+    sqlx::query(
+        "SELECT 1 FROM qbit_pool_blocks WHERE block_hash IN (\
+           SELECT block_hash FROM qbit_pool_blocks WHERE solver_share_id IS NULL AND block_hash>$1 \
+           ORDER BY block_hash LIMIT $2) \
+         ORDER BY block_height,block_hash FOR NO KEY UPDATE",
+    )
+    .bind(after)
+    .bind(BLOCKS)
+    .execute(&mut *tx)
+    .await?;
+    let batch: (Option<String>, i64) = sqlx::query_as(BATCH)
+        .bind(after)
+        .bind(BLOCKS)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(batch)
+}
+
+/// Whether a solver batch failed only because a row it reads changed after
+/// its snapshot (SQLSTATE 40001), which a new snapshot resolves.
+fn solver_batch_conflicted(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<sqlx::Error>()
+        .and_then(sqlx::Error::as_database_error)
+        .and_then(|database| database.code())
+        .is_some_and(|code| code == "40001")
 }
 
 // ---------------------------------------------------------------------------

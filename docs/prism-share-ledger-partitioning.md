@@ -415,11 +415,14 @@ stores what must outlive the partition's rows (the audit bytes), it runs
 while those rows are online, it is idempotent and safe to repeat, and it
 keeps `plan` an exact prediction of `detach`, which writes nothing but
 the DDL and the catalog. Beside a serving frontend each batch is one
-short transaction that first locks its rows (`FOR NO KEY UPDATE`) in the
-reorg reconciler's own order, `block_height` then `block_hash`, so it
-cannot deadlock with a reconciler pass; only a writer of one of those
-rows (the reconciler's or a settlement's `FOR UPDATE` read, a
-confirmation, a deactivation) waits for it.
+short `REPEATABLE READ` transaction that first locks its rows
+(`FOR NO KEY UPDATE`) in the reorg reconciler's own order, `block_height`
+then `block_hash`, and then updates exactly those rows in the same
+snapshot, so it cannot deadlock with a reconciler pass; a row changed
+after the snapshot (a concurrent seal, a confirmation) fails the batch,
+which runs again in a new one. Only a writer of one of those rows (the
+reconciler's or a settlement's `FOR UPDATE` read, a confirmation, a
+deactivation) waits for it.
 
 **Open follow-ups.**
 

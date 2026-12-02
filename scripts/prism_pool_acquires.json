@@ -232,7 +232,7 @@
     "ledger/archive.rs::lifecycle_guard#1::ledger .acquire()": [1,"ledger"],
     "ledger/archive.rs::plan#1::ledger .begin()": [1,"ledger"],
     "ledger/archive.rs::seal#1::ledger .acquire()": [2,"ledger"],
-    "ledger/archive.rs::attribute_block_solvers#1::ledger .begin()": [1,"ledger"],
+    "ledger/archive.rs::attribute_block_solver_batch#1::ledger .begin()": [1,"ledger"],
     "ledger/archive.rs::seal#1::audit_canonical_bytes(& mut * connection , & block_hash)": [1,"transaction"],
     "ledger/archive.rs::seal#1::ledger .begin()": [1,"ledger"],
     "ledger/archive.rs::archive#1::ledger .acquire()": [1,"ledger"],
