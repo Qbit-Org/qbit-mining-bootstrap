@@ -241,15 +241,19 @@ pub fn hint_timed_out(error: &anyhow::Error) -> bool {
 /// the writer's bound drops the write, but its `ROLLBACK` never arrives, and
 /// an evidence hint, whose probes read the share ledger, would hold `ACCESS
 /// SHARE` on `qbit_share_ledger` and every partition, which `share-archive
-/// detach` waits for, until TCP keepalive ended the session, about 2 h 11
-/// min at stock settings, or never for a hung process on a live host. The
-/// server restarts the timer at every reply it sends, so it fires only when
-/// one wait outlasts `idle`; that is at least the write's bound, by when the
-/// writer has given up on the write (`timed_out`), so it never ends a write
-/// that could still succeed. Ended so, the server logs SQLSTATE 25P03, and
-/// the pool's release ping finds the connection closed (SQLx warns,
-/// `error occurred while testing the connection on-release`) and opens
-/// another. It is `LOCAL` for the reason the ops guide rejects a
+/// detach` waits for, until TCP ended the session, up to about 2 h 11 min at
+/// stock keepalive settings, or never for a hung process on a live host. The
+/// server starts the timer each time it reports itself ready for the next
+/// statement (`ReadyForQuery`), so it fires only when one wait between
+/// statements outlasts `idle`; that is at least the write's bound, by when
+/// the writer has given up on the write (`timed_out`), so it never ends a
+/// write that could still succeed. Ended so, the server logs SQLSTATE
+/// 25P03. A frontend that can still reach the server finds the connection
+/// closed at the pool's release ping (SQLx warns, `error occurred while
+/// testing the connection on-release`) and the pool opens another; across a
+/// path that drops packets that ping waits on the kernel's retransmissions,
+/// holding its pool slot (#886), though the server's side has already ended.
+/// It is `LOCAL` for the reason the ops guide rejects a
 /// session-wide one (#482): a share append on the same pool idles between
 /// its statements. A transaction an error aborted has already released its
 /// locks, and its `LOCAL` settings with them, so the timer does not cover
@@ -482,8 +486,8 @@ impl Ledger {
     /// A transaction left waiting for its next statement, the writer's
     /// connection stalled, PostgreSQL ends with its session once the wait
     /// outlasts the bound and at least a second (#930, [`begin_statement`]),
-    /// so a stalled hint holds its locks for seconds, not until the session
-    /// ends. `share_id` is the accepted share that
+    /// so a stalled hint holds its locks that long (1 s at the default 500 ms
+    /// bound), not until the session ends. `share_id` is the accepted share that
     /// proves `difficulty` (its acceptance time is the evidence, and a share
     /// the ledger does not hold records nothing); `None` lowers a higher
     /// row. The read-back is the retained hint younger than `ttl_seconds`,

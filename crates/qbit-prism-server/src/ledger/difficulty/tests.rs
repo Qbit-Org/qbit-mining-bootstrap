@@ -902,6 +902,39 @@ async fn stalled(db: &Database) -> Result<i32> {
     Ok(pids[0])
 }
 
+/// Every relation backend `pid` holds a granted lock on, with the mode.
+async fn locked_relations(db: &Database, pid: i32) -> Result<Vec<(String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT c.relname::text,l.mode FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE l.pid=$1 AND l.granted ORDER BY 1,2",
+    )
+    .bind(pid)
+    .fetch_all(&db.admin)
+    .await?)
+}
+
+/// What the share-archive runbook (docs/prism-ledger-ops.md, "If
+/// `share-archive detach` waits") tells a stalled hint by: every relation it
+/// locks has a name starting with one of these.
+const HINT_RELATIONS: [&str; 5] = [
+    "qbit_share_ledger",
+    "qbit_prism_share_partitions",
+    "qbit_prism_cluster",
+    "qbit_ledger_writer_lease",
+    "qbit_worker_difficulty",
+];
+
+fn only_hint_relations(locked: &[(String, String)]) -> Result<()> {
+    let other: Vec<_> = locked
+        .iter()
+        .filter(|(relation, _)| !HINT_RELATIONS.iter().any(|name| relation.starts_with(name)))
+        .collect();
+    ensure!(
+        other.is_empty(),
+        "the runbook would not tell this hint by its locks: {other:?}"
+    );
+    Ok(())
+}
+
 // #930: a hint whose writer stops sending mid-transaction holds what its
 // statements locked. Here the transaction is held open after its evidence
 // probes and nothing more is sent (held, not dropped: a dropped one's
@@ -911,8 +944,10 @@ async fn stalled(db: &Database) -> Result<i32> {
 // its partitions, which `DETACH PARTITION ... CONCURRENTLY` waits for.
 // PostgreSQL ends the session once the transaction has idled its bound, at
 // least a second, and the detach finishes; before, the transaction stayed
-// open until the session ended (about 2 h 11 min at stock keepalive
-// settings, never for a hung frontend process).
+// open until the session ended (up to about 2 h 11 min at stock keepalive
+// settings, never for a hung frontend process). A 2 s bound leaves a slow
+// machine time for the checks while the hint is held; the 1 s floor is
+// pinned by the unit test and by the row test below.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_a_stalled_hint_transaction_is_ended_by_the_server_and_lets_a_detach_finish(
 ) -> Result<()> {
@@ -924,18 +959,22 @@ async fn postgres_a_stalled_hint_transaction_is_ended_by_the_server_and_lets_a_d
             let before: bool = sqlx::query_scalar(&attached).fetch_one(&db.admin).await?;
             ensure!(before, "{partition} is not attached");
             let mut connection = CustomBegin::checked_out(db.ledger.acquire().await?);
-            // A 300 ms bound: the transaction may idle a second.
+            let bound = Duration::from_secs(2);
             let mut tx =
-                HintTransaction::open_hint(&mut connection, HintDeadline::after(ms(300))).await?;
+                HintTransaction::open_hint(&mut connection, HintDeadline::after(bound)).await?;
             let found = tx.hint_evidence_at_ms("worker:absent").await?;
+            // The server's timer started as it sent the last probe's reply.
             let idle_since = Instant::now();
             ensure!(found.is_none(), "{found:?}");
             let pid = stalled(db).await?;
-            let locked: Vec<String> = sqlx::query_scalar(&format!("SELECT c.relname::text FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE l.pid=$1 AND l.granted AND l.mode='AccessShareLock' AND c.relnamespace='{schema}'::regnamespace AND c.relname IN ('qbit_share_ledger','{partition}') ORDER BY 1"))
-                .bind(pid)
-                .fetch_all(&db.admin)
-                .await?;
-            ensure!(locked == ["qbit_share_ledger", partition], "{locked:?}");
+            let locked = locked_relations(db, pid).await?;
+            for relation in ["qbit_share_ledger", partition] {
+                ensure!(
+                    locked.contains(&(relation.to_owned(), "AccessShareLock".to_owned())),
+                    "no ACCESS SHARE on {relation}: {locked:?}"
+                );
+            }
+            only_hint_relations(&locked)?;
             let ddl = format!("ALTER TABLE {schema}.qbit_share_ledger DETACH PARTITION {schema}.{partition} CONCURRENTLY");
             let detach = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
                 let admin = db.admin.clone();
@@ -943,7 +982,7 @@ async fn postgres_a_stalled_hint_transaction_is_ended_by_the_server_and_lets_a_d
                 async move { sqlx::raw_sql(&ddl).execute(&admin).await }
             }));
             // The detach marked the partition and now waits for the hint.
-            tokio::time::timeout(ms(500), async {
+            tokio::time::timeout(ms(1_500), async {
                 loop {
                     let waits: Option<bool> = sqlx::query_scalar("SELECT $1=ANY(pg_blocking_pids(pid)) FROM pg_stat_activity WHERE query=$2 AND wait_event_type='Lock' AND wait_event='virtualxid'")
                         .bind(pid)
@@ -958,22 +997,18 @@ async fn postgres_a_stalled_hint_transaction_is_ended_by_the_server_and_lets_a_d
             })
             .await
             .context("the detach did not wait for the stalled hint")??;
-            // Well inside its second, the hint is still there, and the
-            // detach still waits for it.
-            tokio::time::sleep_until(idle_since + ms(600)).await;
-            let present: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1)")
-                    .bind(pid)
-                    .fetch_one(&db.admin)
-                    .await?;
-            ensure!(present, "the stalled hint was ended under a second");
             ensure!(!detach.is_finished(), "the detach did not wait");
             ensure!(
                 db.gone(pid).await?,
                 "the stalled hint's session outlived its idle bound"
             );
+            // Not before the idle bound (less the last reply's way here),
+            // and not long after it.
             let ended = idle_since.elapsed();
-            ensure!(ended < ms(3_000), "ended {ended:?} after the hint idled");
+            ensure!(
+                ended >= bound - ms(100) && ended < bound + ms(3_000),
+                "ended {ended:?} after the hint idled, under a {bound:?} idle bound"
+            );
             tokio::time::timeout(Duration::from_secs(5), detach)
                 .await
                 .context("the detach still waits")???;
@@ -1011,6 +1046,7 @@ async fn postgres_a_stalled_hint_releases_its_row_to_the_next_hint() -> Result<(
             .await?;
             let idle_since = Instant::now();
             let pid = stalled(db).await?;
+            only_hint_relations(&locked_relations(db, pid).await?)?;
             let next = db
                 .ledger
                 .write_worker_difficulty_hint(
