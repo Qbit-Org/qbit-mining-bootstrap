@@ -509,13 +509,13 @@ impl FoundBlockRetry {
     /// failure that is not run again is decided before the observed tip's
     /// lock is read, so its answer never waits for a publication.
     async fn wait(&mut self, error: &anyhow::Error) -> Result<(), RetryEnd> {
+        // A deliberate refusal is named as one, whatever else is ending.
+        if found_block_refused(error) {
+            return Err(RetryEnd::Refused);
+        }
         self.running()?;
         if !transient_before_commit(error) {
-            return Err(if found_block_refused(error) {
-                RetryEnd::Refused
-            } else {
-                RetryEnd::NotTransient
-            });
+            return Err(RetryEnd::NotTransient);
         }
         if self.attempts >= FOUND_BLOCK_APPEND_ATTEMPTS {
             return Err(RetryEnd::Attempts);
@@ -899,8 +899,9 @@ impl Coordinator {
     }
 
     /// #932: whether `parent` may still be the tip a found block extends:
-    /// it is the observed tip, or a publication holds the tip's lock right
-    /// now, and the block is counted rather than missed. Never waits.
+    /// it is the observed tip, or a writer holds or awaits the tip's lock at
+    /// this instant (a poll or a publication, for microseconds), and the
+    /// block is counted rather than missed. Never waits.
     fn parent_may_be_tip(&self, parent: &str) -> bool {
         self.observed_tip
             .try_read()
@@ -945,21 +946,29 @@ impl Coordinator {
         let answer = self
             .submit_share_checked(worker, job, submission, stale_grace, pending.as_ref())
             .await;
-        // #932: a proof the submit checks refused because they could not
-        // reach the ledger or the node (readiness aged out on a failed
-        // refresh, the payout revision unreadable, the tip authority
-        // unprovable) is never recorded. A found block's own answers come
-        // after it was disarmed and are not counted here.
+        // #932: a block on the tip whose proof the submit checks refused is
+        // never recorded. A refusal for a ledger or node they could not reach
+        // (readiness aged out on a failed refresh, the payout revision
+        // unreadable, the tip authority unprovable) is `submit-check`; any
+        // other one still armed here (a lease that no longer proves the job,
+        // say) is `refused`. A site that counted its refusal disarmed the
+        // guard first, and a found block's own answers come after it was
+        // disarmed, so neither is counted again.
         if let Err(error) = &answer {
-            if matches!(
-                error.reason_id.as_deref(),
-                Some(DATABASE_UNAVAILABLE | "backend-rpc-unavailable")
-            ) && self.parent_may_be_tip(&job.wire.previousblockhash)
-            {
+            if self.parent_may_be_tip(&job.wire.previousblockhash) {
+                let reason = error.reason_id.as_deref();
+                let stopped = if matches!(
+                    reason,
+                    Some(DATABASE_UNAVAILABLE | "backend-rpc-unavailable")
+                ) {
+                    FoundBlockStop::SubmitCheck
+                } else {
+                    FoundBlockStop::Refused
+                };
                 PendingFoundBlock::refused(
                     pending.as_ref(),
-                    FoundBlockStop::SubmitCheck,
-                    format_args!("{}", error.message),
+                    stopped,
+                    format_args!("{}: {}", reason.unwrap_or("unspecified"), error.message),
                 );
             }
         }
@@ -1010,7 +1019,7 @@ impl Coordinator {
                     PendingFoundBlock::refused(
                         pending,
                         FoundBlockStop::Refused,
-                        format_args!("the job's CTV fee fails the relay floor: {error:#}"),
+                        format_args!("the job's CTV fee check failed: {error:#}"),
                     );
                 }
                 protocol_error("stale-job", "job CTV fee is below the current relay floor")

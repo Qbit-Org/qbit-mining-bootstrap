@@ -3336,7 +3336,8 @@ a passing condition (`not-transient`: 57014, 25006, a protocol error) is still
 not retried and keeps its answer, but now logs the line too. So does a COMMIT
 the server refused with a severity-ERROR reply, which rolled back
 (`not-transient`). A duplicate, whose share or header is already recorded with
-its block, logs nothing. Three ends before the append exists log it too,
+its block, logs nothing, nor does an enqueue's candidate or deferred-share
+identity conflict, which means the block's outbox row already exists. Three ends before the append exists log it too,
 without `attempts` or `path`:
 
 - `aborted` (#892): the submission was dropped before its append's task was
@@ -3353,13 +3354,16 @@ without `attempts` or `path`:
 - `refused`: the submit check refuses a block on the current tip
   `stale-job` because its job's CTV fee fails the current relay floor, or,
   with capture off (`PRISM_CAPTURE_OVERPAY_CEILING_BPS=0`), because its
-  payout revision moved or it was found on block-only work, as before #478.
+  payout revision moved or it was found on block-only work, as before #478;
+  or it refuses it for any other reason before its append exists (a share
+  lease that no longer proves the job, say).
 
 A candidate that could not be built at all ends `rebuild-failed` the same way.
 A block-bearing proof whose parent is no longer the observed tip, or that was
-admitted on a share lease (the published tip diverged), is none of these. One
-dropped before its submit checks have compared it with the tip still counts
-`aborted`: the guard errs toward a count.
+admitted on a share lease (the published tip diverged), is none of these. The
+guard errs toward a count: one dropped before its submit checks have compared
+it with the tip still counts `aborted`, and one refused while a poll or a
+publication holds the tip's lock, for microseconds, is counted too.
 A block whose outcome is unknown (its COMMIT may have been sent) is followed,
 not counted, and a block recorded and then orphaned or refused by the node is
 none of these.
