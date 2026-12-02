@@ -789,7 +789,7 @@ async fn a_raw_row_that_fails_its_digest_stops_the_conversion_untouched() -> Res
         let message = format!("{error:#}");
         ensure!(
             message.contains(&landed[1].block_hash)
-                && message.contains("does not match its digest"),
+                && message.contains("failed its check against its digest"),
             "{message}"
         );
         ensure!(
