@@ -27,9 +27,10 @@ const LEASE: i64 = 120;
 const ATTEMPT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(90);
 const _: () = assert!(ATTEMPT_DEADLINE.as_secs() < LEASE as u64);
 
-/// Every setting a pass reads, for the start-up validation that `run` and
-/// `check-config` share and for `broadcast-ctv` (#881). A pass reads each one
-/// where it needs it, through the same loaders.
+/// The numeric settings a pass reads (scan budget, limit, sponsor fee), for
+/// the start-up validation that `run` and `check-config` share and for
+/// `broadcast-ctv` (#881). A pass reads each one where it needs it, through
+/// the same loaders. `PRISM_CTV_BROADCASTER_WALLET` is not judged here.
 pub(crate) fn validate_pass_settings() -> Result<()> {
     spend_scan_blocks_from_env()?;
     pass_limit_from_env()?;
