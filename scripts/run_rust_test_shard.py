@@ -33,16 +33,38 @@ IGNORED = {
     COMPACT_SCALE: ["--test-threads=1"],
     ("qbit-prism-server", "test", "issued_job_dependency"): ["--test-threads=2"],
 }
-# Typical seconds per target, build included, from the PostgreSQL shard logs
-# of 2026-10-01 (#647). Round-robin put the first three on one shard, which
-# then ran into the job's cap. Every other target averages about 20 s.
+# Typical seconds per target, build included, from the four PostgreSQL shard
+# logs of #950's run of 2026-12-02 (seconds from one `cargo test` line to the
+# next; compact_runtime_scale's two commands together); every target of 60 s
+# and over is listed. The 2026-10-01 figures (#647) listed five targets and
+# priced the rest at 20 s; adding one target (audit_body_compression)
+# reshuffled those 20 s targets and left one shard at 44 minutes against the
+# job's 45-minute cap. The targets under 60 s average about 15 s.
 # Re-measure from the job summary's per-command table when shards drift.
 DURATION_SECONDS = {
-    ("qbit-prism-server", "test", "live_regtest"): 700,
-    ("qbit-prism-server", "lib", "qbit_prism_server"): 330,
-    ("qbit-prism-server", "test", "candidate_storm_restart"): 270,
-    COMPACT_SCALE: 240,
-    ("qbit-prism-server", "test", "ledger_postgres"): 210,
+    ("qbit-prism-server", "test", "live_regtest"): 800,
+    ("qbit-prism-server", "test", "ledger_postgres"): 710,
+    ("qbit-prism-server", "lib", "qbit_prism_server"): 660,
+    COMPACT_SCALE: 660,
+    ("qbit-prism-server", "test", "candidate_storm_restart"): 330,
+    ("qbit-prism-dual-sim", "lib", "qbit_prism_dual_sim"): 220,
+    ("qbit-prism-load", "bin", "qbit-prism-load"): 160,
+    ("qbit-prism-server", "test", "audit_body_normalization"): 160,
+    ("qbit-prism-server", "test", "api_2x"): 150,
+    ("qbit-prism-server", "test", "migration_rollback"): 140,
+    ("qbit-prism-dual-sim", "test", "scenarios"): 120,
+    ("qbit-prism-server", "bin", "qbit-prism-server"): 110,
+    ("qbit-prism-load", "test", "real_node"): 100,
+    ("qbit-prism-server", "test", "offer_lifecycle"): 100,
+    ("qbit-prism-load", "test", "load_smoke"): 80,
+    ("qbit-prism-server", "test", "import_audits_settlement_lock"): 80,
+    ("qbit-prism", "test", "parallel_builder"): 70,
+    ("qbit-prism-load", "test", "ctv_settlement"): 60,
+    ("qbit-prism-server", "bin", "qbit-prism-miner"): 60,
+    ("qbit-prism-server", "test", "compact_issued_repair"): 60,
+    ("qbit-prism-server", "test", "compact_runtime_e2e"): 60,
+    ("qbit-prism-server", "test", "dual_writer_sync"): 60,
+    ("qbit-prism-server", "test", "share_archive"): 60,
 }
 DEFAULT_DURATION_SECONDS = 20
 

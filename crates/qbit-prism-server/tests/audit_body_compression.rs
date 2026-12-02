@@ -1823,10 +1823,12 @@ async fn a_compress_batch_that_skipped_a_damaged_row_fails_at_its_limit() -> Res
     fixture.close(result).await
 }
 
-/// A stop while only rows the conversion has nothing to do with remain (a
-/// raw table for `decompress`, a converted one for `compress`) ends the run
-/// as `stopped`, never `complete`: the walk reads the stop before every page
-/// of row headers, not only before a row it converts.
+/// A stop that is already set when a conversion starts over rows it has
+/// nothing to do with (a raw table for `decompress`, a converted one for
+/// `compress`) ends the run as `stopped`, never `complete`: the walk reads
+/// the stop before its first page of row headers, not only before a row it
+/// converts. A stop that arrives once a batch is done ends the run at its
+/// limit, as the batch limit alone would have.
 #[tokio::test]
 async fn a_stop_ends_a_walk_over_rows_the_conversion_passes_over() -> Result<()> {
     let Some(fixture) = Fixture::open().await? else {
@@ -1853,10 +1855,31 @@ async fn a_stop_ends_a_walk_over_rows_the_conversion_passes_over() -> Result<()>
             "a stopped decompress succeeded: {summary}"
         );
 
+        // A stop sent as the one-row batch's row is reported: the batch is
+        // done, so the run ends at its limit and does not fail.
+        let (signal, signalled) = tokio::sync::watch::channel(false);
+        let mut options = conversion(audit_body::AuditBodyCodec::Zstd);
+        options.max_rows = Some(1);
+        options.stop = Some(signalled);
+        let summary = audit_bodies::convert(ledger, &options, |line| {
+            if line.get("to").is_some() {
+                signal.send_replace(true);
+            }
+        })
+        .await?;
+        ensure!(
+            *signal.borrow() && summary["outcome"] == "limit" && summary["converted"] == 1,
+            "{summary}"
+        );
+        ensure!(
+            audit_bodies::convert_refusal(&summary).is_none(),
+            "a compress batch stopped after its last row failed: {summary}"
+        );
+
         // compress over envelopes only.
         let (summary, _) = convert(ledger, &conversion(audit_body::AuditBodyCodec::Zstd)).await?;
         ensure!(
-            summary["outcome"] == "complete" && summary["converted"] == 3,
+            summary["outcome"] == "complete" && summary["converted"] == 2,
             "{summary}"
         );
         let mut options = conversion(audit_body::AuditBodyCodec::Zstd);
