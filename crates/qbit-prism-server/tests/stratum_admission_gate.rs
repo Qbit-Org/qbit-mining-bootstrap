@@ -513,3 +513,346 @@ async fn shutdown_stops_a_listener_that_was_never_admitted() {
     assert!(refused(&connect(gate.addr).await));
     gate.stop().await;
 }
+
+/// Set, to the test's name, in the child process an out-of-descriptor test
+/// runs itself as.
+#[cfg(target_os = "linux")]
+const DESCRIPTOR_CHILD: &str = "PRISM_TEST_ADMISSION_GATE_DESCRIPTOR_CHILD";
+#[cfg(target_os = "linux")]
+const DESCRIPTOR_CHILD_DONE: &str = "gated listener descriptor scenario passed";
+
+/// The rate-limited line about a failed bind of a Stratum address (#916).
+#[cfg(target_os = "linux")]
+const NOT_BOUND: &str = "Stratum address could not be bound";
+/// The line after a warned run of failed binds: a bind succeeded.
+#[cfg(target_os = "linux")]
+const BOUND_AGAIN: &str = "Stratum address bound again";
+/// An admitted listener whose address is not bound says so once.
+#[cfg(target_os = "linux")]
+const CANNOT_LISTEN: &str = "Stratum listener cannot listen yet";
+
+/// Run `scenario` in a child process, this test binary run again for `test`
+/// alone: the scenario lowers its process's descriptor limit, which would
+/// fail every test running beside it. The child is waited for with a
+/// deadline, so a hung child fails the test with what it printed.
+#[cfg(target_os = "linux")]
+fn in_child<F: std::future::Future<Output = ()>>(test: &str, scenario: impl FnOnce() -> F) {
+    if std::env::var_os(DESCRIPTOR_CHILD).is_some_and(|name| name == test) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(scenario());
+        println!("{DESCRIPTOR_CHILD_DONE}");
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(DESCRIPTOR_CHILD, test)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(child.wait_with_output()));
+    let output = match receiver.recv_timeout(Duration::from_secs(120)) {
+        Ok(output) => output.unwrap(),
+        Err(_) => {
+            // SAFETY: kill(2) on the child's own PID, which it still holds:
+            // its waiter has not reaped it.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            let output = receiver.recv().unwrap().unwrap();
+            panic!(
+                "the child hung and was killed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains(DESCRIPTOR_CHILD_DONE),
+        "the child failed ({}):\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The child's log, as JSON lines kept in memory: a process with no
+/// descriptor to spare cannot rely on writing anywhere else. Printed to
+/// stderr, which the parent shows, if the child fails.
+#[cfg(target_os = "linux")]
+struct ChildLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+#[cfg(target_os = "linux")]
+struct ChildLogSink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+#[cfg(target_os = "linux")]
+impl io::Write for ChildLogSink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ChildLog {
+    fn install() -> Self {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = log.clone();
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .json()
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(move || ChildLogSink(sink.clone()))
+                .finish(),
+        )
+        .unwrap();
+        Self(log)
+    }
+
+    /// Every line whose message starts with `message`; every line for "".
+    fn lines(&self, message: &str) -> Vec<Value> {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|line| {
+                line["fields"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with(message))
+            })
+            .collect()
+    }
+
+    /// The first line starting with `message`, within five seconds, while
+    /// the listener still runs.
+    async fn first(&self, gate: &mut Gate, message: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(line) = self.lines(message).into_iter().next() {
+                return line;
+            }
+            running(gate).await;
+            assert!(Instant::now() < deadline, "no line {message:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn errors(&self) -> Vec<Value> {
+        self.lines("")
+            .into_iter()
+            .filter(|line| line["level"] == "ERROR")
+            .collect()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ChildLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let log = self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            eprintln!("the child's log:\n{}", String::from_utf8_lossy(&log));
+        }
+    }
+}
+
+/// Fails the test, with the listener's error, if the gated listener ended.
+#[cfg(target_os = "linux")]
+async fn running(gate: &mut Gate) {
+    if gate.task.is_finished() {
+        let ended = (&mut gate.task).await;
+        panic!("the gated listener ended: {ended:?}");
+    }
+}
+
+/// Lower this process's soft descriptor limit to 0: from here every new
+/// descriptor fails with `EMFILE`, while those already open still work. The
+/// hard limit is kept, so [`feed_descriptors`] can raise it back; the limit
+/// to restore is returned.
+#[cfg(target_os = "linux")]
+fn starve_descriptors() -> libc::rlimit {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls read or write only the rlimit passed by reference.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+        let starved = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: limit.rlim_max,
+        };
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &starved), 0);
+    }
+    assert_eq!(
+        tokio::net::TcpSocket::new_v4().unwrap_err().raw_os_error(),
+        Some(libc::EMFILE),
+        "a socket was created under a zero descriptor limit"
+    );
+    limit
+}
+
+/// Restore the descriptor limit [`starve_descriptors`] returned.
+#[cfg(target_os = "linux")]
+fn feed_descriptors(limit: libc::rlimit) {
+    // SAFETY: setrlimit reads only the rlimit passed by reference.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+}
+
+/// The failed binds the lines starting with `NOT_BOUND` and `BOUND_AGAIN`
+/// report: each counts the failures since the line before, so they add up.
+#[cfg(target_os = "linux")]
+fn failed_binds(log: &ChildLog) -> u64 {
+    [NOT_BOUND, BOUND_AGAIN]
+        .into_iter()
+        .flat_map(|message| log.lines(message))
+        .map(|line| line["fields"]["failed_binds"].as_u64().unwrap())
+        .sum()
+}
+
+/// #916: a withdrawal closes the listener and binds its address again to
+/// hold it, which takes a new descriptor. Out of descriptors (`EMFILE`),
+/// that bind used to end the listener, abort its sessions without a drain
+/// and stop the frontend. Now the address is left unheld, still refusing
+/// connections, the listener keeps its sessions, and the bind is tried again
+/// after each pause until one succeeds; an admission then listens as before.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_withdrawal_that_cannot_hold_its_address_for_want_of_a_descriptor_keeps_the_listener_and_holds_it_later(
+) {
+    in_child(
+        "a_withdrawal_that_cannot_hold_its_address_for_want_of_a_descriptor_keeps_the_listener_and_holds_it_later",
+        || async {
+            let log = ChildLog::install();
+            let mut gate = Gate::start(Duration::from_secs(15)).await;
+            gate.admit(true);
+            let mut session = subscribed(&gate).await;
+
+            let limit = starve_descriptors();
+            let starved_at = Instant::now();
+            gate.admit(false);
+            let warning = log.first(&mut gate, NOT_BOUND).await;
+            assert_eq!(warning["level"], "WARN", "{warning}");
+            assert_eq!(warning["fields"]["kind"], "EMFILE", "{warning}");
+            assert_eq!(warning["fields"]["bind"], "hold", "{warning}");
+            // Ridden out: still running, its session still served, the
+            // listener read as closed.
+            tokio::time::sleep(qbit_prism_server::listen::ACCEPT_RETRY_PAUSE * 4).await;
+            running(&mut gate).await;
+            let health = exchange(
+                &mut session,
+                json!({"id":2,"method":"mining.get_health","params":[]}),
+            )
+            .await;
+            assert!(health["error"].is_null(), "{health}");
+            assert_eq!(
+                gate.accepting_gauge(),
+                "qbit_prism_stratum_listener_accepting{listener=\"default\"} 0"
+            );
+            assert!(
+                log.lines(BOUND_AGAIN).is_empty(),
+                "a bind succeeded with no descriptor free"
+            );
+
+            let window = starved_at.elapsed();
+            feed_descriptors(limit);
+            let recovered = log.first(&mut gate, BOUND_AGAIN).await;
+            assert_eq!(recovered["level"], "INFO", "{recovered}");
+            // Every retry waits out the pause, so the failures cannot
+            // outnumber the pauses that fit in the window; at least one
+            // retry failed after the first bind.
+            let failures = failed_binds(&log);
+            let pause = qbit_prism_server::listen::ACCEPT_RETRY_PAUSE;
+            let pauses = (window.as_millis() / pause.as_millis()) as u64;
+            assert!(
+                (2..=pauses + 1).contains(&failures),
+                "{failures} failed binds in {window:?}"
+            );
+
+            gate.admit(true);
+            drop(connected(gate.addr).await);
+            assert_eq!(
+                gate.accepting_gauge(),
+                "qbit_prism_stratum_listener_accepting{listener=\"default\"} 1"
+            );
+            let health = exchange(
+                &mut session,
+                json!({"id":3,"method":"mining.get_health","params":[]}),
+            )
+            .await;
+            assert!(health["error"].is_null(), "{health}");
+            assert_eq!(log.errors(), Vec::<Value>::new());
+            gate.stop().await;
+        },
+    );
+}
+
+/// #916 at the next admission: an address left unheld must be bound before
+/// it can listen, which takes a descriptor too. Out of descriptors, that
+/// bind used to stop the frontend as well. Now the listener stays closed,
+/// read as closed and refusing connections, while the bind is tried again
+/// after each pause; it listens once a descriptor is free, and the next
+/// withdrawal holds the address as usual.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_readmission_that_cannot_bind_its_address_waits_and_listens_once_a_descriptor_frees() {
+    in_child(
+        "a_readmission_that_cannot_bind_its_address_waits_and_listens_once_a_descriptor_frees",
+        || async {
+            let log = ChildLog::install();
+            let mut gate = Gate::start(Duration::from_secs(15)).await;
+            gate.admit(true);
+            let mut session = subscribed(&gate).await;
+            // Made while descriptors are free: its connect needs none.
+            let probe = tokio::net::TcpSocket::new_v4().unwrap();
+
+            let limit = starve_descriptors();
+            gate.admit(false);
+            log.first(&mut gate, NOT_BOUND).await;
+            gate.admit(true);
+            let waiting = log.first(&mut gate, CANNOT_LISTEN).await;
+            assert_eq!(waiting["level"], "WARN", "{waiting}");
+            tokio::time::sleep(qbit_prism_server::listen::ACCEPT_RETRY_PAUSE * 4).await;
+            running(&mut gate).await;
+            assert_eq!(
+                gate.accepting_gauge(),
+                "qbit_prism_stratum_listener_accepting{listener=\"default\"} 0"
+            );
+            let refused_probe = timeout(Duration::from_secs(2), probe.connect(gate.addr))
+                .await
+                .expect("a connect to the unbound address neither completed nor was refused");
+            assert!(refused(&refused_probe), "{refused_probe:?}");
+            let health = exchange(
+                &mut session,
+                json!({"id":2,"method":"mining.get_health","params":[]}),
+            )
+            .await;
+            assert!(health["error"].is_null(), "{health}");
+            assert_eq!(log.lines(CANNOT_LISTEN).len(), 1, "said more than once");
+
+            feed_descriptors(limit);
+            drop(connected(gate.addr).await);
+            assert_eq!(
+                gate.accepting_gauge(),
+                "qbit_prism_stratum_listener_accepting{listener=\"default\"} 1"
+            );
+            log.first(&mut gate, BOUND_AGAIN).await;
+
+            // The listener bound at the admission is held at the next
+            // withdrawal and listens at the next admission, as any other.
+            gate.admit(false);
+            refusing(gate.addr).await;
+            gate.admit(true);
+            drop(connected(gate.addr).await);
+            assert_eq!(log.errors(), Vec::<Value>::new());
+            gate.stop().await;
+        },
+    );
+}

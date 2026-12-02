@@ -247,6 +247,54 @@ Before this setting the native listeners used mio's fixed backlog of 128; the
 2.x.x runtime read the same name with a default of 1024. The operator and
 public HTTP listeners use a fixed backlog of 1024.
 
+## Stratum listeners out of file descriptors
+
+Every descriptor a frontend process holds counts against its `nofile` limit:
+each Stratum session (at most `PRISM_STRATUM_MAX_CONNECTIONS`, shared by the
+primary and high-difficulty listeners), one socket per Stratum listener,
+listening or holding its address, the readiness endpoint and the operator API
+with their connections (health checks, scrapes), the ledger connections
+(`PRISM_DATABASE_MAX_CONNECTIONS` and a handful beside it), the node RPC
+connections, and about ten for the runtime. Compose gives each frontend
+`nofile` soft `PRISM_COORDINATOR_NOFILE_SOFT` (default 65536) and hard
+`PRISM_COORDINATOR_NOFILE_HARD` (default 524288). `grep 'open files'
+/proc/<pid>/limits` shows the running process's limit, and
+`qbit_prism_process_open_fds` its use; that gauge reads -1 when it cannot
+count, as it cannot with no descriptor left.
+
+Out of descriptors (`EMFILE`, `ENFILE`) or kernel memory (`ENOBUFS`,
+`ENOMEM`), a Stratum listener keeps its sessions and the frontend keeps
+running:
+
+- An accept that fails is tried again after 100 ms (#901, 3.1.2): the WARN
+  `Stratum listener accept failed: the listener keeps its sessions and
+  accepts again`, at most once per 10 s per listener, then the INFO `Stratum
+  listener accepting again after failed accepts`.
+- In dual-writer mode a listener that closes at a withdrawal binds its
+  address again to hold it, and one that opens at an admission first binds an
+  address it does not hold; each bind takes a descriptor. Since 3.1.3 (#916)
+  a bind that fails so leaves the address unbound, refusing connections as a
+  held one does, and is tried again every 100 ms: the WARN `Stratum address
+  could not be bound for want of descriptors or kernel memory`, at most once
+  per 10 s per listener, whose `bind` field is `hold` (withdrawn) or `listen`
+  (admitted) and whose `failed_binds` counts the failures since the previous
+  such line, then the INFO `Stratum address bound again after failed binds`.
+  A frontend that admits miners while its address is not bound logs `Stratum
+  listener cannot listen yet` once per admission, and
+  `qbit_prism_stratum_listener_accepting` reads 0 while
+  `qbit_prism_admission_admitting` reads 1. Before 3.1.3 such a bind stopped
+  the frontend and aborted the listener's sessions without a drain.
+- Any other bind error still stops the frontend, for example `EADDRINUSE`
+  when another process listens on the Stratum port; the error names `hold
+  the … Stratum address` or `listen on the … Stratum address`.
+
+A condition that never clears therefore no longer restarts the frontend.
+When these lines name `EMFILE`, compare `qbit_prism_process_open_fds` with
+the limit: raise `PRISM_COORDINATOR_NOFILE_SOFT` if steady use is near it,
+and restart the frontend to clear a leak. With no descriptor left the
+operator API cannot accept a scrape either, so the frontend's `/metrics`
+reads as down (`PrismMetricsEndpointDown`).
+
 ## Block submission kill switch
 
 `PRISM_BLOCK_SUBMIT_ENABLED` (boolean, default `1`) exists for rehearsals
