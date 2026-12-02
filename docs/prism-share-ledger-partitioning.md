@@ -410,16 +410,16 @@ also names every pool block whose solver is NULL and whose solving share
 the partition holds, by the dashboards' own suffix lookup, and refuses
 the partition until it is stored. `share-archive seal` stores it first,
 with migration 016's own attribution statement, at most 128 blocks per
-statement and each statement its own transaction, idempotent on
-`solver_share_id IS NULL`. Seal is the step for it: it is the step that
+statement, idempotent on `solver_share_id IS NULL`. Seal is the step for it: it is the step that
 stores what must outlive the partition's rows (the audit bytes), it runs
 while those rows are online, it is idempotent and safe to repeat, and it
 keeps `plan` an exact prediction of `detach`, which writes nothing but
-the DDL and the catalog. Beside a serving frontend each statement holds a
-`FOR NO KEY UPDATE` lock on the blocks it attributes until it commits;
-only a writer of one of those rows (the reconciler's or a settlement's
-`FOR UPDATE` read, a confirmation, a deactivation) waits, for one
-statement.
+the DDL and the catalog. Beside a serving frontend each batch is one
+short transaction that first locks its rows (`FOR NO KEY UPDATE`) in the
+reorg reconciler's own order, `block_height` then `block_hash`, so it
+cannot deadlock with a reconciler pass; only a writer of one of those
+rows (the reconciler's or a settlement's `FOR UPDATE` read, a
+confirmation, a deactivation) waits for it.
 
 **Open follow-ups.**
 
@@ -430,6 +430,14 @@ statement.
   it changes the confirmation's transaction, the landing and credit code
   that the release has already run in production, and the seal covers
   every block before its partition can leave.
+- *A peer's block row that arrives after its solving share's partition
+  left* (dual writer, not new here). The sync's shares and blocks streams
+  have separate cursors, so a node can hold the peer's credited deferred
+  share before the peer's block row, whose columns are NULL. The solver
+  check starts from this node's own block rows and does not see it, the
+  partition can leave, and the row that arrives later finds no share and
+  keeps NULL columns. It needs a retention gate on the blocks stream's
+  cursor, as the safe peer mark gates the shares stream.
 - *A credited share whose block is inactive for good.* It stays pinned:
   nothing on this node proves that the block will never return. The
   recommended rule: release it once the active chain has buried the

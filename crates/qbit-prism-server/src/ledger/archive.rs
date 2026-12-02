@@ -1830,32 +1830,53 @@ pub async fn seal(ledger: &Ledger, partition_name: &str) -> Result<Value> {
 /// block's columns as the peer had them and never updates the row, so each
 /// node stores its own.
 ///
-/// Beside a serving frontend: each statement is its own transaction on a
-/// pooled connection, under the pool's statement timeout. It takes a row
-/// lock (`FOR NO KEY UPDATE`) on the blocks it attributes, at most a batch
-/// and only those with NULL columns, until that statement commits. Only a
-/// writer of one of those rows waits for it (the reconciler's and a
-/// settlement's `FOR UPDATE` reads, a confirmation or a deactivation), for
-/// one statement's probes; it waits in turn for such a writer's
-/// transaction. The update changes no chain state, so the carry-forward
-/// trigger does nothing, and a confirmed block already has its publication
-/// ordinal. The `WHERE solver_share_id IS NULL` keeps it idempotent.
+/// Beside a serving frontend: each batch is its own short transaction on a
+/// pooled connection, under the pool's statement timeout. It first locks
+/// the batch's rows (`FOR NO KEY UPDATE`, at most a batch and only blocks
+/// with NULL columns) in the reorg reconciler's own order, `block_height`
+/// then `block_hash`, and then runs the statement, which updates those same
+/// rows. A settlement or an orphan disposition locks one block row, and the
+/// reconciler locks the blocks it observes (every immature one, on a
+/// frontend's pass) in that same order before it changes or matures any of
+/// them, so neither can deadlock with a batch, as the statement alone,
+/// locking in `block_hash` order, could. A writer of one of those rows (the reconciler's or
+/// a settlement's `FOR UPDATE` read, a confirmation or a deactivation)
+/// waits for the batch to commit, and the batch waits in turn for such a
+/// writer's transaction. The update changes no chain state, so the
+/// carry-forward trigger does nothing, and a confirmed block already has
+/// its publication ordinal. The `WHERE solver_share_id IS NULL` keeps it
+/// idempotent.
 pub async fn attribute_block_solvers(ledger: &Ledger) -> Result<i64> {
     use super::migration::block_solvers::{BATCH, BLOCKS};
-    let mut connection = ledger.acquire().await?;
     let mut after = String::new();
     let mut attributed = 0i64;
     loop {
+        let mut tx = ledger.begin().await?;
+        // The rows BATCH's own batch selects, locked in the reconciler's order.
+        sqlx::query(
+            "SELECT 1 FROM qbit_pool_blocks WHERE block_hash IN (\
+               SELECT block_hash FROM qbit_pool_blocks WHERE solver_share_id IS NULL AND block_hash>$1 \
+               ORDER BY block_hash LIMIT $2) \
+             ORDER BY block_height,block_hash FOR NO KEY UPDATE",
+        )
+        .bind(&after)
+        .bind(BLOCKS)
+        .execute(&mut *tx)
+        .await
+        .with_context(|| {
+            format!("locking the pool blocks without a solver after block_hash {after:?}")
+        })?;
         let (last, solved): (Option<String>, i64) = sqlx::query_as(BATCH)
             .bind(&after)
             .bind(BLOCKS)
-            .fetch_one(&mut *connection)
+            .fetch_one(&mut *tx)
             .await
             .with_context(|| {
                 format!(
                     "storing the solvers of pool blocks without one, after block_hash {after:?}"
                 )
             })?;
+        tx.commit().await?;
         let Some(last) = last else { break };
         attributed += solved;
         after = last;
