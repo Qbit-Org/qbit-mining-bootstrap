@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the generated native rules (revision-work, payout-revision listener, append-slot queue and held block submission), migration tables and a review-only qbit-tools patch from the frozen snapshot."""
+"""Render the generated native rules (revision-work, payout-revision listener, append-slot queue and held block submission), the scrape carry of every rule quiet on no data (#909), migration tables and a review-only qbit-tools patch from the frozen snapshot."""
 
 import argparse
 import difflib
@@ -267,6 +267,7 @@ def native_rules():
     listener["basis"] = listener["description"] = listener_basis()
     admission_wait_rule(spec)
     submission_held_rule(spec)
+    scrape_carry_rules(spec)
     return spec
 
 
@@ -450,6 +451,133 @@ def submission_held_rule(spec):
         "it to 1, restart the frontend, and confirm check-config prints no block submission WARNING. #666, #664.")
 
 
+# #909: a failed scrape writes up=0 and staleness markers for every other
+# series of its target, so until the next successful scrape an instant
+# selector has no sample for that frontend. In Grafana 11.5 (qbit-tools'
+# image) an evaluation in that gap is NoData when the frontend is the rule's
+# only series, as a single frontend, a miner-gated rule on a pair whose
+# backup has no miners and a cluster-wide sum always are, and
+# alertingNoDataErrorExecution applies NoData to every state of the rule:
+# with noDataState OK a pending dwell restarts and a firing alert resolves.
+# So no rule quiet on no data reads a qbit-prism target series at an
+# instant. These rules read each over one standard evaluation interval, as
+# #907's append-slot gate does: a gauge as its last sample, and up as a
+# successful scrape, since a failed scrape writes up=0 rather than a
+# staleness marker. A reading the frontend publishes, a cleared condition, a
+# stale or unpublished snapshot or an unavailable collector, is the last
+# sample and counts at the next evaluation. They do not bridge to
+# PrismMetricsEndpointDown as PrismPayoutRevisionListenerDown (#869) and
+# PrismBlockSubmissionHeld (#903) do: a reading whose freshness cannot be
+# read counts for one evaluation interval at most.
+SCRAPE_CARRIED_TITLES = (
+    # The 22 snapshot-gated rules #909 names.
+    "PRISM Connected Clients", "PrismShareAckP99High", "PrismLandingAckP99Slow", "PrismLandingAckP99High",
+    "PrismPoolResubmissionRejectRatioHigh", "PrismTimeToUsableWorkHigh", "PrismCurrentWorkGapHigh",
+    "PrismSemanticWorkCoverageLoss", "PrismSemanticWorkCoverageLossCritical", "PrismWorkRefreshStalledCritical",
+    "PrismWorkMetricsUnavailable", "PrismBlockCandidateBacklog", "PrismBlockCandidateBacklogCritical",
+    "PrismBlockCandidateOldestPending", "PrismBlockCandidateOldestPendingCritical", "PrismBlockCandidateStuck",
+    "PrismBlockCandidateLandingFailed", "PrismBlockCandidateLandingFailedCritical",
+    "PrismBlockOfferStandbyUnconfirmed", "PrismDatabaseAdvisoryLockWaitHigh",
+    "PrismDatabaseAdvisoryLockFailuresCritical", "PrismResidentMemoryHigh",
+    # The other rules quiet on no data that read a frontend's series at an instant.
+    "PrismDatabaseUnavailable", "PrismDatabasePoolWaitHigh", "PrismRuntimeLagHigh",
+    "PrismAcceptedRevisionWorkPendingCritical", "PrismAcceptedBlockUnlanded",
+)
+# Each carried rule's texts end with this note, so a regeneration replaces it.
+SCRAPE_CARRY_NOTE = "One failed scrape (#909):"
+# A selector without a range; PRISM_JOB keeps it to the coordinator's scrape
+# job, not the public-read one.
+INSTANT_SELECTOR = re.compile(r"\b([A-Za-z_:][A-Za-z0-9_:]*)\{([^{}]*)\}(?!\[)")
+PRISM_JOB = re.compile(r'(?:^|,)job="qbit-prism"(?:,|$)')
+# What scrape_carried writes, read back so the window follows the constant.
+CARRIED_SELECTOR = re.compile(r"(last_over_time|max_over_time)\((([A-Za-z_:][A-Za-z0-9_:]*)\{([^{}]*)\})\[[0-9a-z]+\]\)")
+
+
+def scrape_carry_window():
+    """#909: the carry, one standard evaluation interval."""
+    return promql_duration(STANDARD_EVALUATION_MINUTES * 60)
+
+
+def instant_target_selectors(expr):
+    """The qbit-prism target selectors in expr that a failed scrape leaves without a sample."""
+    return [match for match in INSTANT_SELECTOR.finditer(expr) if PRISM_JOB.search(match.group(2))]
+
+
+def scrape_uncarried(expr, keep=frozenset()):
+    """expr without the carry scrape_carried writes, except on the metrics named in keep."""
+    def unwrap(match):
+        function, selector, name, labels = match.groups()
+        if name in keep or not PRISM_JOB.search(labels) or (function == "max_over_time") != (name == "up"):
+            return match.group(0)
+        return selector
+    return CARRIED_SELECTOR.sub(unwrap, expr)
+
+
+def scrape_carried(expr):
+    """#909: expr reading every qbit-prism target series over the carry: a gauge's last sample, up as a successful scrape."""
+    expr = scrape_uncarried(expr)
+    if "last_over_time(" in expr or "max_over_time(up{" in expr:
+        raise SystemExit(f"{expr!r} carries a series itself, so scrape_carried cannot tell its window from the carry (#909)")
+    window, pieces, end = scrape_carry_window(), [], 0
+    for match in instant_target_selectors(expr):
+        selector = match.group(0)
+        if match.group(1) == "up":
+            # Only a test for a successful scrape or a count of targets
+            # reads max_over_time(up) as it reads up.
+            if not (expr.startswith(" == 1)", match.end()) or expr.endswith("count(", 0, match.start())):
+                raise SystemExit(f"up in {expr!r} is neither tested == 1 nor counted, so the carry cannot read it (#909)")
+            carried = f"max_over_time({selector}[{window}])"
+        else:
+            carried = f"last_over_time({selector}[{window}])"
+        pieces += [expr[end:match.start()], carried]
+        end = match.end()
+    return "".join(pieces) + expr[end:]
+
+
+def scrape_carry_note(reads_up):
+    """The sentence each carried rule's texts end with (#909)."""
+    seconds = STANDARD_EVALUATION_MINUTES * 60
+    span = spoken_duration(seconds)
+    # A scrape interval of the window is left for the next successful
+    # scrape's timeout and ingestion.
+    in_a_row = (seconds - SCRAPE_SECONDS) // SCRAPE_SECONDS - 1
+    if in_a_row < 1:
+        raise SystemExit(f"a {span} carry does not ride over a failed {SCRAPE_SECONDS}-second scrape (#909)")
+    up = ", and up as a successful scrape in it" if reads_up else ""
+    return (f"{SCRAPE_CARRY_NOTE} each series this rule reads from a frontend counts as its last sample in the last "
+            f"{span}{up}, so a failed scrape, or up to {in_a_row} in a row at {SCRAPE_SECONDS}-second scrapes, "
+            "neither restarts the dwell nor resolves a firing alert where the frontend is the rule's only series; a "
+            "reading the frontend publishes, a cleared one included, counts at the next evaluation. A frontend not "
+            f"scraped for {span} drops out of this rule and {ENDPOINT_TITLE} reports it once its "
+            f"{endpoint_dwell_minutes()}-minute dwell ends, so an alert that resolves then has not seen its "
+            "condition clear.")
+
+
+def scrape_carry_rules(spec):
+    """#909: carry every series the SCRAPE_CARRIED_TITLES rules read from a frontend, and say so in their texts."""
+    rules = [rule for rule in spec["rules"] if rule["title"] in SCRAPE_CARRIED_TITLES]
+    if len(rules) != len(set(SCRAPE_CARRIED_TITLES)):
+        raise SystemExit("SCRAPE_CARRIED_TITLES names a rule docs/prism-native-alert-rules.json does not have (#909)")
+    for rule in rules:
+        if rule["no_data_state"] != "OK":
+            raise SystemExit(f"{rule['title']} answers no data with {rule['no_data_state']}: the carry is for rules "
+                             "quiet on no data (#909)")
+        rule["expr"] = scrape_carried(rule["expr"])
+        note = scrape_carry_note("max_over_time(up{" in rule["expr"])
+        for key in ("basis", "description"):
+            rule[key] = rule[key].split(" " + SCRAPE_CARRY_NOTE, 1)[0] + " " + note
+
+
+def check_scrape_carry(spec):
+    """#909: no rule quiet on no data reads a qbit-prism target series at an instant."""
+    for rule in spec["rules"]:
+        found = instant_target_selectors(rule["expr"]) if rule["no_data_state"] == "OK" else []
+        if found:
+            raise SystemExit(f"{rule['title']} reads {found[0].group(0)} at an instant and is quiet on no data: a "
+                             "failed scrape leaves it without a sample, which restarts its dwell or resolves it where "
+                             "the frontend is its only series; add it to SCRAPE_CARRIED_TITLES (#909)")
+
+
 # How the operator docs state the window; checked against MINER_WINDOW_MINUTES.
 WINDOW_PROSE = [r"authorized\s+miner\s+in\s+the\s+last\s+(\d+)\s+minutes",
                 r"whole\s+(\d+)-minute\s+miner\s+window",
@@ -497,6 +625,10 @@ HELD_LONGER_PROSE = [r"carried\s+(\d+)\s+minutes(?:\s+(\d+)\s+seconds)?\s+longer
 BOUND_PROSE = [r"add\s+up\s+to\s+at\s+most\s+(\d+)\s+seconds"]
 TIMEOUT_PROSE = [r"\((\d+)\s+seconds\s+by\s+Prometheus's\s+default\)"]
 DEPLOYED_PROSE = [r"default\)\s+takes\s+(\d+)\s+seconds"]
+# How the alert migration states the scrape carry (#909).
+CARRY_SECTION = {"docs/prism-alert-migration.md": "## Truthful signals and threshold qualification\n"}
+SCRAPE_CARRY_PROSE = [r"last\s+sample\s+in\s+the\s+last\s+(\d+)\s+minutes?",
+                      r"not\s+scraped\s+for\s+(\d+)\s+minutes?\s+drops"]
 
 
 def check_prose(patterns, expected, what, constant, docs=PROSE_DOCS, value=lambda match: int(match.group(1))):
@@ -561,6 +693,14 @@ def check_held_prose():
     check_prose(HELD_LONGER_PROSE, submission_held_carry_seconds(), f"{SUBMISSION_HELD_TITLE}'s added carry",
                 "submission_held_carry_seconds()", docs=HELD_RUNBOOK,
                 value=lambda match: int(match.group(1)) * 60 + int(match.group(2) or 0) + int(match.group(3)) * 60)
+
+
+def check_scrape_carry_prose():
+    """#909: the alert migration states the carry and when PrismMetricsEndpointDown takes a frontend over."""
+    check_prose(SCRAPE_CARRY_PROSE, STANDARD_EVALUATION_MINUTES, "the scrape carry", "STANDARD_EVALUATION_MINUTES",
+                docs=CARRY_SECTION)
+    check_prose(ENDPOINT_DWELL_PROSE, endpoint_dwell_minutes(), f"{ENDPOINT_TITLE}'s dwell",
+                f"{ENDPOINT_TITLE}'s for", docs=CARRY_SECTION)
 
 
 def postgres_rules():
@@ -745,7 +885,10 @@ def main():
     check_window_prose()
     check_listener_prose()
     check_held_prose()
-    update(ROOT / "docs/prism-native-alert-rules.json", json.dumps(native_rules(), indent=2) + "\n", args.check)
+    check_scrape_carry_prose()
+    native = native_rules()
+    check_scrape_carry(native)
+    update(ROOT / "docs/prism-native-alert-rules.json", json.dumps(native, indent=2) + "\n", args.check)
     update(ROOT / "docs/prism-postgres-alert-rules.json", json.dumps(postgres_rules(), indent=2) + "\n", args.check)
     doc = ROOT / "docs/prism-alert-migration.md"
     before, rest = doc.read_text().split(START)

@@ -263,6 +263,55 @@ class GeneratedArtifactCheckTests(unittest.TestCase):
             # surfaces as a deployment patch whose digest no longer matches.
             self.assertIn("AssertionError: deployment patch must be regenerated", result.stderr)
 
+    def test_a_rule_quiet_on_no_data_that_reads_a_frontend_at_an_instant_fails_the_check(self) -> None:
+        """#909: one failed scrape would restart its dwell where the frontend is its only series."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            clean = copy_inputs(root, ALERTS)
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+            path = root / "docs/prism-native-alert-rules.json"
+            spec = json.loads(path.read_text())
+            (rule,) = [rule for rule in spec["rules"] if rule["title"] == "PrismShareAppendFailures"]
+            self.assertEqual(rule["no_data_state"], "OK")
+            rule["expr"] += ' and on(job, instance, network) (up{job="qbit-prism",network="__NETWORK__"} == 1)'
+            path.write_text(json.dumps(spec, indent=2) + "\n")
+            result = run_check(root, ALERTS)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('PrismShareAppendFailures reads up{job="qbit-prism",network="__NETWORK__"} at an instant',
+                          result.stderr)
+            self.assertIn("add it to SCRAPE_CARRIED_TITLES (#909)", result.stderr)
+
+    def test_a_carried_rule_read_at_an_instant_is_carried_again(self) -> None:
+        """#909: the generator owns the carry, so a selector unwrapped by hand comes back carried."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            clean = copy_inputs(root, ALERTS)
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+            path = root / "docs/prism-native-alert-rules.json"
+            committed = path.read_text()
+            spec = json.loads(committed)
+            (rule,) = [rule for rule in spec["rules"] if rule["title"] == "PrismWorkRefreshStalledCritical"]
+            instant = 'qbit_prism_work_refresh_stalled_seconds{job="qbit-prism",network="__NETWORK__"}'
+            self.assertEqual(rule["expr"].count(f"last_over_time({instant}[1m])"), 1)
+            rule["expr"] = rule["expr"].replace(f"last_over_time({instant}[1m])", instant)
+            path.write_text(json.dumps(spec, indent=2) + "\n")
+            self.assertNotEqual(path.read_text(), committed)
+            result = run_check(root, ALERTS)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("stale generated artifact: docs/prism-native-alert-rules.json", result.stderr)
+            regenerate = subprocess.run([sys.executable, str(root / ALERTS)], cwd=root,
+                                        capture_output=True, text=True, check=False)
+            self.assertEqual(regenerate.returncode, 0, regenerate.stderr)
+            self.assertEqual(path.read_text(), committed)
+
+    def test_connected_clients_keeps_the_floor_and_text_qbit_tools_replaces(self) -> None:
+        """qbit-tools renders the vendored rule with its own floor in place of `) < bool 10) and on() (`
+        and of "below ten for three minutes", and refuses to render it without either."""
+        spec = json.loads((ROOT / "docs/prism-native-alert-rules.json").read_text())
+        (rule,) = [rule for rule in spec["rules"] if rule["title"] == "PRISM Connected Clients"]
+        self.assertEqual(rule["expr"].count(") < bool 10) and on() ("), 1)
+        self.assertIn("below ten for three minutes", rule["description"])
+
     def test_a_hand_edited_metric_inventory_fails_the_check(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
