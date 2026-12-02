@@ -7,16 +7,17 @@
 //! of its own whose statement timeout is lifted: a legacy body is hundreds of
 //! megabytes. Nothing here holds a snapshot across more than one page.
 //!
-//! **Telling the representations apart cheaply.** `pg_column_size` and
-//! `octet_length` both come from a value's header without reading it, and a
-//! value PostgreSQL stores compressed is smaller than its length. The first
-//! bytes of a value stored uncompressed cost one TOAST chunk, so those are
-//! read for the magic; the first bytes of a compressed one cost the whole
-//! value. An envelope is high-entropy and PostgreSQL keeps it as it is, so a
-//! compressed value is a raw body: `status` counts it as one unless `--exact`
-//! reads it, `compress` reads it whole anyway and classifies the bytes it
-//! read, and `decompress`, which must find every envelope before a rollback,
-//! always reads the first bytes of every value.
+//! **Classifying a value.** A value is raw or an envelope by its own first
+//! bytes, and by nothing else: PostgreSQL may compress either (an envelope of
+//! a repetitive body compresses well). Reading the first bytes of a value
+//! PostgreSQL stores uncompressed costs one TOAST chunk; of a compressed one,
+//! the whole stored value. A page therefore reads the first bytes of every
+//! value stored uncompressed or in at most [`CHEAP_HEAD_BYTES`], and of every
+//! value with `exact`; any other value is *unclassified*, never counted as
+//! either. `status` reports unclassified rows as such, `verify` reads them
+//! whole, `compress` reads them whole and classifies the bytes it read, and
+//! `decompress`, which must find every envelope before a rollback, reads the
+//! first bytes of every value.
 //!
 //! **Converting one row (EP-STATE, EP-ERRORS).** The row is read with its
 //! `xmin`; the body is checked against the row's `audit_bundle_sha256` and
@@ -28,15 +29,18 @@
 //! leaves every row either as it was or converted and verified, never torn,
 //! and a rerun skips what is done because it classifies each row by its own
 //! bytes: the conversion is its own progress record. A raw row whose bytes
-//! do not match its digest stops the run without being touched. Seal and
-//! import write only rows whose bytes are NULL and a conversion only rows
-//! whose bytes are not, so neither can overwrite the other.
+//! do not match its digest stops `compress` without being touched; a damaged
+//! envelope is listed and skipped by `decompress`, which converts every other
+//! row and then fails. Seal and import write only rows whose bytes are NULL
+//! and a conversion only rows whose bytes are not, so neither can overwrite
+//! the other; rows a seal or an import writes behind a `decompress`'s cursor
+//! are found again by the row version and converted before it ends.
 //!
 //! One session advisory lock admits one conversion per database at a time.
 use super::audit_body::{self, AuditBodyCodec, Representation, ENVELOPE_HEADER_LEN};
 use super::*;
 use sqlx::{Connection as _, PgConnection};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
 /// One `compress` or `decompress` at a time per database.
@@ -44,9 +48,15 @@ pub const AUDIT_BODIES_LOCK: i64 = 0x505249534d000009;
 
 /// Row headers per page.
 const PAGE_ROWS: i64 = 100;
+/// The largest stored value whose first bytes a page reads although
+/// PostgreSQL compressed it: fetching it whole costs at most this much.
+pub const CHEAP_HEAD_BYTES: i64 = 1 << 20;
 /// A row that keeps changing under a conversion is left for the next run
 /// after this many reads.
 const ROW_ATTEMPTS: u32 = 3;
+/// How many times `decompress` looks again for envelopes written behind its
+/// cursor during the run.
+const SWEEPS: u32 = 3;
 /// The conversion's own write waits this long for a row lock, then reads the
 /// row again: it never queues behind a landing.
 const WRITE_LOCK_TIMEOUT: &str = "5s";
@@ -56,15 +66,17 @@ const WRITE_STATEMENT_TIMEOUT: &str = "600s";
 const BACKLOG_POLL: Duration = Duration::from_secs(5);
 /// How often a paused conversion says so.
 const PAUSE_REPORT: Duration = Duration::from_secs(30);
+/// Listed rows in a summary; the counts beside them are never capped.
+const LISTED: usize = 100;
 
-/// Whether a value is stored compressed by PostgreSQL, and the first bytes
-/// of every value that is not, or of every value with `$2`.
+/// Every row's sizes, and its first bytes where reading them is cheap or
+/// `$2` asks for every value (see the module documentation).
 const PAGE_SQL: &str = "SELECT block_hash,\
      canonical_audit_bytes IS NOT NULL AS stored,\
      pg_column_size(canonical_audit_bytes)::bigint AS stored_bytes,\
      octet_length(canonical_audit_bytes)::bigint AS value_bytes,\
-     COALESCE(pg_column_size(canonical_audit_bytes)<octet_length(canonical_audit_bytes),false) AS toast_compressed,\
      CASE WHEN $2 OR pg_column_size(canonical_audit_bytes)>=octet_length(canonical_audit_bytes) \
+               OR pg_column_size(canonical_audit_bytes)<=$4 \
           THEN substring(canonical_audit_bytes FROM 1 FOR 48) END AS head \
      FROM qbit_pool_audit_bundles WHERE block_hash>$1 ORDER BY block_hash LIMIT $3";
 
@@ -74,8 +86,30 @@ struct RowHead {
     stored: bool,
     stored_bytes: i64,
     value_bytes: i64,
-    toast_compressed: bool,
     head: Option<Vec<u8>>,
+}
+
+/// What a row header says the row holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Absent,
+    Raw,
+    Envelope,
+    /// Stored, but its first bytes were not read.
+    Unclassified,
+}
+
+impl RowHead {
+    fn kind(&self) -> Kind {
+        if !self.stored {
+            return Kind::Absent;
+        }
+        match self.head.as_deref() {
+            Some(head) if Representation::of(head) == Representation::Envelope => Kind::Envelope,
+            Some(_) => Kind::Raw,
+            None => Kind::Unclassified,
+        }
+    }
 }
 
 async fn page(connection: &mut PgConnection, after: &str, exact: bool) -> Result<Vec<RowHead>> {
@@ -83,6 +117,7 @@ async fn page(connection: &mut PgConnection, after: &str, exact: bool) -> Result
         .bind(after)
         .bind(exact)
         .bind(PAGE_ROWS)
+        .bind(CHEAP_HEAD_BYTES)
         .fetch_all(&mut *connection)
         .await?;
     rows.iter()
@@ -92,7 +127,6 @@ async fn page(connection: &mut PgConnection, after: &str, exact: bool) -> Result
                 stored: row.try_get("stored")?,
                 stored_bytes: row.try_get::<Option<i64>, _>("stored_bytes")?.unwrap_or(0),
                 value_bytes: row.try_get::<Option<i64>, _>("value_bytes")?.unwrap_or(0),
-                toast_compressed: row.try_get("toast_compressed")?,
                 head: row.try_get("head")?,
             })
         })
@@ -150,15 +184,15 @@ async fn relation_sizes(connection: &mut PgConnection) -> Result<Value> {
 }
 
 /// `audit-bodies status`: every stored body counted by representation, with
-/// its decoded and stored bytes, and the table's sizes. Reads one TOAST chunk
-/// per value PostgreSQL stores uncompressed, and with `exact` the whole of
-/// every value it stores compressed too.
+/// its decoded and stored bytes, and the table's sizes. Reads the first bytes
+/// of every value whose head is cheap to read (see the module documentation)
+/// and reports the rest as unclassified; `exact` reads every value's.
 pub async fn status(ledger: &Ledger, exact: bool) -> Result<Value> {
     let mut connection = own_connection(ledger).await?;
     let mut absent = 0u64;
     let mut raw = Tally::default();
-    let mut raw_toast_compressed = 0u64;
     let mut envelope = Tally::default();
+    let mut unclassified = Tally::default();
     let mut codecs: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut unreadable = Vec::new();
     let mut unreadable_rows = 0u64;
@@ -168,32 +202,26 @@ pub async fn status(ledger: &Ledger, exact: bool) -> Result<Value> {
         let Some(last) = rows.last() else { break };
         cursor = last.block_hash.clone();
         for row in rows {
-            if !row.stored {
-                absent += 1;
-                continue;
-            }
-            match row.head.as_deref() {
-                Some(head) if Representation::of(head) == Representation::Envelope => {
-                    match audit_body::parse_header(head) {
+            match row.kind() {
+                Kind::Absent => absent += 1,
+                Kind::Raw => raw.add(row.value_bytes, row.stored_bytes),
+                // The value's own length, not a decoded one: unknown here.
+                Kind::Unclassified => unclassified.add(row.value_bytes, row.stored_bytes),
+                Kind::Envelope => {
+                    match audit_body::parse_header(row.head.as_deref().unwrap_or_default()) {
                         Ok(header) => {
                             envelope.add(i64::try_from(header.decoded_len)?, row.stored_bytes);
                             *codecs.entry(header.codec.name()).or_default() += 1;
                         }
                         Err(error) => {
                             unreadable_rows += 1;
-                            if unreadable.len() < 20 {
+                            if unreadable.len() < LISTED {
                                 unreadable.push(json!({
                                     "block_hash": row.block_hash,
                                     "error": format!("{error:#}"),
                                 }));
                             }
                         }
-                    }
-                }
-                _ => {
-                    raw.add(row.value_bytes, row.stored_bytes);
-                    if row.toast_compressed {
-                        raw_toast_compressed += 1;
                     }
                 }
             }
@@ -208,21 +236,20 @@ pub async fn status(ledger: &Ledger, exact: bool) -> Result<Value> {
         (tally.stored_bytes > 0).then(|| tally.bytes as f64 / tally.stored_bytes as f64)
     };
     Ok(json!({
-        "schema": "qbit.prism.audit-bodies-status.v1",
+        "schema": "qbit.prism.audit-bodies-status.v2",
         "observed_at": observed_at,
         "classified_by": if exact {
             "the first bytes of every stored value"
         } else {
-            "the first bytes of every value PostgreSQL stores uncompressed; a value it stores compressed is counted as raw without being read (an envelope does not compress further), and --exact reads those too"
+            "the first bytes of every value PostgreSQL stores uncompressed or in at most 1 MiB; every other value is unclassified, and --exact reads those too, at the cost of fetching each whole"
         },
-        "rows": absent + raw.rows + envelope.rows + unreadable_rows,
+        "rows": absent + raw.rows + envelope.rows + unclassified.rows + unreadable_rows,
         "absent": {"rows": absent},
         "raw": {
             "rows": raw.rows,
             "bytes": raw.bytes,
             "stored_bytes": raw.stored_bytes,
             "ratio": ratio(&raw),
-            "toast_compressed_rows": raw_toast_compressed,
         },
         "envelope": {
             "rows": envelope.rows,
@@ -230,6 +257,11 @@ pub async fn status(ledger: &Ledger, exact: bool) -> Result<Value> {
             "stored_bytes": envelope.stored_bytes,
             "ratio": ratio(&envelope),
             "by_codec": codecs,
+        },
+        "unclassified": {
+            "rows": unclassified.rows,
+            "value_bytes": unclassified.bytes,
+            "stored_bytes": unclassified.stored_bytes,
         },
         "unreadable_envelopes": {"rows": unreadable_rows, "examples": unreadable},
         "relation": relation,
@@ -262,22 +294,88 @@ async fn read_row(connection: &mut PgConnection, block_hash: &str) -> Result<Opt
     .transpose()
 }
 
+/// The non-share metadata `import-audits` and landing store beside a body,
+/// as the row holds them.
+#[derive(Clone, Debug, Default)]
+pub struct StoredMetadata {
+    pub schema_version: Option<String>,
+    pub network_difficulty: Option<String>,
+    pub coinbase_value_sats: Option<String>,
+    pub audit_commitment_leaves_hex: Option<Value>,
+    pub witness_merkle_leaves_hex: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct BodyFoundBlock {
+    network_difficulty: serde_json::Number,
+    coinbase_value_sats: serde_json::Number,
+}
+
+/// The fields of a canonical body the metadata columns are derived from.
+/// Every other field, the share windows included, is skipped unread.
+#[derive(Deserialize)]
+struct BodyMetadata {
+    schema: String,
+    found_block: BodyFoundBlock,
+    #[serde(default)]
+    audit_commitment_leaves_hex: Option<Value>,
+    #[serde(default)]
+    witness_merkle_leaves_hex: Option<Value>,
+}
+
 /// The checks the public reader makes of canonical bytes, without building
-/// the document: a JSON object, well formed.
-fn check_canonical_json(canonical: &[u8]) -> Result<()> {
+/// the document (a well-formed JSON object), and the check the recovery
+/// evidence export makes of a raw row's metadata, for either representation:
+/// the stored columns equal what the body says, an absent leaf array being
+/// `[]`. EP-COMPAT: the export cannot decode an envelope, so this is where
+/// an envelope row's metadata is checked against its body.
+pub fn check_canonical_body(canonical: &[u8], stored: &StoredMetadata) -> Result<()> {
     ensure!(
         canonical.first() == Some(&b'{'),
         "canonical audit bytes do not begin a JSON object"
     );
-    serde_json::from_slice::<serde::de::IgnoredAny>(canonical)
-        .context("canonical audit bytes are not well-formed JSON")?;
+    let body: BodyMetadata = serde_json::from_slice(canonical)
+        .context("canonical audit bytes are not a well-formed audit bundle")?;
+    let empty = || Value::Array(Vec::new());
+    let mut differing = Vec::new();
+    if stored.schema_version.as_deref() != Some(body.schema.as_str()) {
+        differing.push("schema_version");
+    }
+    if stored.network_difficulty.as_deref()
+        != Some(body.found_block.network_difficulty.to_string().as_str())
+    {
+        differing.push("found_block_network_difficulty");
+    }
+    if stored.coinbase_value_sats.as_deref()
+        != Some(body.found_block.coinbase_value_sats.to_string().as_str())
+    {
+        differing.push("found_block_coinbase_value_sats");
+    }
+    if stored.audit_commitment_leaves_hex.as_ref()
+        != Some(&body.audit_commitment_leaves_hex.unwrap_or_else(empty))
+    {
+        differing.push("audit_commitment_leaves_hex");
+    }
+    if stored.witness_merkle_leaves_hex.as_ref()
+        != Some(&body.witness_merkle_leaves_hex.unwrap_or_else(empty))
+    {
+        differing.push("witness_merkle_leaves_hex");
+    }
+    ensure!(
+        differing.is_empty(),
+        "the row's metadata columns disagree with its body: {}",
+        differing.join(", ")
+    );
     Ok(())
 }
 
-/// `audit-bodies verify`: decode every stored body, or every envelope with
-/// `envelopes_only`, as the readers do, and check it against its row's
-/// digest and as JSON. Changes nothing; `report` is called with each
-/// failure as it is found.
+/// `audit-bodies verify`: decode every stored body as the readers do, check
+/// it against its row's digest, as JSON and against the row's metadata
+/// columns. With `envelopes_only`, raw rows are not checked; a row whose
+/// first bytes were not cheap to read is read whole to know which it is, so
+/// every stored value is classified and none is passed over unread. Changes
+/// nothing; `audit_bodies_progress` is called with each failure as it is
+/// found.
 pub async fn verify(
     ledger: &Ledger,
     envelopes_only: bool,
@@ -285,6 +383,7 @@ pub async fn verify(
 ) -> Result<Value> {
     let mut connection = own_connection(ledger).await?;
     let mut checked: BTreeMap<&'static str, Tally> = BTreeMap::new();
+    let mut raw_not_checked = 0u64;
     let mut failures = Vec::new();
     let mut failed = 0u64;
     let mut cursor = String::new();
@@ -293,25 +392,45 @@ pub async fn verify(
         let Some(last) = rows.last() else { break };
         cursor = last.block_hash.clone();
         for head in rows {
-            if !head.stored {
-                continue;
+            match head.kind() {
+                Kind::Absent => continue,
+                Kind::Raw if envelopes_only => {
+                    raw_not_checked += 1;
+                    continue;
+                }
+                _ => {}
             }
-            let envelope = head
-                .head
-                .as_deref()
-                .is_some_and(|head| Representation::of(head) == Representation::Envelope);
-            if envelopes_only && !envelope {
-                continue;
-            }
-            let Some(row) = read_row(&mut connection, &head.block_hash).await? else {
+            let row = sqlx::query(
+                "SELECT audit_bundle_sha256,canonical_audit_bytes,schema_version,\
+                 found_block_network_difficulty::text AS network_difficulty,\
+                 found_block_coinbase_value_sats::text AS coinbase_value_sats,\
+                 audit_commitment_leaves_hex,witness_merkle_leaves_hex \
+                 FROM qbit_pool_audit_bundles WHERE block_hash=$1",
+            )
+            .bind(&head.block_hash)
+            .fetch_optional(&mut connection)
+            .await?;
+            let Some(row) = row else { continue };
+            let Some(bytes): Option<Vec<u8>> = row.try_get("canonical_audit_bytes")? else {
                 continue;
             };
-            let Some(bytes) = row.bytes else { continue };
             let representation = Representation::of(&bytes);
-            let digest = row.digest;
+            if envelopes_only && representation == Representation::Raw {
+                raw_not_checked += 1;
+                continue;
+            }
+            let digest: String = row.try_get("audit_bundle_sha256")?;
+            let metadata = StoredMetadata {
+                schema_version: row.try_get("schema_version")?,
+                network_difficulty: row.try_get("network_difficulty")?,
+                coinbase_value_sats: row.try_get("coinbase_value_sats")?,
+                audit_commitment_leaves_hex: row.try_get("audit_commitment_leaves_hex")?,
+                witness_merkle_leaves_hex: row.try_get("witness_merkle_leaves_hex")?,
+            };
+            drop(row);
             let outcome = tokio::task::spawn_blocking(move || -> Result<usize> {
                 let canonical = audit_body::canonical_from_stored(bytes, &digest)?;
-                check_canonical_json(&canonical)?;
+                check_canonical_body(&canonical, &metadata)?;
                 Ok(canonical.len())
             })
             .await?;
@@ -328,7 +447,7 @@ pub async fn verify(
                         "error": format!("{error:#}"),
                     });
                     audit_bodies_progress(&failure);
-                    if failures.len() < 100 {
+                    if failures.len() < LISTED {
                         failures.push(failure);
                     }
                 }
@@ -337,9 +456,10 @@ pub async fn verify(
     }
     let _ = connection.close().await;
     Ok(json!({
-        "schema": "qbit.prism.audit-bodies-verify.v1",
+        "schema": "qbit.prism.audit-bodies-verify.v2",
         "envelopes_only": envelopes_only,
         "verified": checked,
+        "raw_not_checked": raw_not_checked,
         "failed": failed,
         "failures": failures,
     }))
@@ -351,35 +471,152 @@ pub async fn verify(
 pub enum WalBacklog {
     /// The most WAL any of them has still to take, in bytes.
     Known(u64),
-    /// Not readable: a standby whose position this role may not see, or an
-    /// archive status this role may not list. Never read as zero.
+    /// Not readable now: a standby whose position this role may not see, one
+    /// that reports no position yet, or an archive status this role may not
+    /// list. Never read as zero.
     Unknown(String),
 }
 
-/// WAL written on this primary that a connected standby has not replayed,
-/// that a replication slot still retains, or that is waiting to be archived,
-/// whichever is most.
-pub async fn wal_backlog(connection: &mut PgConnection) -> WalBacklog {
-    let read = sqlx::query_as::<_, (i64, i64, i64, i64)>(
-        "SELECT (SELECT count(*) FROM pg_stat_replication WHERE replay_lsn IS NULL)::bigint,\
-         COALESCE((SELECT max(pg_wal_lsn_diff(pg_current_wal_lsn(),replay_lsn)) FROM pg_stat_replication),0)::bigint,\
-         COALESCE((SELECT max(pg_wal_lsn_diff(pg_current_wal_lsn(),restart_lsn)) FROM pg_replication_slots WHERE restart_lsn IS NOT NULL),0)::bigint,\
-         ((SELECT count(*) FROM pg_ls_archive_statusdir() WHERE name LIKE '%.ready')\
-             *pg_size_bytes(current_setting('wal_segment_size')))::bigint",
-    )
-    .fetch_one(&mut *connection)
-    .await;
-    match read {
-        Err(error) => WalBacklog::Unknown(format!(
-            "the replication and archive backlog could not be read ({error}); the role needs pg_monitor"
-        )),
-        Ok((unreadable, _, _, _)) if unreadable > 0 => WalBacklog::Unknown(format!(
-            "{unreadable} standby position(s) are not visible to this role; it needs pg_monitor or pg_read_all_stats"
-        )),
-        Ok((_, replay, slots, archive)) => {
-            WalBacklog::Known(u64::try_from(replay.max(slots).max(archive)).unwrap_or(0))
+/// One `pg_stat_replication` row, as this role sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandbyPosition {
+    pub application_name: String,
+    /// NULL for a role that may not see the walsender's details: every
+    /// column but the process is hidden from it, `state` included.
+    pub state: Option<String>,
+    /// Bytes behind the primary's current WAL position at each of the
+    /// standby's reported positions.
+    pub replay_behind: Option<i64>,
+    pub flush_behind: Option<i64>,
+    pub write_behind: Option<i64>,
+}
+
+/// The most WAL any standby still has to take, or why that is unknown.
+///
+/// A hot standby reports where it has replayed to; a receiver that only
+/// stores WAL (`pg_receivewal`) never reports a replay position, so its
+/// flushed, and failing that written, position is what it still has to take.
+/// A walsender of a base backup (`backup`) streams no WAL position and is not
+/// counted. A standby with no position at all yet, and one whose details this
+/// role may not see, make the reading unknown.
+pub fn standby_backlog(standbys: &[StandbyPosition]) -> std::result::Result<u64, String> {
+    let mut behind = 0i64;
+    for standby in standbys {
+        let Some(state) = standby.state.as_deref() else {
+            return Err(format!(
+                "the position of standby {:?} is not visible to this role; it needs pg_monitor or pg_read_all_stats",
+                standby.application_name
+            ));
+        };
+        if state == "backup" {
+            continue;
         }
+        let position = standby
+            .replay_behind
+            .or(standby.flush_behind)
+            .or(standby.write_behind)
+            .ok_or_else(|| {
+                format!(
+                    "standby {:?} ({state}) reports no WAL position yet",
+                    standby.application_name
+                )
+            })?;
+        behind = behind.max(position);
     }
+    Ok(u64::try_from(behind).unwrap_or(0))
+}
+
+/// Whether an error means this role may not read something, which leaves the
+/// backlog unknown, as opposed to anything else, such as a lost connection,
+/// which ends the run.
+fn privilege_refusal(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Database(error) if error.code().as_deref() == Some("42501"))
+}
+
+/// WAL written on this primary that a connected standby has not taken, that
+/// a replication slot still retains, or that is waiting to be archived,
+/// whichever is most. An error other than a refused privilege is returned,
+/// not turned into an unknown reading: a connection that has gone, after a
+/// backend was terminated or the primary restarted, must end the run.
+pub async fn wal_backlog(connection: &mut PgConnection) -> Result<WalBacklog> {
+    let reading = async {
+        let standbys: Vec<(
+            String,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+        )> = sqlx::query_as(
+            "SELECT COALESCE(application_name,''),state,\
+                 pg_wal_lsn_diff(pg_current_wal_lsn(),replay_lsn)::bigint,\
+                 pg_wal_lsn_diff(pg_current_wal_lsn(),flush_lsn)::bigint,\
+                 pg_wal_lsn_diff(pg_current_wal_lsn(),write_lsn)::bigint \
+                 FROM pg_stat_replication",
+        )
+        .fetch_all(&mut *connection)
+        .await?;
+        let slots: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(max(pg_wal_lsn_diff(pg_current_wal_lsn(),restart_lsn)),0)::bigint \
+             FROM pg_replication_slots WHERE restart_lsn IS NOT NULL",
+        )
+        .fetch_one(&mut *connection)
+        .await?;
+        let archive: std::result::Result<i64, sqlx::Error> = sqlx::query_scalar(
+            "SELECT (count(*) FILTER (WHERE name LIKE '%.ready')\
+             *pg_size_bytes(current_setting('wal_segment_size')))::bigint \
+             FROM pg_ls_archive_statusdir()",
+        )
+        .fetch_one(&mut *connection)
+        .await;
+        std::result::Result::<_, sqlx::Error>::Ok((standbys, slots, archive))
+    }
+    .await;
+    let (standbys, slots, archive) = match reading {
+        Ok(reading) => reading,
+        Err(error) if privilege_refusal(&error) => {
+            return Ok(WalBacklog::Unknown(format!(
+                "the replication backlog could not be read ({error}); the role needs pg_monitor"
+            )))
+        }
+        Err(error) => {
+            return Err(anyhow::Error::new(error).context(
+                "reading the WAL backlog failed, so the connection may be gone (a terminated backend, a restart or a failover); rows converted before this point stay converted, and a rerun continues",
+            ))
+        }
+    };
+    let archive = match archive {
+        Ok(archive) => archive,
+        Err(error) if privilege_refusal(&error) => {
+            return Ok(WalBacklog::Unknown(format!(
+                "the WAL archive's status could not be listed ({error}); the role needs pg_monitor"
+            )))
+        }
+        Err(error) => {
+            return Err(anyhow::Error::new(error).context(
+                "reading the WAL archive's status failed, so the connection may be gone; rows converted before this point stay converted, and a rerun continues",
+            ))
+        }
+    };
+    let standbys: Vec<StandbyPosition> = standbys
+        .into_iter()
+        .map(
+            |(application_name, state, replay_behind, flush_behind, write_behind)| {
+                StandbyPosition {
+                    application_name,
+                    state,
+                    replay_behind,
+                    flush_behind,
+                    write_behind,
+                }
+            },
+        )
+        .collect();
+    Ok(match standby_backlog(&standbys) {
+        Err(reason) => WalBacklog::Unknown(reason),
+        Ok(standbys) => {
+            WalBacklog::Known(standbys.max(u64::try_from(slots.max(archive)).unwrap_or(0)))
+        }
+    })
 }
 
 /// How a conversion runs.
@@ -390,8 +627,12 @@ pub struct ConvertOptions {
     pub to: AuditBodyCodec,
     /// Stop after this many rows.
     pub max_rows: Option<u64>,
-    /// Stop once the rows rewritten held this many stored bytes before.
-    pub max_stored_bytes: Option<u64>,
+    /// Stop once the values this run has written occupy this many bytes in
+    /// the table (`pg_column_size`, read back), whichever way it converts:
+    /// the new space a batch can take before `VACUUM` makes the old space
+    /// reusable. The row that reaches it is finished, so a batch can exceed it
+    /// by one row.
+    pub max_new_stored_bytes: Option<u64>,
     /// The share of the time rows may take: after a row that took t, rest
     /// t * (1 - duty_cycle) / duty_cycle. From 0.01 to 1.
     pub duty_cycle: f64,
@@ -447,16 +688,16 @@ async fn rest(stop: &mut Option<tokio::sync::watch::Receiver<bool>>, duration: D
 
 /// What happened to one row.
 enum Converted {
-    /// Rewritten and verified: the stored bytes before and after.
-    Done {
-        decoded: u64,
-        before: u64,
-        after: u64,
-    },
+    /// Rewritten and verified: its decoded length and what the new value
+    /// occupies in the table.
+    Done { decoded: u64, new_stored: u64 },
     /// Already in the target representation, or no longer stored.
     Skipped,
     /// Changed under the conversion on every attempt; the next run takes it.
     Busy,
+    /// An envelope that does not decode to its row's bytes (`decompress`
+    /// only): left as it is.
+    Damaged(String),
 }
 
 /// The value one row should hold, from the bytes it holds now: `None` when it
@@ -493,20 +734,26 @@ async fn convert_row(
         let Some(bytes) = row.bytes else {
             return Ok(Converted::Skipped);
         };
-        let before = u64::try_from(bytes.len())?;
         let digest = row.digest.clone();
-        let prepared = tokio::task::spawn_blocking(move || target_value(bytes, &digest, to))
-            .await?
-            .with_context(|| {
-                format!(
+        let prepared =
+            tokio::task::spawn_blocking(move || target_value(bytes, &digest, to)).await?;
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            // A damaged envelope answers 500 on every release: `decompress`
+            // leaves it, lists it and converts every other row.
+            Err(error) if to == AuditBodyCodec::Raw => {
+                return Ok(Converted::Damaged(format!("{error:#}")))
+            }
+            Err(error) => {
+                return Err(error.context(format!(
                     "block {block_hash}'s stored canonical audit failed its check against its digest {}; it was not converted, and the run stops here",
                     row.digest
-                )
-            })?;
+                )))
+            }
+        };
         let Some((value, decoded)) = prepared else {
             return Ok(Converted::Skipped);
         };
-        let after = u64::try_from(value.len())?;
         let mut tx = connection.begin().await?;
         sqlx::query(
             "SELECT set_config('lock_timeout',$1,true),set_config('statement_timeout',$2,true)",
@@ -538,10 +785,11 @@ async fn convert_row(
         }
         // Read back what the database now holds, in the same transaction,
         // and check it as the readers will before it becomes visible.
-        match to {
+        let new_stored = match to {
             AuditBodyCodec::Zstd => {
-                let stored: Vec<u8> = sqlx::query_scalar(
-                    "SELECT canonical_audit_bytes FROM qbit_pool_audit_bundles WHERE block_hash=$1",
+                let (stored, new_stored): (Vec<u8>, i64) = sqlx::query_as(
+                    "SELECT canonical_audit_bytes,pg_column_size(canonical_audit_bytes)::bigint \
+                     FROM qbit_pool_audit_bundles WHERE block_hash=$1",
                 )
                 .bind(block_hash)
                 .fetch_one(&mut *tx)
@@ -554,10 +802,12 @@ async fn convert_row(
                 .with_context(|| {
                     format!("block {block_hash}'s envelope did not read back; rolled back")
                 })?;
+                new_stored
             }
             AuditBodyCodec::Raw => {
-                let (digest, length): (String, i64) = sqlx::query_as(
-                    "SELECT encode(sha256(canonical_audit_bytes),'hex'),octet_length(canonical_audit_bytes)::bigint \
+                let (digest, length, new_stored): (String, i64, i64) = sqlx::query_as(
+                    "SELECT encode(sha256(canonical_audit_bytes),'hex'),octet_length(canonical_audit_bytes)::bigint,\
+                     pg_column_size(canonical_audit_bytes)::bigint \
                      FROM qbit_pool_audit_bundles WHERE block_hash=$1",
                 )
                 .bind(block_hash)
@@ -567,41 +817,192 @@ async fn convert_row(
                     digest == row.digest && u64::try_from(length)? == decoded,
                     "block {block_hash}'s raw bytes did not read back; rolled back"
                 );
+                new_stored
             }
-        }
+        };
         tx.commit().await?;
         return Ok(Converted::Done {
             decoded,
-            before,
-            after,
+            new_stored: u64::try_from(new_stored).unwrap_or(0),
         });
     }
     Ok(Converted::Busy)
 }
 
-/// Whether a row header is a candidate for `to`, from its first bytes where
-/// they were read. A raw candidate whose first bytes were not read (a value
-/// PostgreSQL compressed) is read whole by [`convert_row`], which decides.
+/// Whether a row header is a candidate for `to`. `compress` takes every
+/// stored row not known to be an envelope, an unclassified one included, and
+/// [`convert_row`] decides from the bytes it reads; `decompress` reads every
+/// value's first bytes, so it takes exactly the envelopes.
 fn candidate(head: &RowHead, to: AuditBodyCodec) -> bool {
-    if !head.stored {
-        return false;
+    match (head.kind(), to) {
+        (Kind::Absent, _) => false,
+        (Kind::Envelope, AuditBodyCodec::Zstd) => false,
+        (_, AuditBodyCodec::Zstd) => true,
+        (kind, AuditBodyCodec::Raw) => kind == Kind::Envelope,
     }
-    let envelope = head
-        .head
-        .as_deref()
-        .is_some_and(|head| Representation::of(head) == Representation::Envelope);
-    match to {
-        AuditBodyCodec::Zstd => !envelope,
-        AuditBodyCodec::Raw => envelope,
+}
+
+/// The running totals of one conversion.
+#[derive(Default)]
+struct Totals {
+    converted: u64,
+    decoded_bytes: u64,
+    stored_bytes_before: u64,
+    new_stored_bytes: u64,
+    skipped: u64,
+    busy: u64,
+    busy_rows: Vec<String>,
+    damaged: u64,
+    damaged_rows: Vec<Value>,
+    /// Every row this run has handled, so its own writes are not mistaken
+    /// for another writer's when `decompress` looks again.
+    handled: HashSet<String>,
+    paused: Duration,
+}
+
+/// Why a conversion stopped before its end.
+enum Halt {
+    Limit,
+    Stopped,
+}
+
+/// The conversion's per-row work: the limits, the backlog pause, the row,
+/// its report and the duty-cycle rest. `Some` when the run must stop.
+#[allow(clippy::too_many_arguments)]
+async fn process_row(
+    connection: &mut PgConnection,
+    block_hash: &str,
+    stored_bytes_before: i64,
+    options: &ConvertOptions,
+    stop: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    totals: &mut Totals,
+    audit_bodies_progress: &mut impl FnMut(&Value),
+) -> Result<Option<Halt>> {
+    let to = options.to;
+    if options.max_rows.is_some_and(|max| totals.converted >= max)
+        || options
+            .max_new_stored_bytes
+            .is_some_and(|max| totals.new_stored_bytes >= max)
+    {
+        return Ok(Some(Halt::Limit));
     }
+    if options.max_wal_backlog_bytes > 0 {
+        let mut last_report: Option<Instant> = None;
+        let mut last_state: Option<WalBacklog> = None;
+        loop {
+            if stopped(stop) {
+                return Ok(Some(Halt::Stopped));
+            }
+            let backlog = wal_backlog(connection).await?;
+            if matches!(backlog, WalBacklog::Known(bytes) if bytes <= options.max_wal_backlog_bytes)
+            {
+                break;
+            }
+            let changed = last_state.as_ref() != Some(&backlog);
+            if changed || last_report.is_none_or(|at| at.elapsed() >= PAUSE_REPORT) {
+                audit_bodies_progress(&match &backlog {
+                    WalBacklog::Known(bytes) => json!({
+                        "paused": "wal_backlog",
+                        "backlog_bytes": bytes,
+                        "max_wal_backlog_bytes": options.max_wal_backlog_bytes,
+                    }),
+                    WalBacklog::Unknown(reason) => json!({
+                        "paused": "wal_backlog_unknown",
+                        "reason": reason,
+                    }),
+                });
+                last_report = Some(Instant::now());
+            }
+            last_state = Some(backlog);
+            let waited = Instant::now();
+            let resting = rest(stop, BACKLOG_POLL).await;
+            totals.paused += waited.elapsed();
+            if !resting {
+                return Ok(Some(Halt::Stopped));
+            }
+        }
+    }
+    if stopped(stop) {
+        return Ok(Some(Halt::Stopped));
+    }
+    let row_started = Instant::now();
+    totals.handled.insert(block_hash.to_owned());
+    match convert_row(connection, block_hash, to).await? {
+        Converted::Done {
+            decoded,
+            new_stored,
+        } => {
+            totals.converted += 1;
+            totals.decoded_bytes += decoded;
+            totals.stored_bytes_before += u64::try_from(stored_bytes_before).unwrap_or(0);
+            totals.new_stored_bytes += new_stored;
+            audit_bodies_progress(&json!({
+                "block_hash": block_hash,
+                "to": to.name(),
+                "decoded_bytes": decoded,
+                "stored_bytes_before": stored_bytes_before,
+                "stored_bytes_after": new_stored,
+                "elapsed_ms": u64::try_from(row_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            }));
+        }
+        Converted::Skipped => totals.skipped += 1,
+        Converted::Busy => {
+            totals.busy += 1;
+            if totals.busy_rows.len() < LISTED {
+                totals.busy_rows.push(block_hash.to_owned());
+            }
+            audit_bodies_progress(&json!({"block_hash": block_hash, "busy": true}));
+        }
+        Converted::Damaged(error) => {
+            totals.damaged += 1;
+            let damaged = json!({"block_hash": block_hash, "error": error});
+            audit_bodies_progress(&json!({"damaged": damaged}));
+            if totals.damaged_rows.len() < LISTED {
+                totals.damaged_rows.push(damaged);
+            }
+        }
+    }
+    let took = row_started.elapsed();
+    let rest_for = took.mul_f64((1.0 - options.duty_cycle) / options.duty_cycle);
+    if !rest(stop, rest_for).await {
+        return Ok(Some(Halt::Stopped));
+    }
+    Ok(None)
+}
+
+/// Envelopes in rows written since `since` (a transaction ID no older than
+/// any transaction still running when the run began) that this run has not
+/// handled: what a seal or an import wrote behind `decompress`'s cursor.
+async fn written_behind(
+    connection: &mut PgConnection,
+    since: &str,
+    handled: &HashSet<String>,
+) -> Result<Vec<(String, i64)>> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT block_hash,pg_column_size(canonical_audit_bytes)::bigint FROM qbit_pool_audit_bundles \
+         WHERE canonical_audit_bytes IS NOT NULL \
+           AND CASE WHEN age(xmin)<=age($1::text::xid) \
+               THEN substring(canonical_audit_bytes FROM 1 FOR 4)='\\x00514142'::bytea ELSE false END \
+         ORDER BY block_hash",
+    )
+    .bind(since)
+    .fetch_all(&mut *connection)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(block_hash, _)| !handled.contains(block_hash))
+        .collect())
 }
 
 /// `audit-bodies compress` (`to` zstd) and `audit-bodies decompress` (`to`
 /// raw): rewrite every row not yet in the target representation, one row per
-/// transaction, as the module documentation describes. `report` is called
-/// with each row done and each pause. The run's own refusals (a raw row whose
-/// bytes do not match its digest, a value that does not read back) stop it
-/// with an error; every row before it stays converted.
+/// transaction, as the module documentation describes. `audit_bodies_progress`
+/// is called with each row done, busy or damaged and each pause. The summary's
+/// `outcome` is `complete` only when nothing the run could find is left
+/// unconverted; [`convert_refusal`] says when a summary must fail the
+/// command. A raw row whose bytes do not match its digest, a value that does
+/// not read back and a lost connection end the run with an error; every row
+/// before it stays converted.
 pub async fn convert(
     ledger: &Ledger,
     options: &ConvertOptions,
@@ -626,106 +1027,70 @@ pub async fn convert(
         locked,
         "another audit-bodies compress or decompress is running against this database"
     );
+    // The oldest transaction still running as the run begins: every row a
+    // seal or an import writes from here on has a version at least this new.
+    let since: String = sqlx::query_scalar(
+        "SELECT (pg_snapshot_xmin(pg_current_snapshot())::text::numeric%4294967296)::bigint::text",
+    )
+    .fetch_one(&mut connection)
+    .await?;
     let started = Instant::now();
-    let mut converted = 0u64;
-    let mut decoded_bytes = 0u64;
-    let mut stored_before = 0u64;
-    let mut stored_after = 0u64;
-    let mut skipped = 0u64;
-    let mut busy = Vec::new();
-    let mut paused = Duration::ZERO;
+    let mut totals = Totals::default();
     let mut cursor = String::new();
-    let mut outcome = "complete";
+    let mut halt = None;
+    let mut sweeps = 0u32;
+    let mut left_behind = 0u64;
     // `decompress` must find every envelope, so it reads the first bytes of
-    // compressed values too (see the module documentation).
+    // every value (see the module documentation).
     let exact = to == AuditBodyCodec::Raw;
     'rows: loop {
         let rows = page(&mut connection, &cursor, exact).await?;
         let Some(last) = rows.last() else { break };
         cursor = last.block_hash.clone();
         for head in rows.iter().filter(|head| candidate(head, to)) {
-            if options.max_rows.is_some_and(|max| converted >= max)
-                || options
-                    .max_stored_bytes
-                    .is_some_and(|max| stored_before >= max)
-            {
-                outcome = "limit";
+            halt = process_row(
+                &mut connection,
+                &head.block_hash,
+                head.stored_bytes,
+                options,
+                &mut stop,
+                &mut totals,
+                &mut audit_bodies_progress,
+            )
+            .await?;
+            if halt.is_some() {
                 break 'rows;
             }
-            if options.max_wal_backlog_bytes > 0 {
-                let mut last_report: Option<Instant> = None;
-                let mut last_state: Option<WalBacklog> = None;
-                loop {
-                    if stopped(&stop) {
-                        outcome = "stopped";
-                        break 'rows;
-                    }
-                    let backlog = wal_backlog(&mut connection).await;
-                    if matches!(backlog, WalBacklog::Known(bytes) if bytes <= options.max_wal_backlog_bytes)
-                    {
-                        break;
-                    }
-                    let changed = last_state.as_ref() != Some(&backlog);
-                    if changed || last_report.is_none_or(|at| at.elapsed() >= PAUSE_REPORT) {
-                        audit_bodies_progress(&match &backlog {
-                            WalBacklog::Known(bytes) => json!({
-                                "paused": "wal_backlog",
-                                "backlog_bytes": bytes,
-                                "max_wal_backlog_bytes": options.max_wal_backlog_bytes,
-                            }),
-                            WalBacklog::Unknown(reason) => json!({
-                                "paused": "wal_backlog_unknown",
-                                "reason": reason,
-                            }),
-                        });
-                        last_report = Some(Instant::now());
-                    }
-                    last_state = Some(backlog);
-                    let waited = Instant::now();
-                    let resting = rest(&mut stop, BACKLOG_POLL).await;
-                    paused += waited.elapsed();
-                    if !resting {
-                        outcome = "stopped";
-                        break 'rows;
-                    }
+        }
+    }
+    if halt.is_none() && to == AuditBodyCodec::Raw {
+        loop {
+            let behind = written_behind(&mut connection, &since, &totals.handled).await?;
+            if behind.is_empty() {
+                break;
+            }
+            if sweeps == SWEEPS {
+                left_behind = u64::try_from(behind.len())?;
+                break;
+            }
+            sweeps += 1;
+            for (block_hash, stored_bytes) in behind {
+                halt = process_row(
+                    &mut connection,
+                    &block_hash,
+                    stored_bytes,
+                    options,
+                    &mut stop,
+                    &mut totals,
+                    &mut audit_bodies_progress,
+                )
+                .await?;
+                if halt.is_some() {
+                    break;
                 }
             }
-            if stopped(&stop) {
-                outcome = "stopped";
-                break 'rows;
-            }
-            let row_started = Instant::now();
-            match convert_row(&mut connection, &head.block_hash, to).await? {
-                Converted::Done {
-                    decoded,
-                    before,
-                    after,
-                } => {
-                    converted += 1;
-                    decoded_bytes += decoded;
-                    stored_before += u64::try_from(head.stored_bytes).unwrap_or(before);
-                    stored_after += after;
-                    audit_bodies_progress(&json!({
-                        "block_hash": head.block_hash,
-                        "to": to.name(),
-                        "decoded_bytes": decoded,
-                        "stored_bytes_before": head.stored_bytes,
-                        "value_bytes_after": after,
-                        "elapsed_ms": u64::try_from(row_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    }));
-                }
-                Converted::Skipped => skipped += 1,
-                Converted::Busy => {
-                    if busy.len() < 100 {
-                        busy.push(head.block_hash.clone());
-                    }
-                }
-            }
-            let took = row_started.elapsed();
-            let rest_for = took.mul_f64((1.0 - options.duty_cycle) / options.duty_cycle);
-            if !rest(&mut stop, rest_for).await {
-                outcome = "stopped";
-                break 'rows;
+            if halt.is_some() {
+                break;
             }
         }
     }
@@ -734,18 +1099,85 @@ pub async fn convert(
         .execute(&mut connection)
         .await;
     let _ = connection.close().await;
+    let outcome = match halt {
+        Some(Halt::Limit) => "limit",
+        Some(Halt::Stopped) => "stopped",
+        None if totals.busy + totals.damaged + left_behind > 0 => "incomplete",
+        None => "complete",
+    };
     Ok(json!({
-        "schema": "qbit.prism.audit-bodies-convert.v1",
+        "schema": "qbit.prism.audit-bodies-convert.v2",
         "to": to.name(),
         "outcome": outcome,
-        "converted": converted,
-        "decoded_bytes": decoded_bytes,
-        "stored_bytes_before": stored_before,
-        "value_bytes_after": stored_after,
-        "skipped": skipped,
-        "busy": busy,
-        "paused_seconds": paused.as_secs_f64(),
+        "converted": totals.converted,
+        "decoded_bytes": totals.decoded_bytes,
+        "stored_bytes_before": totals.stored_bytes_before,
+        "stored_bytes_after": totals.new_stored_bytes,
+        "skipped": totals.skipped,
+        "written_behind_sweeps": sweeps,
+        "remaining": {
+            "busy": totals.busy,
+            "damaged": totals.damaged,
+            "written_behind": left_behind,
+        },
+        "busy": totals.busy_rows,
+        "damaged": totals.damaged_rows,
+        "paused_seconds": totals.paused.as_secs_f64(),
         "elapsed_seconds": started.elapsed().as_secs_f64(),
+    }))
+}
+
+/// Why a conversion's summary must fail the command, if it must. A
+/// `compress` stopped by its batch limit has done what was asked and left
+/// only raw rows, which every release reads. Anything else short of
+/// `complete` fails: `decompress` before a rollback must leave no envelope,
+/// so a batch limit fails it too, and a stop or a busy or damaged row fails
+/// either.
+pub fn convert_refusal(summary: &Value) -> Option<String> {
+    let outcome = summary["outcome"].as_str().unwrap_or("unknown");
+    let decompress = summary["to"] == "raw";
+    let remaining = &summary["remaining"];
+    match outcome {
+        "complete" => None,
+        "limit" if !decompress => None,
+        "limit" => Some(
+            "decompress stopped at its batch limit, so envelopes may remain; rerun it until it reports complete"
+                .to_owned(),
+        ),
+        "stopped" => Some("the run was stopped before it finished; rerun it to continue".to_owned()),
+        _ => Some(format!(
+            "the run left {} busy, {} damaged and {} newly written row(s) unconverted; rerun it, and see the rows listed above",
+            remaining["busy"], remaining["damaged"], remaining["written_behind"]
+        )),
+    }
+}
+
+/// What `compress` or `decompress` would do, for its dry run: the status
+/// (exact for `decompress`, which must find every envelope) and the most new
+/// space the conversion's values can take. An envelope is never larger than
+/// its body and its header, so `compress` writes at most the raw rows' bytes;
+/// `decompress` writes the decoded bytes of every envelope, which PostgreSQL
+/// then compresses as it stores them, back to about what the raw rows took
+/// before they were compressed.
+pub async fn plan(ledger: &Ledger, to: AuditBodyCodec) -> Result<Value> {
+    let exact = to == AuditBodyCodec::Raw;
+    let status = status(ledger, exact).await?;
+    let new_bytes_upper_bound = match to {
+        AuditBodyCodec::Zstd => {
+            status["raw"]["bytes"].as_u64().unwrap_or(0)
+                + status["unclassified"]["value_bytes"].as_u64().unwrap_or(0)
+        }
+        AuditBodyCodec::Raw => status["envelope"]["bytes"].as_u64().unwrap_or(0),
+    };
+    Ok(json!({
+        "schema": "qbit.prism.audit-bodies-plan.v1",
+        "to": to.name(),
+        "status": status,
+        "new_value_bytes_upper_bound": new_bytes_upper_bound,
+        "new_space": match to {
+            AuditBodyCodec::Zstd => "at most new_value_bytes_upper_bound per physical copy and typically a fifteenth of it (audit-bodies benchmark projects it); the old values' space becomes reusable after VACUUM",
+            AuditBodyCodec::Raw => "PostgreSQL compresses the raw values as it writes them, so expect about the stored size they had before compress, per physical copy (twice on a volume holding a primary and its replica), never more than new_value_bytes_upper_bound; the envelopes' space becomes reusable after VACUUM, which is too small to absorb it",
+        },
     }))
 }
 
@@ -985,11 +1417,139 @@ mod tests {
         assert!(target_value(corrupt, &digest, AuditBodyCodec::Zstd).is_err());
     }
 
+    fn metadata(body: &Value) -> StoredMetadata {
+        StoredMetadata {
+            schema_version: body["schema"].as_str().map(str::to_owned),
+            network_difficulty: Some(body["found_block"]["network_difficulty"].to_string()),
+            coinbase_value_sats: Some(body["found_block"]["coinbase_value_sats"].to_string()),
+            audit_commitment_leaves_hex: Some(
+                body.get("audit_commitment_leaves_hex")
+                    .cloned()
+                    .unwrap_or_else(|| json!([])),
+            ),
+            witness_merkle_leaves_hex: Some(
+                body.get("witness_merkle_leaves_hex")
+                    .cloned()
+                    .unwrap_or_else(|| json!([])),
+            ),
+        }
+    }
+
     #[test]
-    fn canonical_json_is_checked_without_building_it() {
-        assert!(check_canonical_json(br#"{"a":[1,2,{"b":null}]}"#).is_ok());
-        for refused in [&b""[..], b" {}", b"[]", b"{", b"{}x"] {
-            assert!(check_canonical_json(refused).is_err(), "{refused:?}");
+    fn a_body_is_checked_as_json_and_against_its_metadata_without_building_it() {
+        let body = json!({
+            "schema": "qbit.prism.audit-bundle.v1",
+            "shares": [{"share_seq": 1}],
+            "found_block": {"block_height": 2, "coinbase_value_sats": 500000000u64,
+                "network_difficulty": 123456789012345678901234567890u128},
+            "witness_merkle_leaves_hex": ["ab"],
+        });
+        let canonical = serde_json::to_vec(&body).unwrap();
+        let stored = metadata(&body);
+        assert_eq!(stored.audit_commitment_leaves_hex, Some(json!([])));
+        check_canonical_body(&canonical, &stored).unwrap();
+        for (field, change) in [
+            (
+                "schema_version",
+                &(|m: &mut StoredMetadata| m.schema_version = Some("v1.1".into()))
+                    as &dyn Fn(&mut StoredMetadata),
+            ),
+            (
+                "found_block_network_difficulty",
+                &|m: &mut StoredMetadata| m.network_difficulty = Some("1".into()),
+            ),
+            (
+                "found_block_coinbase_value_sats",
+                &|m: &mut StoredMetadata| m.coinbase_value_sats = None,
+            ),
+            ("audit_commitment_leaves_hex", &|m: &mut StoredMetadata| {
+                m.audit_commitment_leaves_hex = Some(json!(["00"]))
+            }),
+            ("witness_merkle_leaves_hex", &|m: &mut StoredMetadata| {
+                m.witness_merkle_leaves_hex = None
+            }),
+        ] {
+            let mut changed = stored.clone();
+            change(&mut changed);
+            let message = format!(
+                "{:#}",
+                check_canonical_body(&canonical, &changed).unwrap_err()
+            );
+            assert!(message.contains(field), "{message}");
+        }
+        for refused in [&b""[..], b" {}", b"[]", b"{", b"{}x", br#"{"schema":"x"}"#] {
+            assert!(
+                check_canonical_body(refused, &stored).is_err(),
+                "{refused:?}"
+            );
+        }
+    }
+
+    fn standby(
+        state: Option<&str>,
+        replay: Option<i64>,
+        flush: Option<i64>,
+        write: Option<i64>,
+    ) -> StandbyPosition {
+        StandbyPosition {
+            application_name: "standby".into(),
+            state: state.map(str::to_owned),
+            replay_behind: replay,
+            flush_behind: flush,
+            write_behind: write,
+        }
+    }
+
+    #[test]
+    fn a_standby_backlog_tells_a_hidden_position_from_a_receiver_without_replay() {
+        assert_eq!(standby_backlog(&[]), Ok(0));
+        // A hot standby: its replay position.
+        assert_eq!(
+            standby_backlog(&[standby(Some("streaming"), Some(70), Some(10), Some(5))]),
+            Ok(70)
+        );
+        // A WAL receiver never replays: its flushed, else written, position.
+        assert_eq!(
+            standby_backlog(&[standby(Some("streaming"), None, Some(40), Some(30))]),
+            Ok(40)
+        );
+        assert_eq!(
+            standby_backlog(&[standby(Some("streaming"), None, None, Some(30))]),
+            Ok(30)
+        );
+        // The most behind of several; a base backup's walsender is not one.
+        assert_eq!(
+            standby_backlog(&[
+                standby(Some("streaming"), Some(5), Some(5), Some(5)),
+                standby(Some("streaming"), None, Some(90), Some(90)),
+                standby(Some("backup"), None, None, None),
+            ]),
+            Ok(90)
+        );
+        // Hidden from this role: every detail is NULL, state included.
+        let hidden = standby_backlog(&[standby(None, None, None, None)]).unwrap_err();
+        assert!(hidden.contains("pg_monitor"), "{hidden}");
+        // Visible, but no position yet: unknown for another reason.
+        let starting = standby_backlog(&[standby(Some("startup"), None, None, None)]).unwrap_err();
+        assert!(
+            starting.contains("no WAL position yet") && !starting.contains("pg_monitor"),
+            "{starting}"
+        );
+    }
+
+    #[test]
+    fn only_a_complete_run_or_a_compress_batch_succeeds() {
+        let summary = |to: &str, outcome: &str| json!({"to": to, "outcome": outcome, "remaining": {"busy": 1, "damaged": 2, "written_behind": 0}});
+        assert_eq!(convert_refusal(&summary("zstd", "complete")), None);
+        assert_eq!(convert_refusal(&summary("raw", "complete")), None);
+        assert_eq!(convert_refusal(&summary("zstd", "limit")), None);
+        assert!(convert_refusal(&summary("raw", "limit"))
+            .unwrap()
+            .contains("envelopes may remain"));
+        for to in ["zstd", "raw"] {
+            assert!(convert_refusal(&summary(to, "stopped")).is_some());
+            let incomplete = convert_refusal(&summary(to, "incomplete")).unwrap();
+            assert!(incomplete.contains("1 busy, 2 damaged"), "{incomplete}");
         }
     }
 
@@ -1000,13 +1560,16 @@ mod tests {
             stored,
             stored_bytes: 0,
             value_bytes: 0,
-            toast_compressed: head.is_none(),
             head: head.map(<[u8]>::to_vec),
         };
         let envelope = head(true, Some(b"\0QAB\x01\x01"));
         let raw = head(true, Some(b"{\"schema\""));
         let unread = head(true, None);
         let absent = head(false, None);
+        assert_eq!(unread.kind(), Kind::Unclassified);
+        assert_eq!(raw.kind(), Kind::Raw);
+        assert_eq!(envelope.kind(), Kind::Envelope);
+        assert_eq!(absent.kind(), Kind::Absent);
         assert!(candidate(&raw, AuditBodyCodec::Zstd));
         assert!(candidate(&unread, AuditBodyCodec::Zstd));
         assert!(!candidate(&envelope, AuditBodyCodec::Zstd));

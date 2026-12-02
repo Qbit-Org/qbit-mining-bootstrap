@@ -240,7 +240,7 @@ fn conversion(to: audit_body::AuditBodyCodec) -> audit_bodies::ConvertOptions {
     audit_bodies::ConvertOptions {
         to,
         max_rows: None,
-        max_stored_bytes: None,
+        max_new_stored_bytes: None,
         duty_cycle: 1.0,
         max_wal_backlog_bytes: 0,
         stop: None,
@@ -748,7 +748,11 @@ async fn a_row_rewritten_under_a_conversion_keeps_the_other_writers_value() -> R
         .await?;
         let (summary, _) = convert(ledger, &conversion(audit_body::AuditBodyCodec::Zstd)).await?;
         ensure!(
-            summary["converted"] == 1 && summary["busy"] == json!([first.block_hash]),
+            summary["converted"] == 1
+                && summary["busy"] == json!([first.block_hash])
+                && summary["remaining"]["busy"] == 1
+                && summary["outcome"] == "incomplete"
+                && audit_bodies::convert_refusal(&summary).is_some(),
             "{summary}"
         );
         tx.commit().await?;
@@ -855,12 +859,18 @@ async fn damaged_envelopes_are_refused_and_never_served() -> Result<()> {
                 status["unreadable_envelopes"]["rows"] == u64::from(!header_ok),
                 "{status}"
             );
-            // A damaged envelope is not converted back either.
+            // A damaged envelope is not converted back either: it is listed,
+            // counted and left, and the run fails.
+            let (summary, _) =
+                convert(ledger, &conversion(audit_body::AuditBodyCodec::Raw)).await?;
             ensure!(
-                convert(ledger, &conversion(audit_body::AuditBodyCodec::Raw))
-                    .await
-                    .is_err()
+                summary["outcome"] == "incomplete"
+                    && summary["remaining"]["damaged"] == 1
+                    && summary["damaged"][0]["block_hash"] == json!(landed.block_hash)
+                    && audit_bodies::convert_refusal(&summary).is_some(),
+                "{summary}"
             );
+            ensure!(stored(ledger, &landed.block_hash).await?.as_deref() == Some(&damaged[..]));
         }
         set_stored(ledger, &landed.block_hash, Some(&good)).await?;
         api.assert_serves(&landed).await?;
@@ -1022,7 +1032,7 @@ async fn the_wal_backlog_is_known_or_explicitly_unknown() -> Result<()> {
         )
         .fetch_one(&mut connection)
         .await?;
-        let backlog = audit_bodies::wal_backlog(&mut connection).await;
+        let backlog = audit_bodies::wal_backlog(&mut connection).await?;
         connection.close().await?;
         match backlog {
             audit_bodies::WalBacklog::Known(_) => ensure!(monitor, "an unprivileged role read a backlog"),
@@ -1035,4 +1045,492 @@ async fn the_wal_backlog_is_known_or_explicitly_unknown() -> Result<()> {
     }
     .await;
     fixture.close(result).await
+}
+
+// ---------------------------------------------------------------------------
+// Review findings (#913): classification, rollback completeness, batch
+// limits, the backlog reading and metadata
+// ---------------------------------------------------------------------------
+
+/// A canonical-looking body with matching metadata: `entries` share-like
+/// objects, each repeating `filler`, and a hash per entry when `hashed`.
+fn synthetic_body(entries: usize, hashed: bool) -> Vec<u8> {
+    let mut shares = Vec::with_capacity(entries);
+    for index in 0..entries {
+        let hash = if hashed {
+            hex::encode(Sha256::digest(index.to_le_bytes()))
+        } else {
+            "ab".repeat(32)
+        };
+        shares.push(json!({
+            "share_seq": if hashed { index } else { 1 },
+            "miner_id": "qb1zrepeatedminerrepeatedminerrepeatedminerrepeatedminerrepeated",
+            "share_id": format!("qb1zrepeatedminer.rig:{hash}"),
+        }));
+    }
+    serde_json::to_vec(&json!({
+        "schema": "qbit.prism.audit-bundle.v1",
+        "found_block": {"block_height": 9, "coinbase_value_sats": 7u64, "network_difficulty": 11u64},
+        "shares": shares,
+    }))
+    .unwrap()
+}
+
+/// Store `value` on `block_hash` as the body `canonical` with its digest and
+/// the metadata it implies.
+async fn store_synthetic(
+    ledger: &Ledger,
+    block_hash: &str,
+    canonical: &[u8],
+    value: &[u8],
+) -> Result<String> {
+    let digest = hex::encode(Sha256::digest(canonical));
+    sqlx::query(
+        "UPDATE qbit_pool_audit_bundles SET audit_bundle_sha256=$2,canonical_audit_bytes=$3,\
+         schema_version='qbit.prism.audit-bundle.v1',found_block_network_difficulty=11,\
+         found_block_coinbase_value_sats=7,audit_commitment_leaves_hex='[]',witness_merkle_leaves_hex='[]' \
+         WHERE block_hash=$1",
+    )
+    .bind(block_hash)
+    .bind(&digest)
+    .bind(value)
+    .execute(&ledger.pool)
+    .await?;
+    Ok(digest)
+}
+
+async fn toast_compression(ledger: &Ledger, block_hash: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT pg_column_compression(canonical_audit_bytes) FROM qbit_pool_audit_bundles WHERE block_hash=$1",
+    )
+    .bind(block_hash)
+    .fetch_one(&ledger.pool)
+    .await?)
+}
+
+/// A valid envelope of `canonical` whose zstd frame is all raw blocks, the
+/// body's bytes as they are: as compressible as the body itself, so
+/// PostgreSQL compresses it as it would the raw body. The decoder takes any
+/// single frame that records its size, whichever encoder wrote it.
+fn raw_block_envelope(canonical: &[u8]) -> Vec<u8> {
+    let mut envelope = b"\0QAB\x01\x01\0\0".to_vec();
+    envelope.extend((canonical.len() as u64).to_be_bytes());
+    envelope.extend(Sha256::digest(canonical));
+    // Frame: magic, then a descriptor with a 4-byte content size and a
+    // single segment (no window descriptor).
+    envelope.extend(0xFD2F_B528u32.to_le_bytes());
+    envelope.push(0b1010_0000);
+    envelope.extend(u32::try_from(canonical.len()).unwrap().to_le_bytes());
+    let blocks: Vec<&[u8]> = canonical.chunks(128 << 10).collect();
+    for (index, block) in blocks.iter().enumerate() {
+        let last = u32::from(index + 1 == blocks.len());
+        // Raw block (type 0): size << 3 | type << 1 | last.
+        let header = (u32::try_from(block.len()).unwrap() << 3) | last;
+        envelope.extend(&header.to_le_bytes()[..3]);
+        envelope.extend(*block);
+    }
+    let digest = hex::encode(Sha256::digest(canonical));
+    assert_eq!(
+        audit_body::canonical_from_stored(envelope.clone(), &digest).unwrap(),
+        canonical
+    );
+    envelope
+}
+
+/// Review finding 1: an envelope PostgreSQL compresses is still an envelope.
+/// `status` counts it as one, `verify --envelopes-only` checks it and fails
+/// on a damaged one, and a large compressed value whose first bytes were not
+/// read is unclassified, never raw.
+#[tokio::test]
+async fn an_envelope_postgresql_compresses_is_classified_by_its_own_bytes() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let ledger = &fixture.ledger;
+        let first = land_block(ledger, 91).await?;
+        let second = land_block(ledger, 92).await?;
+        archive::seal(ledger, P0).await?;
+        sqlx::query("ALTER TABLE qbit_pool_audit_bundles ALTER COLUMN canonical_audit_bytes SET COMPRESSION pglz")
+            .execute(&ledger.pool)
+            .await?;
+        // An envelope as compressible as the body it holds.
+        let envelope = raw_block_envelope(&first.canonical);
+        set_stored(ledger, &first.block_hash, Some(&envelope)).await?;
+        ensure!(
+            toast_compression(ledger, &first.block_hash).await?.is_some(),
+            "precondition: PostgreSQL stored the {}-byte envelope uncompressed",
+            envelope.len()
+        );
+        // A large raw body PostgreSQL compresses to more than 1 MiB.
+        let large = synthetic_body(40_000, true);
+        store_synthetic(ledger, &second.block_hash, &large, &large).await?;
+        let large_stored: i64 = sqlx::query_scalar(
+            "SELECT pg_column_size(canonical_audit_bytes)::bigint FROM qbit_pool_audit_bundles WHERE block_hash=$1",
+        )
+        .bind(&second.block_hash)
+        .fetch_one(&ledger.pool)
+        .await?;
+        ensure!(
+            toast_compression(ledger, &second.block_hash).await?.is_some()
+                && large_stored > audit_bodies::CHEAP_HEAD_BYTES,
+            "precondition: the large body is stored compressed in more than 1 MiB ({large_stored})"
+        );
+
+        let status = audit_bodies::status(ledger, false).await?;
+        ensure!(
+            status["envelope"]["rows"] == 1
+                && status["envelope"]["bytes"] == first.canonical.len()
+                && status["raw"]["rows"] == 0
+                && status["unclassified"]["rows"] == 1,
+            "{status}"
+        );
+        let exact = audit_bodies::status(ledger, true).await?;
+        ensure!(
+            exact["envelope"]["rows"] == 1
+                && exact["raw"]["rows"] == 1
+                && exact["unclassified"]["rows"] == 0,
+            "{exact}"
+        );
+        let verified = audit_bodies::verify(ledger, true, |_| {}).await?;
+        ensure!(
+            verified["failed"] == 0
+                && verified["verified"]["envelope"]["rows"] == 1
+                && verified["raw_not_checked"] == 1,
+            "{verified}"
+        );
+
+        // Damaged, and still compressed by PostgreSQL: verify fails.
+        let mut damaged = envelope.clone();
+        let middle = audit_body::ENVELOPE_HEADER_LEN + (damaged.len() - audit_body::ENVELOPE_HEADER_LEN) / 2;
+        damaged[middle] ^= 0x01;
+        set_stored(ledger, &first.block_hash, Some(&damaged)).await?;
+        ensure!(toast_compression(ledger, &first.block_hash).await?.is_some());
+        let mut failures = Vec::new();
+        let verified = audit_bodies::verify(ledger, true, |failure| failures.push(failure.clone())).await?;
+        ensure!(
+            verified["failed"] == 1 && failures[0]["block_hash"] == json!(first.block_hash),
+            "{verified}"
+        );
+        Ok(())
+    }
+    .await;
+    fixture.close(result).await
+}
+
+/// Review finding 5: `verify` checks an envelope row's metadata columns
+/// against its decoded body, which the evidence export cannot.
+#[tokio::test]
+async fn verify_finds_metadata_that_disagrees_with_an_envelope_body() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let ledger = &fixture.ledger;
+        let landed = land_block(ledger, 93).await?;
+        archive::seal_with(ledger, P0, audit_body::AuditBodyCodec::Zstd).await?;
+        let verified = audit_bodies::verify(ledger, false, |_| {}).await?;
+        ensure!(verified["failed"] == 0, "{verified}");
+        sqlx::query("UPDATE qbit_pool_audit_bundles SET found_block_coinbase_value_sats=found_block_coinbase_value_sats+1 WHERE block_hash=$1")
+            .bind(&landed.block_hash)
+            .execute(&ledger.pool)
+            .await?;
+        let mut failures = Vec::new();
+        let verified = audit_bodies::verify(ledger, true, |failure| failures.push(failure.clone())).await?;
+        ensure!(
+            verified["failed"] == 1
+                && failures[0]["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("found_block_coinbase_value_sats")),
+            "{verified}"
+        );
+        Ok(())
+    }
+    .await;
+    fixture.close(result).await
+}
+
+/// Review findings 2 and 6: `decompress` converts every row it can, lists
+/// and counts a busy row and a damaged envelope, and fails until none is
+/// left; a rerun after the lock is released converts the busy row.
+#[tokio::test]
+async fn decompress_leaves_no_envelope_unreported() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let ledger = &fixture.ledger;
+        let mut landed = Vec::new();
+        for nonce in 101..104 {
+            landed.push(land_block(ledger, nonce).await?);
+        }
+        archive::seal_with(ledger, P0, audit_body::AuditBodyCodec::Zstd).await?;
+        landed.sort_by(|a, b| a.block_hash.cmp(&b.block_hash));
+        // The first row damaged, the second held by another session.
+        let mut damaged = stored(ledger, &landed[0].block_hash).await?.unwrap();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 1;
+        set_stored(ledger, &landed[0].block_hash, Some(&damaged)).await?;
+        let mut other = PgConnection::connect(&fixture.database.url).await?;
+        let mut tx = other.begin().await?;
+        sqlx::query("SELECT 1 FROM qbit_pool_audit_bundles WHERE block_hash=$1 FOR UPDATE")
+            .bind(&landed[1].block_hash)
+            .execute(&mut *tx)
+            .await?;
+        let (summary, _) = convert(ledger, &conversion(audit_body::AuditBodyCodec::Raw)).await?;
+        ensure!(
+            summary["outcome"] == "incomplete"
+                && summary["converted"] == 1
+                && summary["remaining"] == json!({"busy": 1, "damaged": 1, "written_behind": 0})
+                && summary["busy"] == json!([landed[1].block_hash])
+                && summary["damaged"][0]["block_hash"] == json!(landed[0].block_hash)
+                && audit_bodies::convert_refusal(&summary).is_some(),
+            "{summary}"
+        );
+        ensure!(
+            stored(ledger, &landed[2].block_hash).await?.as_deref()
+                == Some(&landed[2].canonical[..])
+        );
+        tx.rollback().await?;
+        other.close().await?;
+        let (summary, _) = convert(ledger, &conversion(audit_body::AuditBodyCodec::Raw)).await?;
+        ensure!(
+            summary["converted"] == 1
+                && summary["remaining"] == json!({"busy": 0, "damaged": 1, "written_behind": 0})
+                && audit_bodies::convert_refusal(&summary).is_some(),
+            "{summary}"
+        );
+        let exact = audit_bodies::status(ledger, true).await?;
+        ensure!(exact["envelope"]["rows"] == 1, "{exact}");
+        Ok(())
+    }
+    .await;
+    fixture.close(result).await
+}
+
+/// Review finding 2: an envelope a seal or an import writes behind
+/// `decompress`'s cursor while it runs is found by its row version and
+/// converted before the run reports complete.
+#[tokio::test]
+async fn decompress_converts_an_envelope_written_behind_its_cursor() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let ledger = &fixture.ledger;
+        let mut landed = Vec::new();
+        for nonce in 111..114 {
+            landed.push(land_block(ledger, nonce).await?);
+        }
+        archive::seal_with(ledger, P0, audit_body::AuditBodyCodec::Zstd).await?;
+        landed.sort_by(|a, b| a.block_hash.cmp(&b.block_hash));
+        let (behind, last) = (&landed[0], &landed[2]);
+        let envelope = audit_body::encode_verified(&behind.canonical)?;
+        set_stored(ledger, &behind.block_hash, None).await?;
+        // As the conversion rewrites the last row, a "seal" stores the first
+        // row, which the cursor has passed, as an envelope.
+        sqlx::raw_sql(&format!(
+            "CREATE FUNCTION audit_body_test_seal_behind() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN IF NEW.block_hash='{last}' AND substring(NEW.canonical_audit_bytes FROM 1 FOR 4)<>'\\x00514142'::bytea THEN \
+             UPDATE qbit_pool_audit_bundles SET canonical_audit_bytes=decode('{envelope}','hex') \
+             WHERE block_hash='{behind}' AND canonical_audit_bytes IS NULL; END IF; RETURN NULL; END $$; \
+             CREATE TRIGGER audit_body_test_seal_behind AFTER UPDATE OF canonical_audit_bytes ON qbit_pool_audit_bundles \
+             FOR EACH ROW EXECUTE FUNCTION audit_body_test_seal_behind();",
+            last = last.block_hash,
+            behind = behind.block_hash,
+            envelope = hex::encode(&envelope),
+        ))
+        .execute(&ledger.pool)
+        .await?;
+        let (summary, _) = convert(ledger, &conversion(audit_body::AuditBodyCodec::Raw)).await?;
+        ensure!(
+            summary["outcome"] == "complete"
+                && summary["converted"] == 3
+                && summary["written_behind_sweeps"] == 1
+                && audit_bodies::convert_refusal(&summary).is_none(),
+            "{summary}"
+        );
+        for row in &landed {
+            ensure!(
+                stored(ledger, &row.block_hash).await?.as_deref() == Some(&row.canonical[..]),
+                "{} was left as an envelope",
+                row.block_hash
+            );
+        }
+        Ok(())
+    }
+    .await;
+    fixture.close(result).await
+}
+
+/// Review finding 3: a batch limit counts the new values as stored, in both
+/// directions, and the dry run of `decompress` gives the decoded size of
+/// every envelope as the bound on what it writes.
+#[tokio::test]
+async fn batch_limits_count_new_stored_bytes_and_the_plan_bounds_a_rollback() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let ledger = &fixture.ledger;
+        let mut landed = Vec::new();
+        for nonce in 121..124 {
+            landed.push(land_block(ledger, nonce).await?);
+        }
+        archive::seal_with(ledger, P0, audit_body::AuditBodyCodec::Zstd).await?;
+        landed.sort_by(|a, b| a.block_hash.cmp(&b.block_hash));
+        let plan = audit_bodies::plan(ledger, audit_body::AuditBodyCodec::Raw).await?;
+        let decoded: usize = landed.iter().map(|row| row.canonical.len()).sum();
+        ensure!(
+            plan["new_value_bytes_upper_bound"] == decoded && plan["status"]["envelope"]["rows"] == 3,
+            "{plan}"
+        );
+        let mut options = conversion(audit_body::AuditBodyCodec::Raw);
+        options.max_new_stored_bytes = Some(1);
+        let (summary, lines) = convert(ledger, &options).await?;
+        let written: i64 = sqlx::query_scalar(
+            "SELECT pg_column_size(canonical_audit_bytes)::bigint FROM qbit_pool_audit_bundles WHERE block_hash=$1",
+        )
+        .bind(&landed[0].block_hash)
+        .fetch_one(&ledger.pool)
+        .await?;
+        ensure!(
+            summary["outcome"] == "limit"
+                && summary["converted"] == 1
+                && summary["stored_bytes_after"] == written
+                && lines[0]["stored_bytes_after"] == written
+                && audit_bodies::convert_refusal(&summary).is_some(),
+            "{summary}"
+        );
+        let (summary, _) = convert(ledger, &conversion(audit_body::AuditBodyCodec::Raw)).await?;
+        ensure!(summary["converted"] == 2 && summary["outcome"] == "complete", "{summary}");
+        let mut options = conversion(audit_body::AuditBodyCodec::Zstd);
+        options.max_new_stored_bytes = Some(1);
+        let (summary, _) = convert(ledger, &options).await?;
+        ensure!(
+            summary["outcome"] == "limit"
+                && summary["converted"] == 1
+                && audit_bodies::convert_refusal(&summary).is_none(),
+            "{summary}"
+        );
+        Ok(())
+    }
+    .await;
+    fixture.close(result).await
+}
+
+/// Review finding 4: a conversion whose backend is terminated while it rests
+/// ends with an error at its next backlog reading instead of pausing forever.
+#[tokio::test]
+async fn a_conversion_whose_connection_is_lost_ends_with_an_error() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let ledger = &fixture.ledger;
+        land_block(ledger, 131).await?;
+        land_block(ledger, 132).await?;
+        archive::seal(ledger, P0).await?;
+        let mut admin = PgConnection::connect(&fixture.database.url).await?;
+        let monitor: bool = sqlx::query_scalar(
+            "SELECT rolsuper OR pg_has_role(current_user,'pg_monitor','MEMBER') FROM pg_roles WHERE rolname=current_user",
+        )
+        .fetch_one(&mut admin)
+        .await?;
+        let (rows, mut row_done) = tokio::sync::mpsc::unbounded_channel();
+        let mut options = conversion(audit_body::AuditBodyCodec::Zstd);
+        // Rest long after each row, and read the backlog before the next
+        // one where this role may.
+        options.duty_cycle = 0.01;
+        options.max_wal_backlog_bytes = if monitor { 1 << 40 } else { 0 };
+        let converter = ledger.clone();
+        let run = tokio::spawn(async move {
+            audit_bodies::convert(&converter, &options, |line| {
+                if line.get("block_hash").is_some() {
+                    let _ = rows.send(());
+                }
+            })
+            .await
+        });
+        row_done.recv().await.context("no row was converted")?;
+        let lock = audit_bodies::AUDIT_BODIES_LOCK;
+        let terminated: bool = sqlx::query_scalar(
+            "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype='advisory' AND granted \
+             AND classid::bigint=$1 AND objid::bigint=$2 AND objsubid=1 \
+             AND database=(SELECT oid FROM pg_database WHERE datname=current_database())",
+        )
+        .bind(lock >> 32)
+        .bind(lock & 0xffff_ffff)
+        .fetch_one(&mut admin)
+        .await?;
+        ensure!(terminated, "the converter's backend was not found");
+        admin.close().await?;
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(60), run)
+            .await
+            .context("the conversion did not end after its connection was lost")??;
+        let error = ended.expect_err("a conversion without a connection reported success");
+        let message = format!("{error:#}");
+        ensure!(!message.contains("needs pg_monitor"), "{message}");
+        if monitor {
+            ensure!(message.contains("the connection may be gone"), "{message}");
+        }
+        Ok(())
+    }
+    .await;
+    fixture.close(result).await
+}
+
+/// Review finding 1, in the evidence export: the same envelope exports the
+/// same line whether PostgreSQL stored it compressed or not.
+#[tokio::test]
+async fn recovery_evidence_reads_an_envelope_however_postgresql_stored_it() -> Result<()> {
+    let Some(inputs) = gate::inputs(
+        gate::site!(),
+        &[gate::Input::DatabaseUrl, gate::Input::PgBinDir],
+    )?
+    else {
+        return Ok(());
+    };
+    let db = recovery::Database::open(&inputs[0]).await?;
+    let pg_bin = std::path::PathBuf::from(&inputs[1]);
+    let result = async {
+        let ledger = Ledger::connect(&db.url, "audit-body-evidence-toast".into(), 4, true).await?;
+        let checked = async {
+            let landed = land_block(&ledger, 141).await?;
+            archive::seal(&ledger, P0).await?;
+            let envelope = raw_block_envelope(&landed.canonical);
+            sqlx::query("ALTER TABLE qbit_pool_audit_bundles ALTER COLUMN canonical_audit_bytes SET STORAGE EXTERNAL")
+                .execute(&ledger.pool)
+                .await?;
+            set_stored(&ledger, &landed.block_hash, Some(&envelope)).await?;
+            ensure!(toast_compression(&ledger, &landed.block_hash).await?.is_none());
+            let uncompressed = recovery::evidence(&db, &pg_bin).await?;
+            sqlx::raw_sql("ALTER TABLE qbit_pool_audit_bundles ALTER COLUMN canonical_audit_bytes SET STORAGE EXTENDED; \
+                           ALTER TABLE qbit_pool_audit_bundles ALTER COLUMN canonical_audit_bytes SET COMPRESSION pglz;")
+                .execute(&ledger.pool)
+                .await?;
+            set_stored(&ledger, &landed.block_hash, Some(&envelope)).await?;
+            ensure!(
+                toast_compression(&ledger, &landed.block_hash).await?.is_some(),
+                "precondition: PostgreSQL stored the {}-byte envelope uncompressed",
+                envelope.len()
+            );
+            let compressed = recovery::evidence(&db, &pg_bin).await?;
+            ensure!(
+                compressed == uncompressed,
+                "the export read a compressed envelope differently"
+            );
+            // And it is an envelope's line, not the raw body's.
+            set_stored(&ledger, &landed.block_hash, Some(&landed.canonical)).await?;
+            let raw = recovery::evidence(&db, &pg_bin).await?;
+            ensure!(raw["records"]["audits"]["sha256"] != compressed["records"]["audits"]["sha256"]);
+            Ok(())
+        }
+        .await;
+        ledger.pool.close().await;
+        checked
+    }
+    .await;
+    let closed = db.close().await;
+    result.and(closed)
 }
