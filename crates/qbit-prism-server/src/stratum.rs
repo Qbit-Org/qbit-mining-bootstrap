@@ -977,6 +977,9 @@ struct Session<C> {
     worker: Option<Worker>,
     extranonce1: Option<String>,
     _session_id: Option<SessionId>,
+    /// The server has tried to allocate this session's ID (#888). A
+    /// subscribe the request handling rejects before that never sets it.
+    subscribe_attempted: bool,
     miner_version_mask: Option<u32>,
     advertised_version_mask: u32,
     difficulty: f64,
@@ -1020,6 +1023,7 @@ impl<C> Session<C> {
             worker: None,
             extranonce1: None,
             _session_id: None,
+            subscribe_attempted: false,
             miner_version_mask: None,
             advertised_version_mask: 0,
             difficulty: config
@@ -1593,6 +1597,14 @@ async fn request<B: MiningBackend>(
             }
             "mining.subscribe" => {
                 if session.extranonce1.is_none() {
+                    // From its first allocation attempt, failed or not, an
+                    // authorized session is a miner that wants work (#888).
+                    if !session.subscribe_attempted {
+                        session.subscribe_attempted = true;
+                        if session.worker.is_some() {
+                            session.observation.authorize();
+                        }
+                    }
                     let id = within_session_deadline(
                         config.initial_job_timeout_seconds,
                         backend.new_session_id(),
@@ -1605,11 +1617,6 @@ async fn request<B: MiningBackend>(
                     // successful allocation; later subscribes reuse this ID.
                     session.extranonce1 = Some(format!("{id:08x}"));
                     session._session_id = Some(id);
-                    // Authorized first, subscribed now: from here it can
-                    // receive work, so it waits for its first job (#888).
-                    if session.worker.is_some() {
-                        session.observation.authorize();
-                    }
                 }
                 result(
                     writer,
@@ -1756,9 +1763,10 @@ async fn request<B: MiningBackend>(
                 }
                 session.worker = Some(worker);
                 // A session counts as authorized, and as waiting for its
-                // first job, only once it is subscribed too: before that no
-                // job can reach it (#888). Its subscribe counts it then.
-                if session.extranonce1.is_some() {
+                // first job, only once it has also attempted to subscribe:
+                // a client that never does can be sent no job (#888). A
+                // later subscribe attempt counts it then.
+                if session.subscribe_attempted {
                     session.observation.authorize();
                 }
                 session.retry_job = session.extranonce1.is_some();
@@ -2716,15 +2724,25 @@ mod landing_session_tests {
         let mut client_reader = BufReader::new(client_reader);
         // Subscribed and authorized (#888): only such a session can be sent
         // work, so only it is counted.
-        for request in [
-            "{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[]}\n",
-            "{\"id\":2,\"method\":\"mining.authorize\",\"params\":[\"rig\",\"x\"]}\n",
+        for (request, subscribed) in [
+            (
+                "{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[]}\n",
+                true,
+            ),
+            (
+                "{\"id\":2,\"method\":\"mining.authorize\",\"params\":[\"rig\",\"x\"]}\n",
+                false,
+            ),
         ] {
             client_writer.write_all(request.as_bytes()).await.unwrap();
             let mut line = String::new();
             client_reader.read_line(&mut line).await.unwrap();
             let reply: Value = serde_json::from_str(&line).unwrap();
-            assert!(reply["error"].is_null(), "{reply}");
+            if subscribed {
+                assert!(reply["result"].is_array(), "{reply}");
+            } else {
+                assert_eq!(reply["result"], true, "{reply}");
+            }
         }
         // The session is authorized: the checkpoint keeps the wait it may need.
         metrics.revision_work_matured(1);

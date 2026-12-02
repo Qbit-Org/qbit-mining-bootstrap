@@ -335,6 +335,12 @@ fn first_work_gauges(metrics: &Metrics, stats: &StratumStats) -> [f64; 6] {
     .map(|name| sample(metrics, name))
 }
 
+async fn gate_entered(gate: &Gate) {
+    timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the session's job build never started");
+}
+
 async fn until_covered(stats: &StratumStats) {
     timeout(Duration::from_secs(5), async {
         while stats.snapshot(0).authorized_with_current_work != 1
@@ -387,6 +393,11 @@ async fn authorize_then_subscribe_counts_the_session_from_its_subscribe() {
         .send(json!({"id":1,"method":"mining.authorize","params":["miner.late","x"]}))
         .await;
     assert_eq!(client.response(1).await["result"], true);
+    assert_eq!(
+        stats.snapshot(0).authorized,
+        0,
+        "counted before its subscribe"
+    );
     client
         .send(json!({"id":2,"method":"mining.subscribe","params":[]}))
         .await;
@@ -394,7 +405,7 @@ async fn authorize_then_subscribe_counts_the_session_from_its_subscribe() {
         .as_str()
         .unwrap()
         .into();
-    gate.entered.notified().await;
+    gate_entered(&gate).await;
     let [_, authorized, missing, _, pending, _] = first_work_gauges(&metrics, &stats);
     assert_eq!((authorized, missing, pending), (1., 1., 1.));
     gate.release.notify_one();
@@ -429,7 +440,7 @@ async fn a_repeat_subscribe_keeps_the_session_covered() {
         client.response(3).await["result"][1].as_str(),
         Some(client.extranonce1.as_str())
     );
-    gate.entered.notified().await;
+    gate_entered(&gate).await;
     assert_eq!(
         first_work_gauges(&metrics, &stats),
         [1., 1., 0., 1., 0., 0.],
@@ -459,7 +470,7 @@ async fn reauthorizing_as_another_worker_after_subscribe_is_pending_again() {
         .send(json!({"id":3,"method":"mining.authorize","params":["miner.second","x"]}))
         .await;
     assert_eq!(client.response(3).await["result"], true);
-    gate.entered.notified().await;
+    gate_entered(&gate).await;
     let [_, authorized, missing, _, pending, _] = first_work_gauges(&metrics, &stats);
     assert_eq!((authorized, missing, pending), (1., 1., 1.));
     gate.release.notify_one();
