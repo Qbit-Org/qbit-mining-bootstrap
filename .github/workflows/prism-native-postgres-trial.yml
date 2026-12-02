@@ -1,0 +1,249 @@
+name: PRISM PostgreSQL shards on the self-hosted runners (trial)
+
+# A temporary trial, removed again before its pull request lands. It runs
+# ci.yml's prism-native-postgres shards a second time on the organization's
+# self-hosted runners, beside the real ones, which stay where they are: no
+# job here is a required check or needed by one, so nothing here can turn a
+# failure into a pass. A fork's pull request never reaches those runners: the
+# jobs below skip for it, and their runs-on would fall back to Blacksmith as
+# #928's jobs do. CI_POOL_OFF set to `all` or listing
+# `ci-prism-native-postgres` skips the trial too.
+#
+# What differs from the real job, and why:
+# - The tests run as the unprivileged user `runner`
+#   (.github/scripts/run-as-test-user.sh): steps run as root on those runners,
+#   and initdb, pg_ctl and postgres refuse root.
+# - postgresql-16 comes from PostgreSQL's own apt repository
+#   (.github/scripts/add-pgdg-apt-source.sh), which Ubuntu 26.04 needs and
+#   Blacksmith's image already uses.
+# - Rust's test threads are held at matrix.threads: pool-runner's 8 are more
+#   than ledger_postgres, share_archive and the lib suite take against one
+#   PostgreSQL server (they need 4 or fewer).
+# - Each round (matrix.threads, matrix.attempt) runs all four shards; the
+#   proof job checks every round's manifests as prism-integration-proof does.
+
+on:
+  pull_request:
+    branches: [3.x.x]
+
+permissions:
+  contents: read
+
+# A new push replaces the trial of the previous one.
+concurrency:
+  group: prism-native-postgres-trial-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # The same job id as ci.yml's: the shared integration gate also keys on
+  # GITHUB_JOB=prism-native-postgres.
+  prism-native-postgres:
+    name: "Trial: PRISM PostgreSQL shard ${{ matrix.shard }} on the self-hosted runners (${{ matrix.threads }} test threads, round ${{ matrix.attempt }})"
+    if: >-
+      ${{ github.event.pull_request.head.repo.full_name == github.repository
+      && vars.CI_POOL_OFF != 'all'
+      && !contains(format(',{0},', vars.CI_POOL_OFF), ',ci-prism-native-postgres,') }}
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',ci-prism-native-postgres,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      # Four trial jobs at a time at most.
+      max-parallel: 4
+      matrix:
+        threads: [2, 4]
+        attempt: [1]
+        shard: [0, 1, 2, 3]
+    services:
+      postgres:
+        # As ci.yml's: the same pinned minor, never newer than the
+        # postgresql-16 tools installed below.
+        image: postgres:16.15
+        env:
+          POSTGRES_DB: prism_test
+          POSTGRES_USER: prism_test
+          POSTGRES_PASSWORD: prism_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U prism_test -d prism_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+          --tmpfs /var/lib/postgresql/data:rw,size=4g
+    env:
+      PRISM_TEST_DATABASE_URL: postgresql://prism_test:prism_test@127.0.0.1:5432/prism_test
+      PRISM_TEST_PG_BIN_DIR: /usr/lib/postgresql/16/bin
+      PRISM_DATABASE_STATEMENT_TIMEOUT_MS: "60000"
+      PRISM_TEST_REQUIRE_INTEGRATION: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - name: Say which runner this is
+        id: pool
+        uses: ./.github/actions/pool-runner
+      - name: Name the gate manifest and the test log
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+        run: |
+          printf 'PRISM_TEST_GATE_MANIFEST=%s/prism-gate-manifest-%s.txt\n' "${RUNNER_TEMP}" "${SHARD_INDEX}" >> "${GITHUB_ENV}"
+          printf 'PRISM_TEST_LOG=%s/prism-native-tests-%s.log\n' "${RUNNER_TEMP}" "${SHARD_INDEX}" >> "${GITHUB_ENV}"
+      - name: Hold Rust's test threads at ${{ matrix.threads }}
+        env:
+          THREADS: ${{ matrix.threads }}
+        run: printf 'RUST_TEST_THREADS=%s\n' "${THREADS}" >> "${GITHUB_ENV}"
+      - name: Log slow statements and lock waits in the PostgreSQL service
+        continue-on-error: true
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "${PG_CONTAINER}" psql -U prism_test -d prism_test -v ON_ERROR_STOP=1 \
+            -c "ALTER SYSTEM SET log_min_duration_statement = '1s'" \
+            -c "ALTER SYSTEM SET log_parameter_max_length = 64" \
+            -c "ALTER SYSTEM SET log_lock_waits = on" \
+            -c "ALTER SYSTEM SET log_line_prefix = '%m [%p] %a '" \
+            -c "SELECT pg_reload_conf()"
+      - name: Set up Rust
+        uses: ./.github/actions/rust-toolchain
+      - name: Add PostgreSQL's apt repository on the self-hosted runners
+        if: steps.pool.outputs.pool == 'true'
+        run: bash .github/scripts/add-pgdg-apt-source.sh
+      - name: Install tools for disposable primary and standby failover test
+        uses: ./.github/actions/apt-install
+        with:
+          packages: postgresql-16
+      - name: Restore the pinned qbit release from the cache
+        id: prism-qbit-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/prism-qbit
+          key: prism-qbit-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-prism-qbit.sh') }}
+      - name: Install pinned qbit for native mining and CTV integration
+        run: |
+          set -euo pipefail
+          PRISM_QBIT_CACHE_DIR="${HOME}/.cache/prism-qbit" \
+            bash .github/scripts/install-prism-qbit.sh "${RUNNER_TEMP}/prism-qbit"
+      - name: Save the pinned qbit release to the cache
+        if: steps.prism-qbit-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/prism-qbit
+          key: prism-qbit-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-prism-qbit.sh') }}
+      - name: Run the tests as an unprivileged user
+        run: bash .github/scripts/run-as-test-user.sh setup
+      # Trial only: what the runner gives the job, for comparing the kinds of
+      # runner and explaining a failure.
+      - name: Describe the runner before the tests
+        continue-on-error: true
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -u
+          id
+          printf 'online CPUs %s, nproc %s, RUST_TEST_THREADS %s, CARGO_BUILD_JOBS %s\n' \
+            "$(getconf _NPROCESSORS_ONLN)" "$(nproc)" "${RUST_TEST_THREADS:-unset}" "${CARGO_BUILD_JOBS:-unset}"
+          grep -m1 'model name' /proc/cpuinfo
+          free -m
+          df -h / /tmp /dev/shm "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
+          findmnt -T "${GITHUB_WORKSPACE}" || true
+          for f in cpu.max memory.max pids.max; do printf '%s: %s\n' "${f}" "$(cat "/sys/fs/cgroup/${f}" 2>/dev/null || printf 'n/a')"; done
+          for f in io cpu memory; do printf 'pressure %s: %s\n' "${f}" "$(tr '\n' ' ' < "/proc/pressure/${f}" 2>/dev/null || printf 'n/a')"; done
+          "${PRISM_TEST_PG_BIN_DIR}/postgres" --version
+          "${PRISM_TEST_PG_BIN_DIR}/pg_dump" --version
+          docker exec "${PG_CONTAINER}" postgres --version
+          printf 'QBITD_BIN=%s\n' "${QBITD_BIN:-unset}"
+          bash .github/scripts/run-as-test-user.sh run bash -c 'id; printf "HOME=%s\n" "${HOME}"; ulimit -a; cargo --version; "${QBITD_BIN}" --version | head -n 1'
+      - name: Run workspace test shard in required integration mode
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          # Four shards in every round; strategy.job-total counts the rounds too.
+          SHARD_COUNT: 4
+        run: |
+          set -euo pipefail
+          bash .github/scripts/run-as-test-user.sh run \
+            python3 scripts/run_rust_test_shard.py \
+            --shard-index "$SHARD_INDEX" --shard-count "$SHARD_COUNT" \
+            2>&1 | tee "${PRISM_TEST_LOG}"
+      - name: Test the import admission gate's SQL against a migrated schema
+        if: matrix.shard == 3
+        run: |
+          set -euo pipefail
+          bash .github/scripts/run-as-test-user.sh run \
+            cargo build --locked -p qbit-prism-server --bin qbit-prism-server
+          PRISM_ADMISSION_GATE_SERVER_BIN="${GITHUB_WORKSPACE}/target/debug/qbit-prism-server" \
+            bash .github/scripts/run-as-test-user.sh run \
+            python3 -m unittest -v tests.test_prism_legacy_import_admission_gate.RealSchemaTests
+      - name: Describe the runner after the tests
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set -u
+          df -h / /tmp "${GITHUB_WORKSPACE}"
+          du -sh "${GITHUB_WORKSPACE}/target" 2>/dev/null || true
+          for f in io cpu memory; do printf 'pressure %s: %s\n' "${f}" "$(tr '\n' ' ' < "/proc/pressure/${f}" 2>/dev/null || printf 'n/a')"; done
+          printf 'manifest lines: %s\n' "$(wc -l < "${PRISM_TEST_GATE_MANIFEST}" 2>/dev/null || printf 'none')"
+      - name: Upload the shard gate manifest and test log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: prism-trial-gate-t${{ matrix.threads }}-a${{ matrix.attempt }}-shard-${{ matrix.shard }}
+          overwrite: true
+          retention-days: 30
+          path: |
+            ${{ env.PRISM_TEST_GATE_MANIFEST }}
+            ${{ env.PRISM_TEST_LOG }}
+          if-no-files-found: error
+      - name: Upload share-append throughput diagnostics
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: prism-trial-throughput-t${{ matrix.threads }}-a${{ matrix.attempt }}-shard-${{ matrix.shard }}
+          overwrite: true
+          retention-days: 30
+          path: target/prism-postgres-throughput-share_append_throughput_floor.json
+          if-no-files-found: ignore
+
+  proof:
+    name: "Trial: prove every gated test executed in each round on the self-hosted runners"
+    needs: prism-native-postgres
+    if: >-
+      ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository
+      && vars.CI_POOL_OFF != 'all'
+      && !contains(format(',{0},', vars.CI_POOL_OFF), ',ci-prism-native-postgres,') }}
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',ci-prism-native-postgres,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - name: Download every round's shard manifests and test logs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: prism-trial-gate-*
+          path: trial-gate
+      - name: Prove every gated test executed in each round
+        run: |
+          set -uo pipefail
+          status=0
+          printf '| Round | Shards uploaded | Every gated test executed |\n| --- | ---: | --- |\n' >> "${GITHUB_STEP_SUMMARY}"
+          mapfile -t rounds < <(find trial-gate -mindepth 1 -maxdepth 1 -type d -printf '%f\n' \
+            | sed -E 's/^prism-trial-gate-(.*)-shard-[0-9]+$/\1/' | sort -u)
+          for round in "${rounds[@]}"; do
+            shards="$(find trial-gate -mindepth 1 -maxdepth 1 -type d -name "prism-trial-gate-${round}-shard-*" | wc -l)"
+            cat trial-gate/prism-trial-gate-"${round}"-shard-*/prism-gate-manifest-*.txt > "manifest-${round}.txt"
+            cat trial-gate/prism-trial-gate-"${round}"-shard-*/prism-native-tests-*.log > "tests-${round}.log"
+            if python3 scripts/check_gate_manifest.py --manifest "manifest-${round}.txt" \
+              --expected test/prism-gated-tests.txt --log "tests-${round}.log" \
+              --summary "proof-${round}.md" > "proof-${round}.out" 2>&1 && [[ "${shards}" -eq 4 ]]; then
+              verdict=yes
+            else
+              verdict=no
+              status=1
+            fi
+            printf '| %s | %s | %s |\n' "${round}" "${shards}" "${verdict}" >> "${GITHUB_STEP_SUMMARY}"
+            printf '== round %s: %s of 4 shards uploaded, proof %s\n' "${round}" "${shards}" "${verdict}"
+            grep '^check-gate-manifest' "proof-${round}.out" | head -n 40
+          done
+          exit "${status}"
