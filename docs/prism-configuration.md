@@ -272,21 +272,28 @@ running:
   listener accepting again after failed accepts`.
 - In dual-writer mode a listener that closes at a withdrawal binds its
   address again to hold it, and one that opens at an admission first binds an
-  address it does not hold; each bind takes a descriptor. Since 3.1.3 (#916)
-  a bind that fails so leaves the address unbound, refusing connections as a
-  held one does, and is tried again every 100 ms: the WARN `Stratum address
-  could not be bound for want of descriptors or kernel memory`, at most once
-  per 10 s per listener, whose `bind` field is `hold` (withdrawn) or `listen`
-  (admitted) and whose `failed_binds` counts the failures since the previous
-  such line, then the INFO `Stratum address bound again after failed binds`.
+  address it does not hold; each bind takes a descriptor, and listening
+  registers the socket with the runtime, which takes kernel memory. Since
+  3.1.3 (#916) a bind or listen that fails so leaves the address unbound,
+  refusing connections as a held one does, and is tried again every 100 ms:
+  the WARN `Stratum address could not be bound or listened on for want of
+  descriptors or kernel memory`, at most once per 10 s per listener, whose
+  `bind` field is `hold` (withdrawn) or `listen` (admitted) and whose
+  `failed_binds` counts the failures since the previous such line, then the
+  INFO `Stratum address bound again after failed binds` (or, for failures no
+  warning named, `Stratum address bound; failed binds since the last
+  report`).
   A frontend that admits miners while its address is not bound logs `Stratum
   listener cannot listen yet` once per admission, and
   `qbit_prism_stratum_listener_accepting` reads 0 while
   `qbit_prism_admission_admitting` reads 1. Before 3.1.3 such a bind stopped
   the frontend and aborted the listener's sessions without a drain.
 - Any other bind error still stops the frontend, for example `EADDRINUSE`
-  when another process listens on the Stratum port; the error names `hold
-  the … Stratum address` or `listen on the … Stratum address`.
+  when another process listens on the Stratum port, or took it while it was
+  unbound; the error names `hold the … Stratum address` or `listen on the …
+  Stratum address`. Linux also reports a bind that ran out of kernel memory
+  for the port's bookkeeping as `EADDRINUSE`, which stops the frontend as
+  before.
 
 A condition that never clears therefore no longer restarts the frontend.
 When these lines name `EMFILE`, compare `qbit_prism_process_open_fds` with

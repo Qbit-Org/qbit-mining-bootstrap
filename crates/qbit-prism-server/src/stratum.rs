@@ -2306,7 +2306,11 @@ pub async fn run_listener<B: MiningBackend>(
 /// unless the withdrawal rests on a definite fault (the own log behind, or a
 /// database that answered that it is not this node's writable one): then
 /// they stop, each after the request in hand, which can still land, and read
-/// no other; what is left after a short drain is aborted.
+/// no other; what is left after a short drain is aborted. A bind of the
+/// address, to hold it after a withdrawal or to listen at an admission, that
+/// fails for want of descriptors or kernel memory leaves it unbound, still
+/// refusing connections, and is tried again after a pause; the listener keeps
+/// its sessions meanwhile (#916).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_gated_listener<B: MiningBackend>(
     address: crate::listen::ReservedAddress,

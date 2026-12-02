@@ -4,8 +4,11 @@
 //! it as up; a withdrawal refuses again while established sessions carry on,
 //! unless it rests on a definite fault, which closes them too, each after
 //! the request in hand; and a decision the health publisher stops renewing
-//! closes the listener by itself. These tests read no environment input, so
-//! they are not gated.
+//! closes the listener by itself. A listener whose address cannot be bound
+//! for want of descriptors keeps its sessions and binds it again later
+//! (#916). No test reads environment input other than the marker the
+//! out-of-descriptor tests set on the child process they run themselves in,
+//! so none is gated.
 use qbit_prism_server::{
     codec,
     ledger::SessionId,
@@ -546,36 +549,47 @@ fn in_child<F: std::future::Future<Output = ()>>(test: &str, scenario: impl FnOn
         println!("{DESCRIPTOR_CHILD_DONE}");
         return;
     }
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
         .env(DESCRIPTOR_CHILD, test)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let pid = child.id();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || sender.send(child.wait_with_output()));
-    let output = match receiver.recv_timeout(Duration::from_secs(120)) {
-        Ok(output) => output.unwrap(),
-        Err(_) => {
-            // SAFETY: kill(2) on the child's own PID, which it still holds:
-            // its waiter has not reaped it.
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-            let output = receiver.recv().unwrap().unwrap();
-            panic!(
-                "the child hung and was killed:\n{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+    // Both pipes are read beside the wait, so a child that prints much (its
+    // whole log, when it fails) never blocks on a full pipe.
+    fn read_all(mut pipe: impl io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    }
+    let stdout = read_all(child.stdout.take().unwrap());
+    let stderr = read_all(child.stderr.take().unwrap());
+    // Waited for with a deadline: a hung child is killed and fails the test
+    // with what it printed. Only this loop reaps the child, so the kill
+    // cannot reach another process.
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
         }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     };
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout.join().unwrap()).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr.join().unwrap()).into_owned();
+    let Some(status) = status else {
+        panic!("the child hung and was killed:\n{stdout}\n{stderr}");
+    };
     assert!(
-        output.status.success() && stdout.contains(DESCRIPTOR_CHILD_DONE),
-        "the child failed ({}):\n{stdout}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
+        status.success() && stdout.contains(DESCRIPTOR_CHILD_DONE),
+        "the child failed ({status}):\n{stdout}\n{stderr}"
     );
 }
 
