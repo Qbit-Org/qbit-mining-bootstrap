@@ -23,10 +23,13 @@ import sys
 import tempfile
 import unittest
 
-from scripts.generate_prism_alerts import (instant_target_selectors, scrape_carried, scrape_carry_window,
-                                           scrape_uncarried)
-
 ROOT = Path(__file__).resolve().parents[1]
+# The module also runs as a script, from tests/, where `scripts` is not importable.
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.generate_prism_alerts import (instant_target_selectors, scrape_carried,  # noqa: E402
+                                           scrape_carry_window, scrape_uncarried)
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
 ALERTS = "scripts/generate_prism_alerts.py"
@@ -329,10 +332,6 @@ class GeneratedArtifactCheckTests(unittest.TestCase):
             self.assertIn("stale", result.stderr)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ScrapeCarryTests(unittest.TestCase):
     """#909: the guard reads every spelling of a coordinator selector, and the carry refuses what it cannot carry."""
 
@@ -353,7 +352,7 @@ class ScrapeCarryTests(unittest.TestCase):
         target = self.TARGET
         for expr in (f"(last_over_time(foo{{{target}}}[10m]) > bool 1)", f"(max_over_time(up{{{target}}}[5m]) == 1)",
                      f"foo{{{target}}} offset 5m > 0", f"timestamp(foo{{{target}}}) > 0", f"absent(foo{{{target}}})",
-                     f"(up{{{target}}} == 0)"):
+                     f"(up{{{target}}} == 0)", f"foo{{{target}}} OFFSET 5m > 0", f"timestamp (foo{{{target}}}) > 0"):
             with self.subTest(expr=expr), self.assertRaises(SystemExit):
                 scrape_carried(expr)
 
@@ -365,3 +364,19 @@ class ScrapeCarryTests(unittest.TestCase):
                                   f"(max_over_time(up{{{target}}}[{window}]) == 1)")
         self.assertEqual(scrape_carried(carried), carried)
         self.assertEqual(scrape_uncarried(carried), expr)
+
+    def test_the_carry_reads_selectors_outside_quoted_label_values(self) -> None:
+        target, window = self.TARGET, scrape_carry_window()
+        # A brace in a regex matcher's value is not a selector of its own.
+        expr = f'(foo{{{target},instance=~"fe-\\\\d{{2}}"}} > bool 1)'
+        carried = scrape_carried(expr)
+        self.assertEqual(carried, f'(last_over_time(foo{{{target},instance=~"fe-\\\\d{{2}}"}}[{window}]) > bool 1)')
+        self.assertEqual(scrape_carried(carried), carried)
+        # A selector naming its metric by __name__ carries and reads back alike.
+        named = '{__name__="qbit_prism_foo",' + target + "} > 0"
+        self.assertEqual(scrape_carried(scrape_carried(named)), scrape_carried(named))
+        self.assertEqual(scrape_uncarried(scrape_carried(named)), named)
+
+
+if __name__ == "__main__":
+    unittest.main()

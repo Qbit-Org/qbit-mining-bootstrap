@@ -503,9 +503,9 @@ fn paging_mirrors(reasons: &BTreeSet<String>) -> Result<Vec<Mirror>> {
         snapshot_stale()?,
         Mirror::new(
             "PrismDatabaseUnavailable",
-            &["collector=\"database\"}[1m]) == bool 0", "up{"],
-            // A scrape that answered, within the last minute, is the rule's
-            // `max_over_time(up[1m]) == 1` (#909).
+            &["collector=\"database\"}[", ") == bool 0", "up{"],
+            // A scrape that answered within the carry is the rule's
+            // `max_over_time(up[...]) == 1` (#909).
             |_, s| {
                 s.labelled("qbit_prism_collector_available", "collector", "database") == Some(0.0)
             },
