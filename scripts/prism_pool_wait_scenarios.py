@@ -1,13 +1,15 @@
 """Disposable PromQL regressions for #336; no database or deployment access."""
 
+from generate_prism_alerts import scrape_carry_window
+
 TITLE = "PrismDatabasePoolWaitHigh"
 HISTOGRAM = "qbit_prism_database_pool_acquire_seconds"
 BUCKETS = ("0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30", "+Inf")
 IDENTITY = {"job": "qbit-prism", "instance": "one", "network": "mainnet"}
-# #909: a successful scrape in the last minute, so one failed scrape does not
-# restart the dwell.
+# #909: a successful scrape within the carry, one standard evaluation
+# interval, so one failed scrape does not restart the dwell.
 SCRAPE_GATE = (' and on(job, instance, network) '
-               '(max_over_time(up{job="qbit-prism",network="mainnet"}[1m]) == 1)')
+               f'(max_over_time(up{{job="qbit-prism",network="mainnet"}}[{scrape_carry_window()}]) == 1)')
 SNAPSHOT_GATE = (' and on(job, instance, network) '
                  '((qbit_prism_metrics_snapshot_available{job="qbit-prism",network="mainnet"} == 1) '
                  'and on(job, instance, network) '

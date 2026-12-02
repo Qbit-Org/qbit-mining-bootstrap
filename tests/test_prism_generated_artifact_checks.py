@@ -23,6 +23,9 @@ import sys
 import tempfile
 import unittest
 
+from scripts.generate_prism_alerts import (instant_target_selectors, scrape_carried, scrape_carry_window,
+                                           scrape_uncarried)
+
 ROOT = Path(__file__).resolve().parents[1]
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
@@ -328,3 +331,37 @@ class GeneratedArtifactCheckTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScrapeCarryTests(unittest.TestCase):
+    """#909: the guard reads every spelling of a coordinator selector, and the carry refuses what it cannot carry."""
+
+    TARGET = 'job="qbit-prism",network="__NETWORK__"'
+
+    def test_the_guard_reads_every_spelling_of_the_coordinator_job(self) -> None:
+        for expr in ('foo{network="x", job="qbit-prism"} > 0', 'foo{ job="qbit-prism" } > 0',
+                     'foo{job=~"qbit-prism"} > 0', '{__name__="up",job="qbit-prism"} == 1',
+                     'foo{network="x"} > 0', 'foo{job="qbit-prism"} offset 5m > 0'):
+            with self.subTest(expr=expr):
+                self.assertTrue(instant_target_selectors(expr))
+        for expr in ('foo{job="qbit-prism-public-read"} > 0', 'foo{job=~"qbit-prism-.*"} > 0',
+                     'rate(foo{job="qbit-prism"} [5m]) > 0', 'last_over_time(foo{job="qbit-prism"}[1m]) > 0'):
+            with self.subTest(expr=expr):
+                self.assertEqual(instant_target_selectors(expr), [])
+
+    def test_the_carry_refuses_a_window_or_modifier_it_cannot_carry(self) -> None:
+        target = self.TARGET
+        for expr in (f"(last_over_time(foo{{{target}}}[10m]) > bool 1)", f"(max_over_time(up{{{target}}}[5m]) == 1)",
+                     f"foo{{{target}}} offset 5m > 0", f"timestamp(foo{{{target}}}) > 0", f"absent(foo{{{target}}})",
+                     f"(up{{{target}}} == 0)"):
+            with self.subTest(expr=expr), self.assertRaises(SystemExit):
+                scrape_carried(expr)
+
+    def test_the_carry_reads_a_gauge_as_its_last_sample_and_up_as_a_successful_scrape(self) -> None:
+        target, window = self.TARGET, scrape_carry_window()
+        expr = f"(foo{{{target}}} >= bool 1) and on(job, instance, network) (up{{{target}}} == 1)"
+        carried = scrape_carried(expr)
+        self.assertEqual(carried, f"(last_over_time(foo{{{target}}}[{window}]) >= bool 1) and on(job, instance, network) "
+                                  f"(max_over_time(up{{{target}}}[{window}]) == 1)")
+        self.assertEqual(scrape_carried(carried), carried)
+        self.assertEqual(scrape_uncarried(carried), expr)

@@ -721,8 +721,8 @@ while the histogram records valid waits. The health publisher also awaits this
 pool, so #351 overlays the live pool histogram on every scrape, including before
 the first publication and while the cached body is stale. All buckets, count and
 sum come from one registry read; rendering does not create observations or renew
-the cached-body timestamp. This rule requires a successful scrape in the last
-minute (`max_over_time(up[1m]) == 1`, #909)
+the cached-body timestamp. This rule requires a successful scrape within one
+standard evaluation interval (`max_over_time(up[1m]) == 1`, #909)
 and the existing per-instance minimum of ten observations in five minutes,
 independently of collector or cached-body availability. Scrapes that fail for a
 minute, or a missing `up`, suppress it, and frozen counts age out of the sample window. Cached gauges retain

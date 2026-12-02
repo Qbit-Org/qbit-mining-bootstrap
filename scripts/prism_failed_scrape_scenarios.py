@@ -321,7 +321,10 @@ def failed_names(output):
 
 
 def check_failed_scrape_scenarios(promtool, directory, rules):
-    """Run every rule's regressions and bounds, then each negative control. Returns the number of tests run."""
+    """Run every rule's regressions and bounds, then each negative control.
+
+    Returns the number of scenarios run and of negative-control runs that failed as required.
+    """
     by_title = {rule["title"]: rule for rule in rules}
     assert set(SPECS) == set(SCRAPE_CARRIED_TITLES) <= set(by_title), sorted(set(SPECS) ^ set(SCRAPE_CARRIED_TITLES))
     directory.mkdir(parents=True, exist_ok=True)
@@ -345,10 +348,10 @@ def check_failed_scrape_scenarios(promtool, directory, rules):
             expr = transform(carried[title])
             regressions, _ = rule_tests(title, by_title[title]["for"], expr)
             paths.append(write_suite(control, by_title[title], expr, regressions)[1])
-            controls += len(regressions)
             # A variant that leaves this rule's expression as it is must pass.
             if expr != carried[title]:
                 expected |= {test["name"] for test in regressions}
+        controls += len(expected)
         result = subprocess.run([promtool, "test", "rules", *map(str, paths)], capture_output=True, text=True)
         output = result.stdout + result.stderr
         failed = failed_names(output)

@@ -483,14 +483,17 @@ SCRAPE_CARRIED_TITLES = (
     "PrismDatabaseUnavailable", "PrismDatabasePoolWaitHigh", "PrismRuntimeLagHigh",
     "PrismAcceptedRevisionWorkPendingCritical", "PrismAcceptedBlockUnlanded",
 )
-# Each carried rule's texts end with this note, so a regeneration replaces it.
+# Each carried rule's texts end with a note that starts with this, so a
+# regeneration replaces it.
 SCRAPE_CARRY_NOTE = "One failed scrape (#909):"
-# A selector without a range; PRISM_JOB keeps it to the coordinator's scrape
-# job, not the public-read one.
-INSTANT_SELECTOR = re.compile(r"\b([A-Za-z_:][A-Za-z0-9_:]*)\{([^{}]*)\}(?!\[)")
-PRISM_JOB = re.compile(r'(?:^|,)job="qbit-prism"(?:,|$)')
-# What scrape_carried writes, read back so the window follows the constant.
-CARRIED_SELECTOR = re.compile(r"(last_over_time|max_over_time)\((([A-Za-z_:][A-Za-z0-9_:]*)\{([^{}]*)\})\[[0-9a-z]+\]\)")
+# A selector, its metric named before its braces or by __name__, that no
+# range follows.
+INSTANT_SELECTOR = re.compile(r"(?<![A-Za-z0-9_:])([A-Za-z_:][A-Za-z0-9_:]*)?\{([^{}]*)\}(?!\s*\[)")
+MATCHER = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)\s*(=~|!~|!=|=)\s*"((?:[^"\\]|\\.)*)"')
+# What scrape_carried writes, read back so a regeneration replaces it.
+CARRIED_SELECTOR = re.compile(r"(last_over_time|max_over_time)\((([A-Za-z_:][A-Za-z0-9_:]*)\{([^{}]*)\})\[([0-9a-z]+)\]\)")
+# A carry the rule's own text could already hold.
+OVER_TIME_SELECTOR = re.compile(r"(last_over_time|max_over_time)\(\s*(?:([A-Za-z_:][A-Za-z0-9_:]*))?\{([^{}]*)\}")
 
 
 def scrape_carry_window():
@@ -498,16 +501,35 @@ def scrape_carry_window():
     return promql_duration(STANDARD_EVALUATION_MINUTES * 60)
 
 
+def selects_prism_target(labels):
+    """Whether a selector's matchers can select the coordinator's scrape job: a job matcher that admits
+    qbit-prism, or none at all."""
+    for label, operator, value in MATCHER.findall(labels):
+        if label == "job":
+            admitted = value == "qbit-prism" if operator in ("=", "!=") else re.fullmatch(value, "qbit-prism") is not None
+            if admitted != (operator in ("=", "=~")):
+                return False
+    return True
+
+
+def selector_metric(match):
+    """The metric a selector names, before its braces or as __name__."""
+    names = [value for label, operator, value in MATCHER.findall(match.group(2))
+             if label == "__name__" and operator == "="]
+    return match.group(1) or (names[0] if names else None)
+
+
 def instant_target_selectors(expr):
     """The qbit-prism target selectors in expr that a failed scrape leaves without a sample."""
-    return [match for match in INSTANT_SELECTOR.finditer(expr) if PRISM_JOB.search(match.group(2))]
+    return [match for match in INSTANT_SELECTOR.finditer(expr) if selects_prism_target(match.group(2))]
 
 
 def scrape_uncarried(expr, keep=frozenset()):
     """expr without the carry scrape_carried writes, except on the metrics named in keep."""
     def unwrap(match):
-        function, selector, name, labels = match.groups()
-        if name in keep or not PRISM_JOB.search(labels) or (function == "max_over_time") != (name == "up"):
+        function, selector, name, labels, window = match.groups()
+        if (name in keep or window != scrape_carry_window() or not selects_prism_target(labels)
+                or (function == "max_over_time") != (name == "up")):
             return match.group(0)
         return selector
     return CARRIED_SELECTOR.sub(unwrap, expr)
@@ -516,15 +538,24 @@ def scrape_uncarried(expr, keep=frozenset()):
 def scrape_carried(expr):
     """#909: expr reading every qbit-prism target series over the carry: a gauge's last sample, up as a successful scrape."""
     expr = scrape_uncarried(expr)
-    if "last_over_time(" in expr or "max_over_time(up{" in expr:
-        raise SystemExit(f"{expr!r} carries a series itself, so scrape_carried cannot tell its window from the carry (#909)")
+    for match in OVER_TIME_SELECTOR.finditer(expr):
+        if selects_prism_target(match.group(3)) and (match.group(1) == "last_over_time" or match.group(2) == "up"):
+            raise SystemExit(f"{match.group(0)!r} in {expr!r} carries a frontend series over a window other than the "
+                             f"carry ({scrape_carry_window()}): write it at an instant and let scrape_carried carry "
+                             "it, or re-window the carried rules where STANDARD_EVALUATION_MINUTES changed (#909)")
     window, pieces, end = scrape_carry_window(), [], 0
     for match in instant_target_selectors(expr):
-        selector = match.group(0)
-        if match.group(1) == "up":
+        selector, metric = match.group(0), selector_metric(match)
+        before, after = expr[:match.start()].rstrip(), expr[match.end():]
+        # Wrapped, an offset or @ modifier would not parse, and absent or
+        # timestamp would read the window rather than the sample.
+        if (metric is None or re.match(r"\s*(offset\b|@)", after)
+                or re.search(r"\b(absent|timestamp)\($", before)):
+            raise SystemExit(f"{selector!r} in {expr!r} cannot be carried as written (#909)")
+        if metric == "up":
             # Only a test for a successful scrape or a count of targets
             # reads max_over_time(up) as it reads up.
-            if not (expr.startswith(" == 1)", match.end()) or expr.endswith("count(", 0, match.start())):
+            if not (after.startswith(" == 1)") or before.endswith("count(")):
                 raise SystemExit(f"up in {expr!r} is neither tested == 1 nor counted, so the carry cannot read it (#909)")
             carried = f"max_over_time({selector}[{window}])"
         else:
@@ -534,8 +565,8 @@ def scrape_carried(expr):
     return "".join(pieces) + expr[end:]
 
 
-def scrape_carry_note(reads_up):
-    """The sentence each carried rule's texts end with (#909)."""
+def scrape_carry_notes(reads_up, windowed):
+    """The full note each carried rule's basis ends with and the short one its description ends with (#909)."""
     seconds = STANDARD_EVALUATION_MINUTES * 60
     span = spoken_duration(seconds)
     # A scrape interval of the window is left for the next successful
@@ -544,13 +575,21 @@ def scrape_carry_note(reads_up):
     if in_a_row < 1:
         raise SystemExit(f"a {span} carry does not ride over a failed {SCRAPE_SECONDS}-second scrape (#909)")
     up = ", and up as a successful scrape in it" if reads_up else ""
-    return (f"{SCRAPE_CARRY_NOTE} each series this rule reads from a frontend counts as its last sample in the last "
+    drain = " Its rate and histogram windows still drain as before." if windowed else ""
+    full = (f"{SCRAPE_CARRY_NOTE} every gauge this rule reads from a frontend counts as its last sample in the last "
             f"{span}{up}, so a failed scrape, or up to {in_a_row} in a row at {SCRAPE_SECONDS}-second scrapes, "
-            "neither restarts the dwell nor resolves a firing alert where the frontend is the rule's only series; a "
-            "reading the frontend publishes, a cleared one included, counts at the next evaluation. A frontend not "
-            f"scraped for {span} drops out of this rule and {ENDPOINT_TITLE} reports it once its "
-            f"{endpoint_dwell_minutes()}-minute dwell ends, so an alert that resolves then has not seen its "
-            "condition clear.")
+            "neither restarts the dwell nor resolves a firing alert where the frontend is the rule's only series, "
+            "while a gauge the frontend publishes, a stale snapshot or a cleared reading included, counts at the "
+            f"next evaluation.{drain} A restart whose warm-up scrapes fail carries the old process's last readings "
+            f"for up to {span} too, so a rule pending before the restart can complete its dwell on them. From "
+            f"{span} after a frontend's last successful scrape its readings no longer count here, and "
+            f"{ENDPOINT_TITLE} reports it once its {endpoint_dwell_minutes()}-minute dwell ends, so an alert that "
+            "resolves then has not seen its condition clear.")
+    short = (f"{SCRAPE_CARRY_NOTE} this rule reads each frontend gauge as its last sample in the last {span}{up}, so "
+             "a failed scrape neither restarts its dwell nor resolves it; an alert that resolves while "
+             f"{ENDPOINT_TITLE} fires for the frontend has not seen its condition clear (docs/prism-alert-migration.md, "
+             "truthful signals).")
+    return full, short
 
 
 def scrape_carry_rules(spec):
@@ -563,8 +602,9 @@ def scrape_carry_rules(spec):
             raise SystemExit(f"{rule['title']} answers no data with {rule['no_data_state']}: the carry is for rules "
                              "quiet on no data (#909)")
         rule["expr"] = scrape_carried(rule["expr"])
-        note = scrape_carry_note("max_over_time(up{" in rule["expr"])
-        for key in ("basis", "description"):
+        windowed = re.search(r"\b(rate|increase)\(|max_over_time\(qbit_prism_runtime", rule["expr"]) is not None
+        notes = dict(zip(("basis", "description"), scrape_carry_notes("max_over_time(up{" in rule["expr"], windowed)))
+        for key, note in notes.items():
             rule[key] = rule[key].split(" " + SCRAPE_CARRY_NOTE, 1)[0] + " " + note
 
 
@@ -629,6 +669,9 @@ DEPLOYED_PROSE = [r"default\)\s+takes\s+(\d+)\s+seconds"]
 CARRY_SECTION = {"docs/prism-alert-migration.md": "## Truthful signals and threshold qualification\n"}
 SCRAPE_CARRY_PROSE = [r"last\s+sample\s+in\s+the\s+last\s+(\d+)\s+minutes?",
                       r"not\s+scraped\s+for\s+(\d+)\s+minutes?\s+drops"]
+# And every doc that quotes the carried up gate (#909).
+SCRAPE_UP_PROSE = [r"max_over_time\(up\[(\d+)m\]\)"]
+SCRAPE_UP_DOCS = {**CARRY_SECTION, "docs/prism-native-metrics.md": None, "docs/prism-rust-migration.md": None}
 
 
 def check_prose(patterns, expected, what, constant, docs=PROSE_DOCS, value=lambda match: int(match.group(1))):
@@ -699,6 +742,8 @@ def check_scrape_carry_prose():
     """#909: the alert migration states the carry and when PrismMetricsEndpointDown takes a frontend over."""
     check_prose(SCRAPE_CARRY_PROSE, STANDARD_EVALUATION_MINUTES, "the scrape carry", "STANDARD_EVALUATION_MINUTES",
                 docs=CARRY_SECTION)
+    check_prose(SCRAPE_UP_PROSE, STANDARD_EVALUATION_MINUTES, "the scrape carry's up gate",
+                "STANDARD_EVALUATION_MINUTES", docs=SCRAPE_UP_DOCS)
     check_prose(ENDPOINT_DWELL_PROSE, endpoint_dwell_minutes(), f"{ENDPOINT_TITLE}'s dwell",
                 f"{ENDPOINT_TITLE}'s for", docs=CARRY_SECTION)
 
