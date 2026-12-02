@@ -1315,7 +1315,9 @@ async fn within_session_deadline<F: Future>(
 /// Admit, build and persist one job. The session loop polls this while it
 /// keeps answering submits (#621) and announces the job with
 /// [`announce_job`] once it is durable. `refresh` is this delivery's own
-/// receiver, for the rebuild lane's re-check (#604).
+/// receiver, for the rebuild lane's re-check (#604). One deadline,
+/// `initial_job_timeout_seconds` from the start, covers all of it: the
+/// rebuild-lane and admission waits, the build and the persistence (#887).
 async fn prepare_job<B: MiningBackend>(
     backend: &B,
     inputs: DeliveryInputs,
@@ -1332,6 +1334,12 @@ async fn prepare_job<B: MiningBackend>(
     } = inputs;
     let prior = prior.as_ref();
     let observation = DeliveryObservation::new(config.stats.clone());
+    // #887: taken before the build below starts its lane and admission waits,
+    // and shared by the persistence after it, so the session's one delivery
+    // slot (and every request it holds for the delivery) waits at most this
+    // long, not the deadline twice over.
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs_f64(config.initial_job_timeout_seconds);
     // #604: a session that holds current work (its newest job, for this
     // worker, is on the published parent and payout revision) can keep
     // mining meanwhile, so its rebuild (a same-tip republication, a
@@ -1380,8 +1388,7 @@ async fn prepare_job<B: MiningBackend>(
             .map(|job| (job, lane))
     };
     let revision_build = metrics.revision_work_build();
-    let (job, lane) = match within_session_deadline(config.initial_job_timeout_seconds, build).await
-    {
+    let (job, lane) = match crate::waiting::timeout_at(deadline, build).await {
         Ok(Ok(built)) => built,
         Ok(Err(error)) => return Err(observation.failed(error)),
         Err(waiting_on) => {
@@ -1395,8 +1402,18 @@ async fn prepare_job<B: MiningBackend>(
     let mask = miner_version_mask.map_or(0, |miner| {
         miner & config.version_rolling_mask & job.wire.version_mask
     });
-    match within_session_deadline(
-        config.initial_job_timeout_seconds,
+    // A build that finished only as the deadline passed leaves no time to
+    // persist. Started anyway, persistence would be polled once and dropped,
+    // which can begin ledger work (a batch enrollment, a clock read) for
+    // nothing.
+    if tokio::time::Instant::now() >= deadline {
+        return Err(observation.failed(StratumError::timed_out(
+            "job persistence timed out",
+            Dependency::Unattributed,
+        )));
+    }
+    match crate::waiting::timeout_at(
+        deadline,
         backend.persist_issued_job(
             &worker,
             &job,
@@ -2624,6 +2641,8 @@ pub async fn probe_first_difficulty(
     .context("Stratum difficulty probe timed out")?
 }
 
+#[cfg(test)]
+mod delivery_deadline_tests;
 #[cfg(test)]
 mod difficulty_hint_tests;
 #[cfg(test)]
