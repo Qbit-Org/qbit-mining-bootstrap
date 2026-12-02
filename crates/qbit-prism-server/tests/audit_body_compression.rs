@@ -1534,3 +1534,84 @@ async fn recovery_evidence_reads_an_envelope_however_postgresql_stored_it() -> R
     let closed = db.close().await;
     result.and(closed)
 }
+
+/// Second review, item 1: `decompress`'s look for rows written behind its
+/// cursor reads every row's header, page by page, and never a value of a row
+/// the run converted itself. Those values are raw again and stored
+/// compressed with LZ4, so reading their first bytes would fetch every one
+/// whole (pglz can stop early; LZ4 cannot).
+#[tokio::test]
+async fn decompress_looks_behind_its_cursor_without_reading_what_it_converted() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let ledger = &fixture.ledger;
+        let mut landed = Vec::new();
+        for nonce in 151..154 {
+            landed.push(land_block(ledger, nonce).await?);
+        }
+        archive::seal(ledger, P0).await?;
+        sqlx::query("ALTER TABLE qbit_pool_audit_bundles ALTER COLUMN canonical_audit_bytes SET COMPRESSION lz4")
+            .execute(&ledger.pool)
+            .await?;
+        for (index, row) in landed.iter().enumerate() {
+            let body = synthetic_body(20_000 + index, true);
+            let envelope = audit_body::encode_verified(&body)?;
+            store_synthetic(ledger, &row.block_hash, &body, &envelope).await?;
+        }
+        let since: String = sqlx::query_scalar(
+            "SELECT (pg_snapshot_xmin(pg_current_snapshot())::text::numeric%4294967296)::bigint::text",
+        )
+        .fetch_one(&ledger.pool)
+        .await?;
+        let (summary, _) = convert(ledger, &conversion(audit_body::AuditBodyCodec::Raw)).await?;
+        ensure!(
+            summary["outcome"] == "complete"
+                && summary["converted"] == 3
+                && summary["written_behind_sweeps"] == 0
+                && summary["written_behind_rows_read"] == 0,
+            "{summary}"
+        );
+        for row in &landed {
+            ensure!(toast_compression(ledger, &row.block_hash).await?.is_some());
+        }
+        let toast_pages: i64 = sqlx::query_scalar(
+            "SELECT (pg_relation_size(reltoastrelid)/8192)::bigint FROM pg_class WHERE oid='qbit_pool_audit_bundles'::regclass",
+        )
+        .fetch_one(&ledger.pool)
+        .await?;
+        ensure!(toast_pages > 100, "precondition: only {toast_pages} TOAST pages");
+        // One page of the look, after the run: every row it converted is
+        // written since `since`, and the look reads none of their values.
+        let plan: Value = sqlx::query_scalar(&format!(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {}",
+            audit_bodies::SWEEP_PAGE_SQL
+        ))
+        .bind("")
+        .bind(&since)
+        .bind(100i64)
+        .fetch_one(&ledger.pool)
+        .await?;
+        let node = &plan[0]["Plan"];
+        let buffers = node["Shared Hit Blocks"].as_i64().unwrap_or(0)
+            + node["Shared Read Blocks"].as_i64().unwrap_or(0);
+        let rows: Vec<(String, Option<i64>, bool)> = sqlx::query_as(audit_bodies::SWEEP_PAGE_SQL)
+            .bind("")
+            .bind(&since)
+            .bind(100i64)
+            .fetch_all(&ledger.pool)
+            .await?;
+        ensure!(
+            rows.iter().filter(|row| row.2).count() == 3,
+            "the look did not see the rows written during the run: {rows:?}"
+        );
+        ensure!(
+            buffers * 10 < toast_pages,
+            "one page of the look read {buffers} buffers against {toast_pages} TOAST pages"
+        );
+        Ok(())
+    }
+    .await;
+    fixture.close(result).await
+}

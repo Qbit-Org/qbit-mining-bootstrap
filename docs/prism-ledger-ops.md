@@ -3824,7 +3824,8 @@ matching the [3.0.0 release notes](../doc/release-notes-3.0.0.md#migration-and-r
    settlement can leave committed work even before a successful native ACK.
 2. **Numbered pre-migration canonical backfill rehearsal.** Restore a source
    copy and artifact backup in isolation, then run native `migrate` and
-   `import-audits --root /var/lib/qbit-prism/audit` there. This is the native
+   `PRISM_AUDIT_BODY_CODEC=raw qbit-prism-server import-audits --root /var/lib/qbit-prism/audit`
+   there. This is the native
    canonical backfill: it reconstructs bytes from recoverable inline or
    external bodies when the sidecar never existed, preserving the published
    SHA and verifying the trusted ledger key and coinbase. Require zero
@@ -3917,7 +3918,10 @@ matching the [3.0.0 release notes](../doc/release-notes-3.0.0.md#migration-and-r
    the isolated restore and set the original trusted
    `PRISM_LEDGER_WRITER_PUBLIC_KEY_HEX`; no signing seed is needed for import.
    Run `time qbit-prism-server migrate --offline-indexes` then
-   `time qbit-prism-server import-audits --root /var/lib/qbit-prism/audit`.
+   `time env PRISM_AUDIT_BODY_CODEC=raw qbit-prism-server import-audits --root /var/lib/qbit-prism/audit`:
+   the comparison below requires the evidence to equal the source's record
+   for record, and a row imported as a zstd envelope exports a different line
+   (#913), whatever the operator environment sets.
    Nothing else runs against the isolated restore, so `--offline-indexes`
    builds 013's, 024's and 031's indexes with a plain `CREATE INDEX`
    ([migration 013](prism-rust-migration.md#migration-013-the-share-ledger-index-trim-applied-online)).
