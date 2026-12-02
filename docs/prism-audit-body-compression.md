@@ -75,9 +75,10 @@ one (`pg_column_size` and `octet_length` tell which without reading it), so:
   damaged (`failed`, listed in `failures`) and on any row whose check could
   not run because the decoder had no memory for its declared length or could
   not be created (`unchecked`, listed in `unchecked_rows` with a `reason`).
-  An unchecked row is not known to be damaged; rerun once memory allows. With `--envelopes-only` it skips
-  a row only once it has read it as raw, reading an unclassified row whole to
-  know which it is, so it never passes over an envelope. That costs a full
+  An unchecked row is not known to be damaged; rerun once memory allows.
+  With `--envelopes-only` it skips a row only once it has read it as raw,
+  reading an unclassified row whole to know which it is, so it never passes
+  over an envelope. That costs a full
   read of every value PostgreSQL stores compressed in more than 1 MiB: on a
   database not yet converted, or only partly, that is most of the raw corpus
   as stored (S below); after a full conversion, the envelopes are small and
@@ -102,10 +103,12 @@ reader and checks, before any allocation proportional to the body:
 
 - the magic, the version (another version is refused by name: "stored
   canonical audit envelope has version N, which this release does not read"),
-  the codec and the reserved bytes. Only a later release can write another
-  version or codec, so meeting one means a rollback below that release: this
-  release's `verify` counts such a row as failed and its `decompress` lists it
-  as damaged; the later release's `decompress` converts it back;
+  the codec and the reserved bytes. Another version or codec means either a
+  rollback below a later release that wrote it, or a damaged header: these
+  bytes are checked before the digest and no checksum covers them, so a
+  corrupted byte looks the same. This release's `verify` counts such a row as
+  failed and its `decompress` lists it as damaged; if a later release wrote
+  it, that release's `decompress` converts it back;
 - a declared length from 1 byte to 1 GiB, PostgreSQL's limit on one value, so
   an envelope never decodes to more than a raw row could hold;
 - the header digest against the row's `audit_bundle_sha256`;
@@ -125,15 +128,22 @@ limits are unchanged. A raw value keeps its own check and message ("stored
 canonical audit bytes have a digest mismatch").
 
 Every writer encodes, then decodes the envelope again with the same decoder
-and requires the original bytes back before anything is written. At that
-moment a writer holds the body, its envelope and a second, decoded copy of
-the body (about twice the body), plus the compressor's tables (about 75 MB
-for a 303 MB body). Both writers work one row at a time. `share-archive seal`
-peaks there, beside the rebuilt body it holds anyway. `import-audits` has two
-peaks for a row: first the fetched row (a legacy row's inline JSON included)
-with the parsed bundle and the canonical bytes; then, once the bundle is
-dropped, the fetched row with the canonical bytes, the envelope, the decoded
-copy and the compressor's tables.
+and requires the original bytes back before anything is written. Encoding
+holds the body, the compressor's tables (about 75 MB for a 303 MB body) and
+the compressed frame; the tables are freed before the check, which holds the
+body, its envelope and a second, decoded copy of the body (about twice the
+body). Both writers work one row at a time, and each step holds this beside
+what the writer holds for that row:
+
+- `share-archive seal` first rebuilds the body from its shares, holding the
+  body as a JSON value with every share in it, the typed bundle and the
+  canonical bytes at once, which is usually more than the encode and the
+  check hold; it then keeps only the canonical bytes while it encodes and
+  checks them.
+- `import-audits` first holds the fetched row (a legacy row's inline JSON
+  included) with the parsed bundle and the canonical bytes; then, once the
+  bundle is dropped, the fetched row and the canonical bytes while it encodes
+  and checks them.
 
 ## Codec
 
@@ -298,13 +308,13 @@ can alternate: each row says what it holds.
    stop `decompress`: it answers 500 on every release whatever happens, so
    `decompress` always lists and counts it, leaves it, converts every other
    row, and fails at the end. An envelope with a version or codec this release
-   does not read, which only a later release writes, is listed as damaged too;
-   that release's `decompress` converts it. An error that is not a failed
-   check of the value
-   (the decoder could not get the memory for a body's declared length, or the
-   encoder failed) is not passed over in either direction, `--skip-damaged`
-   or not: it stops the run at that row, and every rerun stops there too
-   until its cause, usually memory, is dealt with.
+   does not read is listed as damaged too: either a later release wrote it,
+   and that release's `decompress` converts it, or its header is damaged. An
+   error that is not a failed check of the value (the decoder could not get
+   the memory for a body's declared length, or the encoder failed) is not
+   passed over in either direction, `--skip-damaged` or not: it stops the run
+   at that row, and every rerun stops there too until its cause, usually
+   memory, is dealt with.
 4. Encode, then decode with the readers' decoder and require the original
    bytes back.
 5. In one short transaction: `UPDATE ... SET canonical_audit_bytes=<new> WHERE

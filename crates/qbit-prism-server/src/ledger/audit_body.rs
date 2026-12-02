@@ -43,7 +43,7 @@
 //! EP-COMPAT: a release without this module reads an envelope as raw bytes,
 //! finds their digest wrong and refuses the row, so it never serves different
 //! bytes. A header with another version or codec is refused here by name.
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Result};
 use sha2::{Digest, Sha256};
 
 /// The first four bytes of every envelope.
@@ -414,15 +414,22 @@ pub fn encode(canonical: &[u8]) -> Result<Vec<u8>> {
 
 /// [`encode`], then decode the result with the reader's own decoder and
 /// require the original bytes back, so nothing is stored that the readers
-/// could not serve. At its peak this holds the body, its envelope and a
-/// second, decoded copy of the body, about twice the body, plus the
-/// compressor's tables (about 75 MB for a 303 MB body at the level and window
-/// used here).
+/// could not serve. While it compresses it holds the body, the compressor's
+/// tables (about 75 MB for a 303 MB body at the level and window used here)
+/// and the frame; the tables are freed before the check, which holds the
+/// body, its envelope and a second, decoded copy of the body, about twice the
+/// body.
 pub fn encode_verified(canonical: &[u8]) -> Result<Vec<u8>> {
     let envelope = encode(canonical)?;
     let expected = hex::encode(&envelope[16..48]);
-    let decoded = decode_envelope(&envelope, &expected)
-        .context("a new audit envelope does not decode to the body it was made from")?;
+    let decoded = decode_envelope(&envelope, &expected).map_err(|error| {
+        let what = if error.is::<DecoderResources>() {
+            "a new audit envelope could not be checked (no memory or decoder for its decode)"
+        } else {
+            "a new audit envelope does not decode to the body it was made from"
+        };
+        error.context(what)
+    })?;
     ensure!(
         decoded == canonical,
         "a new audit envelope decodes to other bytes than the body it was made from"
