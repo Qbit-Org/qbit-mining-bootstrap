@@ -1379,7 +1379,7 @@ async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
                     plan["precondition"] = json!(if to == AuditBodyCodec::Zstd {
                         "every frontend, public API and tool host that reads this database or its replicas runs a release that reads envelopes; an older one answers 500 for every converted artifact"
                     } else {
-                        "PRISM_AUDIT_BODY_CODEC is removed from every environment (command lines, units, timers, scripts and environment files) of every seal and import against this database, not set to raw, so no new envelope is written behind the conversion and the release below starts"
+                        "PRISM_AUDIT_BODY_CODEC is removed from every environment (command lines, units, timers, scripts and environment files) of every seal and import against this database, not set to raw or left blank, so no new envelope is written behind the conversion and the release below starts"
                     });
                     println!("{}", serde_json::to_string_pretty(&plan)?);
                     bail!("nothing was changed; rerun audit-bodies {name} with --confirm");

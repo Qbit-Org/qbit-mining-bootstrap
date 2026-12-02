@@ -39,7 +39,11 @@ IGNORED = {
 # and over is listed. The 2026-10-01 figures (#647) listed five targets and
 # priced the rest at 20 s; adding one target (audit_body_compression)
 # reshuffled those 20 s targets and left one shard at 44 minutes against the
-# job's 45-minute cap. The targets under 60 s average about 15 s.
+# job's 45-minute cap. The targets under 60 s average about 15 s. Several
+# figures (the dual-sim lib, the load binary, api_2x, scenarios, the server
+# binary, audit_body_normalization) are mostly the one-time build that fell
+# on whichever target ran first in its shard that run; under another split
+# the build lands elsewhere, so a shard can run a few minutes over its plan.
 # Re-measure from the job summary's per-command table when shards drift.
 DURATION_SECONDS = {
     ("qbit-prism-server", "test", "live_regtest"): 800,

@@ -1876,7 +1876,7 @@ async fn a_stop_ends_a_walk_over_rows_the_conversion_passes_over() -> Result<()>
             "a compress batch stopped after its last row failed: {summary}"
         );
 
-        // compress over envelopes only.
+        // Convert the two raw rows left, then compress over envelopes only.
         let (summary, _) = convert(ledger, &conversion(audit_body::AuditBodyCodec::Zstd)).await?;
         ensure!(
             summary["outcome"] == "complete" && summary["converted"] == 2,
@@ -1894,6 +1894,55 @@ async fn a_stop_ends_a_walk_over_rows_the_conversion_passes_over() -> Result<()>
             "a stopped compress succeeded: {summary}"
         );
         drop(stop);
+        Ok(())
+    }
+    .await;
+    fixture.close(result).await
+}
+
+/// A batch whose limit is reached on the last row it converts still walks
+/// to the end and, for `decompress`, looks behind its cursor: with nothing
+/// left it ends `complete` and does not fail. A zero batch over a table with
+/// nothing to convert is complete too.
+#[tokio::test]
+async fn a_batch_that_reaches_its_limit_on_the_last_row_is_complete() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let ledger = &fixture.ledger;
+        for nonce in 211..214 {
+            land_block(ledger, nonce).await?;
+        }
+        archive::seal(ledger, P0).await?;
+        for to in [
+            audit_body::AuditBodyCodec::Zstd,
+            audit_body::AuditBodyCodec::Raw,
+        ] {
+            let mut options = conversion(to);
+            options.max_rows = Some(3);
+            let (summary, _) = convert(ledger, &options).await?;
+            ensure!(
+                summary["outcome"] == "complete" && summary["converted"] == 3,
+                "{summary}"
+            );
+            ensure!(
+                audit_bodies::convert_refusal(&summary).is_none(),
+                "a {} batch that converted every row failed: {summary}",
+                to.name()
+            );
+        }
+        let mut options = conversion(audit_body::AuditBodyCodec::Raw);
+        options.max_rows = Some(0);
+        let (summary, _) = convert(ledger, &options).await?;
+        ensure!(
+            summary["outcome"] == "complete" && summary["converted"] == 0,
+            "{summary}"
+        );
+        ensure!(
+            audit_bodies::convert_refusal(&summary).is_none(),
+            "an empty decompress batch failed: {summary}"
+        );
         Ok(())
     }
     .await;
