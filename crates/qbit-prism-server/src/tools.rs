@@ -1392,6 +1392,7 @@ async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
                     max_wal_backlog_bytes: args.max_wal_backlog_bytes,
                     stop: Some(stop),
                     skip_damaged: args.skip_damaged,
+                    reply_bounds: audit_bodies::ReplyBounds::default(),
                 };
                 let converted = audit_bodies::convert(&ledger, &options, |line| {
                     eprintln!("audit-bodies {name}: {line}")

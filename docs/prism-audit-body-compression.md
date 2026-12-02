@@ -416,6 +416,27 @@ never torn. `seal` and `import-audits` write only rows whose bytes are NULL
 and a conversion only rows whose bytes are not, so they cannot overwrite each
 other; a session advisory lock admits one conversion per database at a time.
 
+A connection that the server or the network closes (a terminated backend,
+a restart, a failover) ends a conversion with an error at its next
+statement, and the summary of what it did is printed with it. A primary
+that disappears without closing the connection (powered off, partitioned
+away) sends nothing, and the ledger's connections have no TCP keepalive or
+user timeout (#886, the general fix for ledger connections). A conversion
+therefore bounds each of its own waits for a reply: 120 s for a statement
+that reads no value or one of at most 1 MiB, 3600 s for a page of
+`decompress`'s row headers (up to 100 values read whole, 36 s each), and
+1260 s for a statement that carries a body (the server's own 600 s
+statement and 600 s idle limits on a row's write, and a minute more). Past
+its bound the run ends with `no reply from the database within N s while
+...` and its summary, and gives the connection up without using it again:
+the row being written was not committed and is as it was, unless the reply
+lost was its `COMMIT`'s, which a rerun settles as above. A statement kept
+waiting on a lock that long, for example behind a `VACUUM FULL`, ends the
+run the same way. Until a bound passes, a first `SIGINT` or `SIGTERM` is
+read only between statements; a second one exits at once, without a
+summary. The read-only commands have no such bounds: a signal abandons
+them at once.
+
 Throttles, all optional:
 
 - `--duty-cycle F` (default 0.5): after a row that took t, rest
@@ -642,7 +663,8 @@ values reported as unclassified; `decompress` leaving busy and damaged rows
 and failing, converting an envelope written behind its cursor, looking behind
 its cursor without reading a value it converted (the buffers one page of the
 look reads, by `EXPLAIN`, against LZ4-stored raw values), and its batch
-limit counted in new stored bytes; a conversion whose backend is terminated;
+limit counted in new stored bytes; a conversion whose backend is terminated,
+and one whose reply does not come within its bound;
 and metadata columns that disagree with an envelope's body.
 
 ## Not measured here

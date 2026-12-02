@@ -84,6 +84,81 @@ const WRITE_STATEMENT_TIMEOUT: &str = "600s";
 /// its network there has its session ended within this long, and with it
 /// the row lock and the advisory lock.
 const WRITE_IDLE_TIMEOUT: &str = "600s";
+/// How long a conversion waits for each database reply before it gives its
+/// connection up (#913). The ledger's connections have no TCP keepalive or
+/// user timeout (#886 is the general fix), so a primary powered off or
+/// partitioned away mid-statement sends no reset, and a wait without a
+/// bound would never return. Each bound is one that no legitimate statement
+/// of its kind reaches; past it the run ends with [`NoReply`] and its
+/// summary, as on any other lost connection, and the connection is dropped
+/// without being used again: a row whose write was abandoned was never
+/// committed and is as it was, unless the reply lost was its `COMMIT`'s,
+/// when a rerun classifies the row by its bytes. `Default` is the
+/// production bounds; tests shorten them to see one pass.
+#[derive(Clone, Copy, Debug)]
+pub struct ReplyBounds {
+    /// A statement that reads no value or one value of at most 1 MiB, or
+    /// only a few rows of catalog: opening the run's session, the standby
+    /// check, the advisory lock and its release, the oldest-transaction
+    /// read, the WAL backlog read, a look's page of headers and its
+    /// first-bytes read, `compress`'s page of headers (first bytes only of
+    /// values stored uncompressed or in at most 1 MiB), and the write
+    /// transaction's `BEGIN`, settings and `ROLLBACK`. Seconds at most: 120 s.
+    pub small: Duration,
+    /// `decompress`'s page of headers, which reads the first bytes of every
+    /// value and so fetches whole each one PostgreSQL compressed: up to 100
+    /// values of up to 1 GiB. 3600 s, 36 s a value (1 GiB at about 30 MB/s).
+    pub exact_page: Duration,
+    /// A statement that carries one body: reading a row's value (up to
+    /// 1 GiB, this session has no statement timeout), the write's `UPDATE`
+    /// (which sends the new value), its read-back and its `COMMIT`. The
+    /// server ends a write statement within `WRITE_STATEMENT_TIMEOUT` and a
+    /// wait on this client within `WRITE_IDLE_TIMEOUT`; this is both and a
+    /// minute more, 1260 s, and a body read gets as long as a body sent.
+    pub body: Duration,
+}
+
+impl Default for ReplyBounds {
+    fn default() -> Self {
+        Self {
+            small: Duration::from_secs(120),
+            exact_page: Duration::from_secs(3600),
+            body: Duration::from_secs(600 + 600 + 60),
+        }
+    }
+}
+
+/// A database reply that did not come within its [`ReplyBounds`].
+#[derive(Debug)]
+pub struct NoReply {
+    pub waiting_for: &'static str,
+    pub bound: Duration,
+}
+
+impl std::fmt::Display for NoReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no reply from the database within {} s while {}; the connection may be gone (a host powered off or partitioned away sends no reset, #886) or the statement may be waiting on a lock, so the run gave the connection up without using it again",
+            self.bound.as_secs(),
+            self.waiting_for
+        )
+    }
+}
+
+impl std::error::Error for NoReply {}
+
+/// `future`, given up after `bound` with [`NoReply`].
+async fn replied<F: std::future::Future>(
+    bound: Duration,
+    waiting_for: &'static str,
+    future: F,
+) -> Result<F::Output> {
+    tokio::time::timeout(bound, future)
+        .await
+        .map_err(|_| NoReply { waiting_for, bound }.into())
+}
+
 /// How often a paused conversion reads the backlog again.
 const BACKLOG_POLL: Duration = Duration::from_secs(5);
 /// How often a paused conversion says so.
@@ -694,6 +769,8 @@ pub struct ConvertOptions {
     /// instead of stopping at it. `decompress` always does this with a
     /// damaged envelope.
     pub skip_damaged: bool,
+    /// How long each database reply may take ([`ReplyBounds`]).
+    pub reply_bounds: ReplyBounds,
 }
 
 impl ConvertOptions {
@@ -827,9 +904,16 @@ async fn convert_row(
     block_hash: &str,
     to: AuditBodyCodec,
     skip_damaged: bool,
+    bounds: &ReplyBounds,
 ) -> Result<Converted> {
     for _ in 0..ROW_ATTEMPTS {
-        let Some(row) = read_row(connection, block_hash).await? else {
+        let Some(row) = replied(
+            bounds.body,
+            "reading a row",
+            read_row(connection, block_hash),
+        )
+        .await??
+        else {
             return Ok(Converted::Skipped);
         };
         let Some(bytes) = row.bytes else {
@@ -847,26 +931,34 @@ async fn convert_row(
         let Some((value, decoded)) = prepared else {
             return Ok(Converted::Skipped);
         };
-        let mut tx = connection.begin().await?;
-        sqlx::query(
-            "SELECT set_config('lock_timeout',$1,true),set_config('statement_timeout',$2,true),\
-             set_config('idle_in_transaction_session_timeout',$3,true)",
+        let mut tx = replied(bounds.small, "beginning a row's write", connection.begin()).await??;
+        replied(
+            bounds.small,
+            "setting a row's write limits",
+            sqlx::query(
+                "SELECT set_config('lock_timeout',$1,true),set_config('statement_timeout',$2,true),\
+                 set_config('idle_in_transaction_session_timeout',$3,true)",
+            )
+            .bind(WRITE_LOCK_TIMEOUT)
+            .bind(WRITE_STATEMENT_TIMEOUT)
+            .bind(WRITE_IDLE_TIMEOUT)
+            .execute(&mut *tx),
         )
-        .bind(WRITE_LOCK_TIMEOUT)
-        .bind(WRITE_STATEMENT_TIMEOUT)
-        .bind(WRITE_IDLE_TIMEOUT)
-        .execute(&mut *tx)
+        .await??;
+        let updated = replied(
+            bounds.body,
+            "writing a row",
+            sqlx::query(
+                "UPDATE qbit_pool_audit_bundles SET canonical_audit_bytes=$4 \
+                 WHERE block_hash=$1 AND xmin=$2::text::xid AND audit_bundle_sha256=$3",
+            )
+            .bind(block_hash)
+            .bind(&row.version)
+            .bind(&row.digest)
+            .bind(value)
+            .execute(&mut *tx),
+        )
         .await?;
-        let updated = sqlx::query(
-            "UPDATE qbit_pool_audit_bundles SET canonical_audit_bytes=$4 \
-             WHERE block_hash=$1 AND xmin=$2::text::xid AND audit_bundle_sha256=$3",
-        )
-        .bind(block_hash)
-        .bind(&row.version)
-        .bind(&row.digest)
-        .bind(value)
-        .execute(&mut *tx)
-        .await;
         let updated = match updated {
             Ok(done) => done.rows_affected(),
             // Another session holds the row: leave it to them and read it
@@ -875,20 +967,24 @@ async fn convert_row(
             Err(error) => return Err(error.into()),
         };
         if updated == 0 {
-            tx.rollback().await?;
+            replied(bounds.small, "rolling a row's write back", tx.rollback()).await??;
             continue;
         }
         // Read back what the database now holds, in the same transaction,
         // and check it as the readers will before it becomes visible.
         let new_stored = match to {
             AuditBodyCodec::Zstd => {
-                let (stored, new_stored): (Vec<u8>, i64) = sqlx::query_as(
-                    "SELECT canonical_audit_bytes,pg_column_size(canonical_audit_bytes)::bigint \
-                     FROM qbit_pool_audit_bundles WHERE block_hash=$1",
+                let (stored, new_stored): (Vec<u8>, i64) = replied(
+                    bounds.body,
+                    "reading a row's write back",
+                    sqlx::query_as(
+                        "SELECT canonical_audit_bytes,pg_column_size(canonical_audit_bytes)::bigint \
+                         FROM qbit_pool_audit_bundles WHERE block_hash=$1",
+                    )
+                    .bind(block_hash)
+                    .fetch_one(&mut *tx),
                 )
-                .bind(block_hash)
-                .fetch_one(&mut *tx)
-                .await?;
+                .await??;
                 let digest = row.digest.clone();
                 tokio::task::spawn_blocking(move || {
                     audit_body::canonical_from_stored(stored, &digest).map(drop)
@@ -905,14 +1001,18 @@ async fn convert_row(
                 new_stored
             }
             AuditBodyCodec::Raw => {
-                let (digest, length, new_stored): (String, i64, i64) = sqlx::query_as(
-                    "SELECT encode(sha256(canonical_audit_bytes),'hex'),octet_length(canonical_audit_bytes)::bigint,\
-                     pg_column_size(canonical_audit_bytes)::bigint \
-                     FROM qbit_pool_audit_bundles WHERE block_hash=$1",
+                let (digest, length, new_stored): (String, i64, i64) = replied(
+                    bounds.body,
+                    "reading a row's write back",
+                    sqlx::query_as(
+                        "SELECT encode(sha256(canonical_audit_bytes),'hex'),octet_length(canonical_audit_bytes)::bigint,\
+                         pg_column_size(canonical_audit_bytes)::bigint \
+                         FROM qbit_pool_audit_bundles WHERE block_hash=$1",
+                    )
+                    .bind(block_hash)
+                    .fetch_one(&mut *tx),
                 )
-                .bind(block_hash)
-                .fetch_one(&mut *tx)
-                .await?;
+                .await??;
                 ensure!(
                     digest == row.digest && u64::try_from(length)? == decoded,
                     "block {block_hash}'s raw bytes did not read back; rolled back"
@@ -920,7 +1020,7 @@ async fn convert_row(
                 new_stored
             }
         };
-        tx.commit().await?;
+        replied(bounds.body, "committing a row's write", tx.commit()).await??;
         return Ok(Converted::Done {
             decoded,
             new_stored: u64::try_from(new_stored).unwrap_or(0),
@@ -990,7 +1090,12 @@ async fn process_row(
             if stopped(stop) {
                 return Ok(Some(Halt::Stopped));
             }
-            let backlog = wal_backlog(connection).await?;
+            let backlog = replied(
+                options.reply_bounds.small,
+                "reading the WAL backlog",
+                wal_backlog(connection),
+            )
+            .await??;
             if backlog_allows(&backlog, options.max_wal_backlog_bytes) {
                 break;
             }
@@ -1023,7 +1128,15 @@ async fn process_row(
     }
     let row_started = Instant::now();
     totals.handled.insert(block_hash.to_owned());
-    match convert_row(connection, block_hash, to, options.skip_damaged).await? {
+    match convert_row(
+        connection,
+        block_hash,
+        to,
+        options.skip_damaged,
+        &options.reply_bounds,
+    )
+    .await?
+    {
         Converted::Done {
             decoded,
             new_stored,
@@ -1206,7 +1319,21 @@ async fn run_conversion(
         if run.halt.is_some() {
             return Ok(());
         }
-        let rows = page(connection, &cursor, exact).await?;
+        let rows = if exact {
+            replied(
+                options.reply_bounds.exact_page,
+                "reading a page of row headers",
+                page(connection, &cursor, true),
+            )
+            .await??
+        } else {
+            replied(
+                options.reply_bounds.small,
+                "reading a page of row headers",
+                page(connection, &cursor, false),
+            )
+            .await??
+        };
         let Some(last) = rows.last() else { break };
         cursor = last.block_hash.clone();
         for head in rows.iter().filter(|head| candidate(head, to)) {
@@ -1243,14 +1370,25 @@ async fn run_conversion(
             if run.halt.is_some() {
                 return Ok(());
             }
-            let (last, written) = sweep_page(connection, &after, since).await?;
+            let (last, written) = replied(
+                options.reply_bounds.small,
+                "reading a page of headers behind the cursor",
+                sweep_page(connection, &after, since),
+            )
+            .await??;
             let Some(last) = last else { break };
             after = last;
             for (block_hash, stored_bytes) in written {
                 if run.totals.handled.contains(&block_hash) {
                     continue;
                 }
-                match sweep_head(connection, &block_hash).await? {
+                match replied(
+                    options.reply_bounds.small,
+                    "reading a row's first bytes behind the cursor",
+                    sweep_head(connection, &block_hash),
+                )
+                .await??
+                {
                     SweepHead::Gone => continue,
                     SweepHead::Raw => {
                         run.totals.handled.insert(block_hash);
@@ -1319,7 +1457,8 @@ impl std::error::Error for ConvertFailed {}
 /// [`convert_refusal`] says when a summary must fail the command. A raw row
 /// whose bytes do not match its digest (unless `skip_damaged`), a decoder that
 /// could not get the memory or decoder it needed, a failed encoder, a value
-/// that does not read back and a lost connection end the run with an error, a
+/// that does not read back, a lost connection and a reply that does not come
+/// within its [`ReplyBounds`] ([`NoReply`]) end the run with an error, a
 /// [`ConvertFailed`] carrying the summary of what was done before it; every
 /// row before it stays converted.
 pub async fn convert(
@@ -1330,29 +1469,42 @@ pub async fn convert(
     ConvertOptions::check_duty_cycle(options.duty_cycle)?;
     let to = options.to;
     let mut stop = options.stop.clone();
-    let mut connection = own_connection(ledger).await?;
-    let standby: bool = sqlx::query_scalar("SELECT pg_is_in_recovery()")
-        .fetch_one(&mut connection)
-        .await?;
+    let small = options.reply_bounds.small;
+    let mut connection =
+        replied(small, "opening the run's session", own_connection(ledger)).await??;
+    let standby: bool = replied(
+        small,
+        "checking for a standby",
+        sqlx::query_scalar("SELECT pg_is_in_recovery()").fetch_one(&mut connection),
+    )
+    .await??;
     ensure!(
         !standby,
         "this database is a standby; run audit-bodies against the primary"
     );
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(AUDIT_BODIES_LOCK)
-        .fetch_one(&mut connection)
-        .await?;
+    let locked: bool = replied(
+        small,
+        "taking the conversion lock",
+        sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(AUDIT_BODIES_LOCK)
+            .fetch_one(&mut connection),
+    )
+    .await??;
     ensure!(
         locked,
         "another audit-bodies compress or decompress is running against this database"
     );
     // The oldest transaction still running as the run begins: every row a
     // seal or an import writes from here on has a version at least this new.
-    let since: String = sqlx::query_scalar(
-        "SELECT (pg_snapshot_xmin(pg_current_snapshot())::text::numeric%4294967296)::bigint::text",
+    let since: String = replied(
+        small,
+        "reading the oldest running transaction",
+        sqlx::query_scalar(
+            "SELECT (pg_snapshot_xmin(pg_current_snapshot())::text::numeric%4294967296)::bigint::text",
+        )
+        .fetch_one(&mut connection),
     )
-    .fetch_one(&mut connection)
-    .await?;
+    .await??;
     let started = Instant::now();
     let mut run = Run {
         totals: Totals::default(),
@@ -1370,11 +1522,26 @@ pub async fn convert(
         &mut audit_bodies_progress,
     )
     .await;
-    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(AUDIT_BODIES_LOCK)
-        .execute(&mut connection)
+    let abandoned = ended
+        .as_ref()
+        .err()
+        .is_some_and(|error| error.chain().any(|cause| cause.is::<NoReply>()));
+    if abandoned {
+        // A statement may still be in flight on it: never used again. Its
+        // session ends when the server sees it closed or ends it itself,
+        // and with it the transaction and the advisory lock.
+        drop(connection);
+    } else {
+        let _ = replied(
+            small,
+            "releasing the conversion lock",
+            sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(AUDIT_BODIES_LOCK)
+                .execute(&mut connection),
+        )
         .await;
-    let _ = connection.close().await;
+        let _ = replied(small, "closing the run's session", connection.close()).await;
+    }
     let totals = &run.totals;
     let outcome = match (&ended, &run.halt) {
         (Err(_), _) => "failed",
@@ -1790,6 +1957,7 @@ mod tests {
             max_wal_backlog_bytes: 0,
             stop: None,
             skip_damaged: false,
+            reply_bounds: ReplyBounds::default(),
         };
         let (_stop, stopping) = tokio::sync::watch::channel(true);
         let stopping = Some(stopping);
