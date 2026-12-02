@@ -1101,7 +1101,7 @@ async fn pending_references(
              WHEN b.chain_state IN ('prepared','confirmed') AND b.maturity_state='immature' THEN 'immature' \
              WHEN b.chain_state='inactive' AND b.maturity_state='immature' THEN 'inactive' \
              ELSE 'unrecognised' END AS pin) pinned \
-           WHERE EXISTS(SELECT 1 FROM {partition_name} p WHERE p.share_id=d.share->>'share_id')) deferred \
+           WHERE EXISTS(SELECT 1 FROM {partition_name} p WHERE p.share_id=d.share->>'share_id')) held \
          GROUP BY pin",
         partition_name = record.partition_name,
         unfinished = crate::ledger::CandidateState::UNFINISHED_SQL,
