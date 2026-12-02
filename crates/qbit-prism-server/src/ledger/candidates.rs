@@ -657,6 +657,28 @@ impl Ledger {
         candidate: Candidate,
         proof_observed_at_ms: Option<i64>,
     ) -> Result<bool> {
+        self.enqueue_candidate_gated_observed(candidate, proof_observed_at_ms, &|| true)
+            .await
+    }
+
+    /// [`Ledger::enqueue_candidate_observed`] with a last-moment veto over
+    /// the COMMIT that writes the row, as the share append's
+    /// (`append_at_revision_gated`): `pre_commit` is called at most once,
+    /// after every statement has succeeded, while `ORDER_LOCK` is held, and
+    /// immediately before that COMMIT. If it returns `false`, COMMIT is never
+    /// sent: the transaction is rolled back and the call fails with
+    /// [`CommitGateClosed`]. So a caller whose gate never let COMMIT be sent
+    /// knows that a failed enqueue wrote nothing (#932).
+    ///
+    /// A node whose own log was lost (D-8, D-9) writes no row: that is
+    /// checked again right before the gate, so an enqueue already past its
+    /// lock when the frontend stops rolls back with [`OwnLogLost`] (#884).
+    pub async fn enqueue_candidate_gated_observed(
+        &self,
+        candidate: Candidate,
+        proof_observed_at_ms: Option<i64>,
+        pre_commit: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<bool> {
         let prepared = prepare_candidate_observed(candidate, proof_observed_at_ms).await?;
         let mut tx = self.begin().await?;
         let _order = self
@@ -670,12 +692,33 @@ impl Ledger {
         .fetch_one(&mut *tx)
         .await?;
         if exists {
-            tx.commit().await?;
+            // #932: nothing to commit, so no COMMIT is sent without the gate:
+            // a gate left open by an enqueue that failed always means no
+            // COMMIT was sent. A failed ROLLBACK leaves nothing behind
+            // either; the connection is dropped and the row stays recorded.
+            if let Err(error) = tx.rollback().await {
+                tracing::debug!(%error, "rollback after an already enqueued candidate failed");
+            }
             return Ok(false);
         }
         let inserted = self
             .persist_prepared_candidate(&mut tx, &prepared, None)
             .await?;
+        // #884 before #932's gate: a refusal rolls back before COMMIT, and
+        // releases ORDER_LOCK before it is observed.
+        let refusal: Option<anyhow::Error> = if self.own_log_lost() {
+            Some(OwnLogLost.into())
+        } else if !pre_commit() {
+            Some(CommitGateClosed.into())
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            if let Err(error) = tx.rollback().await {
+                tracing::debug!(%error, "rollback after a refused candidate enqueue failed");
+            }
+            return Err(refusal);
+        }
         tx.commit().await?;
         Ok(inserted)
     }

@@ -15,8 +15,8 @@
 //!
 //! A found block's append is the only path to `submitblock`, so one that
 //! fails before COMMIT for a passing database condition (a lock wait past
-//! `lock_timeout`, a pool timeout, a connection lost before COMMIT) is run
-//! again inside
+//! `lock_timeout`, a pool timeout, a connection lost before COMMIT, a
+//! statement that ran out `statement_timeout`) is run again inside
 //! its own task, a bounded number of times, while the job's parent is still
 //! the observed tip ([`FoundBlockRetry`]). Only a failure proven to precede
 //! COMMIT is run again, so the earlier attempt wrote nothing, and every
@@ -24,8 +24,10 @@
 //! share's ID under `ORDER_LOCK` and inserts its outbox row only if the block
 //! hash has none, and a block-only enqueue checks for the row under
 //! `ORDER_LOCK`. None credits the share twice or writes a second outbox row.
-//! A block-only enqueue that may have sent COMMIT (its connection failed
-//! during it) keeps its unknown answer and is followed, never run again.
+//! A block-only enqueue runs behind a gate of its own, as a share-pass append
+//! does, so a failure before its COMMIT is told from one during it (#932); one
+//! that may have sent COMMIT (its connection failed during it) keeps its
+//! unknown answer and is followed, never run again.
 use super::submit_ledger::{Appended, CommitGate, GateClosure, GateState};
 use super::*;
 use crate::ledger::{CommitGateClosed, OwnLogLost, PayoutRevisionChanged, WindowNotHeld};
@@ -85,6 +87,9 @@ enum EnqueueStep {
     ProbeFailed(anyhow::Error),
     /// The enqueue's own result: `true` enqueued, `false` already enqueued.
     Enqueue(Result<bool>),
+    /// #932: the enqueue failed while its gate was still open, so COMMIT
+    /// was never sent and it wrote nothing: a definite failure.
+    EnqueueRefused(anyhow::Error),
 }
 
 /// Spawn a share append's task. A found block's carries the submission's
@@ -114,7 +119,9 @@ fn follow_enqueue(handle: JoinHandle<EnqueueStep>, share_id: String, block_hash:
             Ok(EnqueueStep::Enqueue(Ok(false))) => ("already-enqueued", None),
             Ok(EnqueueStep::Recorded) => ("already-recorded", None),
             Ok(EnqueueStep::ProbeFailed(error)) => ("probe-error", Some(format!("{error:#}"))),
-            Ok(EnqueueStep::Enqueue(Err(error))) => ("error", Some(format!("{error:#}"))),
+            Ok(EnqueueStep::Enqueue(Err(error)) | EnqueueStep::EnqueueRefused(error)) => {
+                ("error", Some(format!("{error:#}")))
+            }
             Err(error) => ("task-ended", Some(error.to_string())),
         };
         tracing::warn!(
@@ -280,7 +287,8 @@ pub(super) fn enqueue_failed_before_commit(error: &anyhow::Error) -> bool {
 /// partition refusal (23514) that the ledger already ran once more, a
 /// read-only database (25006), a cancelled statement (57014: an operator's
 /// `pg_cancel_backend`, or a statement that ran out `statement_timeout`,
-/// which the error alone cannot tell apart), a closed pool (`PoolClosed`, a
+/// which the error alone cannot tell apart; the retry tells them apart by
+/// how long the attempt ran, `FoundBlockRetry::passing`), a closed pool (`PoolClosed`, a
 /// shutdown), a protocol error (the connection setup's own refusal of a
 /// server without `fsync` is one) and every other server error.
 pub(super) fn transient_before_commit(error: &anyhow::Error) -> bool {
@@ -368,6 +376,14 @@ pub(super) struct CandidateSource {
     deferred_share: Option<AcceptedShare>,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// A test's ledger `statement_timeout` for the found blocks submitted in
+    /// its scope, in place of the one the coordinator read at start: the
+    /// sessions' own is lowered for a test, the coordinator's is not.
+    pub(super) static FOUND_BLOCK_STATEMENT_TIMEOUT: Option<Duration>;
+}
+
 /// Why a found block's append is not run again.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RetryEnd {
@@ -446,6 +462,11 @@ pub(super) struct FoundBlockRetry {
     /// Attempts run so far, the one that just failed included.
     attempts: u32,
     backoff: Duration,
+    /// #932: the ledger sessions' `statement_timeout`, which tells a
+    /// found block's statement that ran it out from an operator's cancel.
+    statement_timeout: Option<Duration>,
+    /// When the attempt that is running, or that failed last, started.
+    attempt_started: tokio::time::Instant,
 }
 
 impl FoundBlockRetry {
@@ -461,7 +482,7 @@ impl FoundBlockRetry {
     /// the block unrecorded is logged at ERROR with the block hash and counted
     /// in `qbit_prism_found_blocks_not_recorded_total` (#932): nothing will
     /// offer that block.
-    async fn next_attempt(
+    pub(super) async fn next_attempt(
         &mut self,
         error: &anyhow::Error,
         unused: Option<Candidate>,
@@ -514,7 +535,7 @@ impl FoundBlockRetry {
             return Err(RetryEnd::Refused);
         }
         self.running()?;
-        if !transient_before_commit(error) {
+        if !self.passing(error) {
             return Err(RetryEnd::NotTransient);
         }
         if self.attempts >= FOUND_BLOCK_APPEND_ATTEMPTS {
@@ -551,6 +572,31 @@ impl FoundBlockRetry {
         self.backoff = (self.backoff * 2).min(FOUND_BLOCK_APPEND_BACKOFF_CAP);
         self.running()?;
         self.parent_is_tip().await
+    }
+
+    /// An attempt starts now: the probe of a block-only one, or the append
+    /// of a share-pass one.
+    fn attempt_starts(&mut self) {
+        self.attempt_started = tokio::time::Instant::now();
+    }
+
+    /// Whether the attempt that just failed with `error` met a passing
+    /// condition the same append may clear by running again: one
+    /// [`transient_before_commit`] names, or (#932) a cancel by the ledger
+    /// sessions' `statement_timeout`, SQLSTATE 57014 once the attempt has run
+    /// all but a tenth of that timeout. A storage stall that outlasts the
+    /// timeout is passing like a lock wait past `lock_timeout`; a 57014
+    /// sooner than that is an operator's `pg_cancel_backend`, and still ends
+    /// the append, as #904 decided.
+    fn passing(&self, error: &anyhow::Error) -> bool {
+        transient_before_commit(error)
+            || self.statement_timeout.is_some_and(|timeout| {
+                crate::ledger::cancelled_by_statement_timeout(
+                    error,
+                    timeout,
+                    self.attempt_started.elapsed(),
+                )
+            })
     }
 
     /// The frontend is not stopping: no shutdown is signalled, its ledger
@@ -908,9 +954,19 @@ impl Coordinator {
             .map_or(true, |tip| tip.as_deref() == Some(parent))
     }
 
+    /// #932: the `statement_timeout` a found block's retry reads a 57014
+    /// against: the one the ledger sessions ran with at start, or a test's.
+    fn found_block_statement_timeout(&self) -> Option<Duration> {
+        #[cfg(test)]
+        if let Ok(timeout) = FOUND_BLOCK_STATEMENT_TIMEOUT.try_with(|timeout| *timeout) {
+            return timeout;
+        }
+        self.statement_timeout
+    }
+
     /// The retry of the found block built from `source`, whose share
     /// `share_id` was admitted at `start`; `path` labels its logs.
-    fn found_block_retry(
+    pub(super) fn found_block_retry(
         &self,
         source: CandidateSource,
         share_id: &str,
@@ -929,6 +985,8 @@ impl Coordinator {
             window_end: start + FOUND_BLOCK_APPEND_WINDOW,
             attempts: 1,
             backoff: FOUND_BLOCK_APPEND_BACKOFF,
+            statement_timeout: self.found_block_statement_timeout(),
+            attempt_started: start,
         }
     }
 
@@ -1448,6 +1506,9 @@ impl Coordinator {
                     // for another attempt; its candidate is built again.
                     let share_again = retry.as_ref().map(|_| attempt.0.clone());
                     let (share, candidate) = attempt;
+                    if let Some(retry) = retry.as_mut() {
+                        retry.attempt_starts();
+                    }
                     let result = ledger
                         .append_at_revision_observed(
                             share,
@@ -1683,6 +1744,9 @@ impl Coordinator {
         let mut enqueue = tokio::spawn(async move {
             let mut candidate = candidate;
             loop {
+                if let Some(retry) = retry.as_mut() {
+                    retry.attempt_starts();
+                }
                 let probed = async {
                     sqlx::query_scalar::<_, bool>(
                         "SELECT EXISTS(SELECT 1 FROM qbit_share_ledger WHERE share_id=$1 AND share_seq>=qbit_prism_share_probe_floor())",
@@ -1710,18 +1774,30 @@ impl Coordinator {
                             Some(candidate),
                         )
                     }
-                    Ok(false) => (
-                        EnqueueStep::Enqueue(
-                            ledger
-                                .enqueue_candidate_observed(candidate, proof_observed_at_ms)
-                                .await,
-                        ),
-                        None,
-                    ),
+                    Ok(false) => {
+                        // #932: a gate of this attempt's own (one is spent by
+                        // its COMMIT): still open after a failure, it proves
+                        // COMMIT was never sent, whatever the error.
+                        let gate = CommitGate::default();
+                        let enqueued = ledger
+                            .enqueue_candidate_gated_observed(
+                                candidate,
+                                proof_observed_at_ms,
+                                &|| gate.begin_commit(),
+                            )
+                            .await;
+                        let step = match enqueued {
+                            Err(error) if gate.state() == GateState::Open => {
+                                EnqueueStep::EnqueueRefused(error)
+                            }
+                            enqueued => EnqueueStep::Enqueue(enqueued),
+                        };
+                        (step, None)
+                    }
                     Err(error) => (EnqueueStep::ProbeFailed(error.into()), Some(candidate)),
                 };
                 let error = match &step {
-                    EnqueueStep::ProbeFailed(error) => error,
+                    EnqueueStep::ProbeFailed(error) | EnqueueStep::EnqueueRefused(error) => error,
                     EnqueueStep::Enqueue(Err(error)) if enqueue_failed_before_commit(error) => {
                         error
                     }
@@ -1751,7 +1827,9 @@ impl Coordinator {
             Ok(Ok(EnqueueStep::Recorded)) => return SaveOutcome::Duplicate,
             // Nothing is written before the enqueue, so every failure up to
             // it is definite.
-            Ok(Ok(EnqueueStep::ProbeFailed(error))) => return SaveOutcome::Failed(error),
+            Ok(Ok(EnqueueStep::ProbeFailed(error) | EnqueueStep::EnqueueRefused(error))) => {
+                return SaveOutcome::Failed(error)
+            }
             Ok(Ok(EnqueueStep::Enqueue(Ok(true)))) => {}
             Ok(Ok(EnqueueStep::Enqueue(Ok(false)))) => return SaveOutcome::Duplicate,
             Ok(Ok(EnqueueStep::Enqueue(Err(error)))) if enqueue_failed_before_commit(&error) => {
