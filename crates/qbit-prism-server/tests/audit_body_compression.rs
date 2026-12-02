@@ -777,7 +777,7 @@ async fn a_raw_row_that_fails_its_digest_stops_the_conversion_untouched() -> Res
     };
     let result = async {
         let ledger = &fixture.ledger;
-        let mut landed = vec![land_block(ledger, 51).await?, land_block(ledger, 52).await?];
+        let mut landed = [land_block(ledger, 51).await?, land_block(ledger, 52).await?];
         archive::seal(ledger, P0).await?;
         landed.sort_by(|a, b| a.block_hash.cmp(&b.block_hash));
         let mut corrupt = landed[1].canonical.clone();
