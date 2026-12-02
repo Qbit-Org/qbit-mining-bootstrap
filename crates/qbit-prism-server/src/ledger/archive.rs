@@ -1514,9 +1514,11 @@ pub async fn seal_with(
     let mut connection = maintenance_connection(ledger).await?;
     loop {
         // One artifact at a time: a production window is hundreds of
-        // megabytes. Storing one as a zstd envelope holds, for a moment, the
-        // rebuilt body, its envelope and a second copy decoded from the
-        // envelope to check it, plus the compressor's tables.
+        // megabytes. The rebuild holds the body as a JSON value with every
+        // share, the typed bundle and the canonical bytes at once; storing
+        // the bytes as a zstd envelope then holds them with the compressor's
+        // tables and the frame, and, once the tables are freed, with the
+        // envelope and a copy decoded from it to check it.
         let row = sqlx::query(
             "SELECT a.block_hash,a.audit_bundle_sha256 FROM qbit_pool_audit_bundles a \
              JOIN qbit_prism_audit_snapshots s ON s.snapshot_sha256=a.share_snapshot_sha256 \

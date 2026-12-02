@@ -1345,8 +1345,13 @@ async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
         match command {
             AuditBodiesCommand::Status { exact } => audit_bodies::status(&ledger, exact).await,
             AuditBodiesCommand::Verify { envelopes_only } => {
-                audit_bodies::verify(&ledger, envelopes_only, |failure| {
-                    eprintln!("audit-bodies verify: {failure}")
+                audit_bodies::verify(&ledger, envelopes_only, |row| {
+                    let kind = if row.get("reason").is_some() {
+                        "could not check"
+                    } else {
+                        "failed"
+                    };
+                    eprintln!("audit-bodies verify: {kind}: {row}")
                 })
                 .await
             }
@@ -1424,12 +1429,12 @@ async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
     ledger.pool.close().await;
     let result = result?;
     println!("{}", serde_json::to_string_pretty(&result)?);
-    if result["schema"] == "qbit.prism.audit-bodies-verify.v2" {
+    if result["schema"] == audit_bodies::VERIFY_SCHEMA {
         if let Some(refusal) = audit_bodies::verify_refusal(&result) {
             bail!(refusal);
         }
     }
-    if result["schema"] == "qbit.prism.audit-bodies-convert.v2" {
+    if result["schema"] == audit_bodies::CONVERT_SCHEMA {
         if let Some(refusal) = audit_bodies::convert_refusal(&result) {
             bail!(refusal);
         }

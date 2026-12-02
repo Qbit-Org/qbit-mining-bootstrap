@@ -33,9 +33,9 @@
 //! `--skip-damaged` lists it and goes on; a damaged envelope is listed and
 //! skipped by `decompress`. Either then converts every other row and fails.
 //! An error that is not a failed check of the value (no memory for a decode,
-//! a failed encoder) stops either direction at that row. Seal and import write only rows whose bytes are NULL
-//! and a conversion only rows whose bytes are not, so neither can overwrite
-//! the other. `decompress` then looks again, from the rows' headers alone, for
+//! a failed encoder) stops either direction at that row. Seal and import
+//! write only rows whose bytes are NULL and a conversion only rows whose
+//! bytes are not, so neither can overwrite the other. `decompress` then looks again, from the rows' headers alone, for
 //! rows written since it began that it did not handle, and converts the
 //! envelopes among them. What it cannot see is an envelope committed after
 //! its last look, by a transaction that was still open while it ran: its
@@ -49,6 +49,12 @@ use super::*;
 use sqlx::{Connection as _, PgConnection};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant};
+
+/// The `schema` of `verify`'s summary, which the command reads to decide
+/// whether it failed.
+pub const VERIFY_SCHEMA: &str = "qbit.prism.audit-bodies-verify.v2";
+/// The `schema` of a conversion's summary, read the same way.
+pub const CONVERT_SCHEMA: &str = "qbit.prism.audit-bodies-convert.v2";
 
 /// One `compress` or `decompress` at a time per database.
 pub const AUDIT_BODIES_LOCK: i64 = 0x505249534d000009;
@@ -480,7 +486,7 @@ pub async fn verify(
     }
     let _ = connection.close().await;
     Ok(json!({
-        "schema": "qbit.prism.audit-bodies-verify.v2",
+        "schema": VERIFY_SCHEMA,
         "envelopes_only": envelopes_only,
         "verified": checked,
         "raw_not_checked": raw_not_checked,
@@ -1320,7 +1326,7 @@ pub async fn convert(
         _ => "complete",
     };
     let mut summary = json!({
-        "schema": "qbit.prism.audit-bodies-convert.v2",
+        "schema": CONVERT_SCHEMA,
         "to": to.name(),
         "outcome": outcome,
         "converted": totals.converted,
@@ -1381,21 +1387,45 @@ pub fn convert_refusal(summary: &Value) -> Option<String> {
             "stopped" => "; it was also stopped before it finished",
             _ => "",
         };
+        // What a rerun does here, and nothing it would not.
+        let mut does = Vec::new();
+        if count("busy") > 0 {
+            does.push("converts the busy rows");
+        }
+        if decompress && count("written_behind") > 0 {
+            does.push("reads the counted rows");
+        }
+        if matches!(outcome, "limit" | "stopped") {
+            does.push("carries on with the rows this run did not reach");
+        }
+        let rerun = match (does.is_empty(), !decompress && count("damaged") > 0) {
+            (true, _) => String::new(),
+            (false, true) => format!(
+                " A rerun with --skip-damaged {} (a plain rerun stops at the first row that fails its digest).",
+                does.join(" and ")
+            ),
+            (false, false) => format!(" A rerun {}.", does.join(" and ")),
+        };
         return Some(if decompress {
+            let damaged = if count("damaged") > 0 {
+                " A damaged envelope stays, answering 500, until it is repaired or restored; one with a version or codec this release does not read is listed as damaged too, and was either written by a later release, whose decompress converts it, or has a damaged header."
+            } else {
+                ""
+            };
             format!(
-                "the run left {} busy row(s) and {} damaged envelope(s) unconverted (listed above), and counted {} row(s) written during the run that it did not read, which may be raw{ended}. A rerun converts busy rows and reads the counted ones; a damaged envelope stays, answering 500, until it is repaired or restored (one a later release wrote, with a version or codec this release does not read, is listed as damaged too: run that release's decompress). Then confirm with audit-bodies status --exact",
+                "the run left {} busy row(s) and {} damaged envelope(s) unconverted (listed above), and counted {} row(s) written during the run that it did not read, which may be raw{ended}.{rerun}{damaged} Then confirm with audit-bodies status --exact",
                 count("busy"),
                 count("damaged"),
                 count("written_behind")
             )
         } else {
-            let rerun = if count("damaged") > 0 {
-                "A rerun with --skip-damaged converts busy rows (a plain rerun stops at the first row that fails its digest)"
+            let damaged = if count("damaged") > 0 {
+                " A row that fails its digest stays raw, answering 500, until it is repaired."
             } else {
-                "A rerun converts busy rows"
+                ""
             };
             format!(
-                "the run left {} busy row(s) and {} raw row(s) that failed their digest unconverted (listed above){ended}. {rerun}; a row that fails its digest stays raw, answering 500, until it is repaired",
+                "the run left {} busy row(s) and {} raw row(s) that failed their digest unconverted (listed above){ended}.{rerun}{damaged}",
                 count("busy"),
                 count("damaged")
             )
@@ -1426,7 +1456,7 @@ pub fn verify_refusal(summary: &Value) -> Option<String> {
     }
     if unchecked > 0 {
         parts.push(format!(
-            "{unchecked} could not be checked (listed as unchecked_rows)"
+            "{unchecked} stored audit bodies could not be checked (listed as unchecked_rows)"
         ));
     }
     (!parts.is_empty()).then(|| parts.join(" and "))
@@ -1903,9 +1933,33 @@ mod tests {
         assert!(refusal.contains("A rerun with --skip-damaged"), "{refusal}");
         let refusal = convert_refusal(&summary(1, 0)).unwrap();
         assert!(
-            refusal.contains("A rerun converts busy rows") && !refusal.contains("--skip-damaged"),
+            refusal.contains("A rerun converts the busy rows")
+                && !refusal.contains("--skip-damaged")
+                && !refusal.contains("until it is repaired"),
             "{refusal}"
         );
+        // Only damaged rows left, the walk finished: a rerun does nothing new.
+        let refusal = convert_refusal(&summary(0, 1)).unwrap();
+        assert!(
+            !refusal.contains("A rerun") && refusal.contains("until it is repaired"),
+            "{refusal}"
+        );
+        // Stopped at a batch limit: a rerun also carries on.
+        let mut limited = summary(1, 0);
+        limited["outcome"] = json!("limit");
+        let refusal = convert_refusal(&limited).unwrap();
+        assert!(
+            refusal.contains(
+                "converts the busy rows and carries on with the rows this run did not reach"
+            ),
+            "{refusal}"
+        );
+        // decompress: the later-release note only when a damaged envelope
+        // was left.
+        let busy_only = json!({"to": "raw", "outcome": "incomplete",
+            "remaining": {"busy": 1, "damaged": 0, "written_behind": 0}});
+        let refusal = convert_refusal(&busy_only).unwrap();
+        assert!(!refusal.contains("later release"), "{refusal}");
     }
 
     #[test]
@@ -1920,12 +1974,13 @@ mod tests {
         );
         let refusal = verify_refusal(&summary(0, 3)).unwrap();
         assert!(
-            refusal.contains("3 could not be checked") && !refusal.contains("failed"),
+            refusal.contains("3 stored audit bodies could not be checked")
+                && !refusal.contains("failed"),
             "{refusal}"
         );
         let refusal = verify_refusal(&summary(2, 3)).unwrap();
         assert!(
-            refusal.contains("2 stored") && refusal.contains("3 could not"),
+            refusal.contains("2 stored") && refusal.contains("3 stored audit bodies could not"),
             "{refusal}"
         );
     }
