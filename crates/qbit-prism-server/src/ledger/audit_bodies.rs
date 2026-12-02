@@ -75,6 +75,12 @@ const SWEEPS: u32 = 3;
 const WRITE_LOCK_TIMEOUT: &str = "5s";
 /// A write and its read-back, as a whole legacy body may take.
 const WRITE_STATEMENT_TIMEOUT: &str = "600s";
+/// How long the write's transaction may wait on this client, which holds
+/// the row lock from its UPDATE to its commit: sending the largest value,
+/// then decoding and checking the read-back of the largest body (seconds).
+/// A client that hangs or loses its network there has its session ended
+/// within this long, and with it the row lock and the advisory lock.
+const WRITE_IDLE_TIMEOUT: &str = "600s";
 /// How often a paused conversion reads the backlog again.
 const BACKLOG_POLL: Duration = Duration::from_secs(5);
 /// How often a paused conversion says so.
@@ -147,8 +153,9 @@ async fn page(connection: &mut PgConnection, after: &str, exact: bool) -> Result
 }
 
 /// A connection of its own, never returned to the pool, with no statement
-/// or lock timeout and no idle-session limit: dropping it ends the session
-/// and releases the session lock even on an error or a cancellation.
+/// or lock timeout and no idle-session limit (a conversion's write
+/// transaction sets its own, [`WRITE_IDLE_TIMEOUT`]): dropping it ends the
+/// session and releases the session lock even on an error or a cancellation.
 async fn own_connection(ledger: &Ledger) -> Result<PgConnection> {
     let mut connection = ledger.acquire().await?.detach();
     sqlx::query("SELECT set_config('statement_timeout','0',false),set_config('lock_timeout','0',false),set_config('idle_session_timeout','0',false),set_config('idle_in_transaction_session_timeout','0',false)")
@@ -677,7 +684,7 @@ pub struct ConvertOptions {
     /// Pause before a row while the WAL backlog ([`wal_backlog`]) is more
     /// than this many bytes or cannot be read; 0 never reads it.
     pub max_wal_backlog_bytes: u64,
-    /// Reads `true` to stop before the next row.
+    /// Reads `true` to stop before the next row or page of row headers.
     pub stop: Option<tokio::sync::watch::Receiver<bool>>,
     /// `compress` only: list, count and leave a raw row whose bytes do not
     /// match its digest, convert every other row, and fail at the end,
@@ -839,10 +846,12 @@ async fn convert_row(
         };
         let mut tx = connection.begin().await?;
         sqlx::query(
-            "SELECT set_config('lock_timeout',$1,true),set_config('statement_timeout',$2,true)",
+            "SELECT set_config('lock_timeout',$1,true),set_config('statement_timeout',$2,true),\
+             set_config('idle_in_transaction_session_timeout',$3,true)",
         )
         .bind(WRITE_LOCK_TIMEOUT)
         .bind(WRITE_STATEMENT_TIMEOUT)
+        .bind(WRITE_IDLE_TIMEOUT)
         .execute(&mut *tx)
         .await?;
         let updated = sqlx::query(
@@ -1156,6 +1165,14 @@ async fn run_conversion(
     let exact = to == AuditBodyCodec::Raw;
     let mut cursor = String::new();
     loop {
+        // A stop is read before every page as well as before every row: a
+        // walk over rows that are not candidates (a raw table for
+        // `decompress`, a converted one for `compress`) meets no row to stop
+        // before.
+        if stopped(stop) {
+            run.halt = Some(Halt::Stopped);
+            return Ok(());
+        }
         let rows = page(connection, &cursor, exact).await?;
         let Some(last) = rows.last() else { break };
         cursor = last.block_hash.clone();
@@ -1189,6 +1206,10 @@ async fn run_conversion(
         let mut found = 0u64;
         let mut after = String::new();
         loop {
+            if stopped(stop) {
+                run.halt = Some(Halt::Stopped);
+                return Ok(());
+            }
             let (last, written) = sweep_page(connection, &after, since).await?;
             let Some(last) = last else { break };
             after = last;

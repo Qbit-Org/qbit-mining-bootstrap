@@ -222,7 +222,7 @@ touch an envelope. No schema migration and no capability are added, so any
 1. **Deploy readers everywhere.** Every frontend, every `public-api` (the
    public replica's readers included) and every host that runs operator tools
    against any node's database runs this release or a later one. Writes stay
-   raw: `PRISM_AUDIT_BODY_CODEC` is unset.
+   raw: `PRISM_AUDIT_BODY_CODEC` is in no environment (step 3 says why).
 2. **Measure.** Run `audit-bodies status` on each node's primary and
    `audit-bodies benchmark` on a restored copy of each node's database
    (below), and decide the disk plan for each node: the column's values are
@@ -230,7 +230,14 @@ touch an envelope. No schema migration and no capability are added, so any
    figures.
 3. **Enable compressed writes** for `share-archive seal` and `import-audits`
    by running them with `PRISM_AUDIT_BODY_CODEC=zstd`. The setting is read by
-   those two commands only; frontends never write the column.
+   those two commands only; frontends never write the column. While an older
+   release still runs anywhere, pass it only to the one command that should
+   write envelopes (`PRISM_AUDIT_BODY_CODEC=zstd qbit-prism-server ...`),
+   never in an environment file a frontend, `public-api` or other tool also
+   reads: an older release does not know the name, and its `run` and
+   `check-config` refuse to start in production mode with `set but unread by
+   native PRISM: PRISM_AUDIT_BODY_CODEC` (outside production mode they only
+   warn).
 4. **Convert the existing rows** with `audit-bodies compress --confirm`, on each
    node's primary.
 5. **Reclaim** space as below, on each node's primary.
@@ -249,10 +256,13 @@ it, do steps 2 to 4 on each node's primary: the column is local to each
 database (peer sync does not carry it), so each node's envelopes are
 converted back, and proven gone, only on that node.
 
-1. Unset `PRISM_AUDIT_BODY_CODEC` (or set it to `raw`) for every
-   `share-archive seal` and `import-audits` that runs against any node's
-   database, on every host, so no new envelope is written. Let a seal or an
-   import that is still running finish, or stop it, before the final
+1. Remove `PRISM_AUDIT_BODY_CODEC` from every environment on every host, so
+   no `share-archive seal` or `import-audits` against any node's database
+   writes a new envelope. Remove it; do not set it to `raw`: the release
+   below does not know the name, and its `run` and `check-config` refuse to
+   start in production mode with `set but unread by native PRISM:
+   PRISM_AUDIT_BODY_CODEC` (outside production mode they only warn). Let a
+   seal or an import that is still running finish, or stop it, before the final
    `decompress` run on its node: each
    value it writes during that run is one `decompress` has to look at again,
    and one written after its last look keeps it `incomplete` even when raw.
@@ -392,8 +402,9 @@ batch limit or a stop included.
 
 Every `audit-bodies` command handles `SIGINT` and `SIGTERM` (as a
 container's PID 1 it would otherwise ignore a `SIGTERM`): a read-only one
-stops at once, and a conversion before its next row. A crash, a signal, a
-refused check or
+stops at once, and a conversion before its next row, or its next page of
+row headers while it passes over rows it does not convert. A crash, a
+signal, a refused check or
 a lost connection leaves every row either as it was or converted and verified,
 never torn. `seal` and `import-audits` write only rows whose bytes are NULL
 and a conversion only rows whose bytes are not, so they cannot overwrite each
@@ -576,7 +587,8 @@ PRISM_AUDIT_BODY_CODEC=zstd qbit-prism-server share-archive seal <partition>
 PRISM_AUDIT_BODY_CODEC=zstd qbit-prism-server import-audits
 
 # Before a rollback to a release without envelope readers, with
-# PRISM_AUDIT_BODY_CODEC unset everywhere (see Rollback above), on each
+# PRISM_AUDIT_BODY_CODEC removed from every environment, not set to raw
+# (see Rollback above), on each
 # node's primary in turn: the column is local to each database, so every
 # node's envelopes are converted back and proven gone on that node.
 qbit-prism-server audit-bodies decompress                 # the space it needs
