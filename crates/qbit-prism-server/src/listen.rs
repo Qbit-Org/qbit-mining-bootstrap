@@ -247,8 +247,10 @@ fn accept_error(error: &io::Error) -> (&'static str, AcceptFailure) {
 }
 
 /// What an `accept()` failure a Stratum listener rides out counts as in
-/// `qbit_prism_stratum_accept_failures_total` (#933): what was short, by the
-/// errno [`accept_error`] names (off Linux, by the error kinds std names).
+/// `qbit_prism_stratum_accept_failures_total` (#933): what was short, by its
+/// errno on Linux. Elsewhere (development builds only; `libc` is a Linux
+/// dependency) by the error kinds std names, which leave a want of
+/// descriptors or buffers under `other`.
 fn accept_failure_kind(error: &io::Error) -> crate::metrics::AcceptFailureKind {
     use crate::metrics::AcceptFailureKind as Kind;
     #[cfg(target_os = "linux")]
@@ -278,8 +280,9 @@ fn accept_failure_kind(error: &io::Error) -> crate::metrics::AcceptFailureKind {
 /// accept once the interval has passed. Each line's `failed_accepts` counts
 /// the failures since the previous line, its own included, so the lines add
 /// up to every failure. Every failure ridden out is also counted, by kind,
-/// in `qbit_prism_stratum_accept_failures_total` (#933), when no line reports
-/// it too. Only an error that ends the listener is returned, uncounted.
+/// in `qbit_prism_stratum_accept_failures_total` (#933), whether or not a
+/// line reports it. Only an error that ends the listener is returned,
+/// uncounted.
 #[derive(Debug)]
 pub(crate) struct Acceptor {
     listener: String,

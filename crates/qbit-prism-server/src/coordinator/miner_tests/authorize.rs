@@ -602,6 +602,28 @@ async fn a_node_that_cannot_validate_is_counted_once_and_answered_as_before() {
     );
 }
 
+/// #933: a validation cut short, as by the session's deadline, which drops
+/// the authorization mid-call, is never counted by the coordinator: the
+/// session counts that one as `session_deadline`, so it counts once.
+#[tokio::test]
+async fn a_validation_cut_short_is_not_counted_by_the_coordinator() {
+    let f = Fixture::new(Duration::from_secs(10)).await;
+    let gate = Arc::new(Gate::default());
+    f.node.lock().unwrap().gate = Some(("validateaddress".into(), gate.clone()));
+    tokio::time::pause();
+    let cut =
+        tokio::time::timeout(Duration::from_secs(1), f.coordinator.authorize("qbcut.rig")).await;
+    tokio::time::resume();
+    assert!(cut.is_err(), "the validation finished within the deadline");
+    assert_eq!(validations(&f), 1);
+    assert_eq!(authorize_failures(&f), [0., 0., 0.]);
+    assert_eq!(refusals(&f), only_busy(0.));
+    assert_eq!(
+        f.coordinator.identities.free_slots(),
+        MAX_CONCURRENT_VALIDATIONS
+    );
+}
+
 /// #933: a node answer the frontend cannot use counts once under
 /// `node_answer_invalid`, never `node_unavailable`, and is answered exactly
 /// as before #933, the fallback's validation included: a refused address

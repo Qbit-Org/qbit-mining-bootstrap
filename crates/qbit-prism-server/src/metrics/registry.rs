@@ -223,6 +223,10 @@ impl Family {
                     // can stall the health publisher behind it.
                     | Self::PayoutRevisionListenerUp
                     | Self::PayoutRevisionAnnouncements
+                    // #933: descriptors running out can stall the health
+                    // publisher behind new database and node connections.
+                    | Self::AcceptFailures
+                    | Self::AuthorizeFailures
             )
     }
 

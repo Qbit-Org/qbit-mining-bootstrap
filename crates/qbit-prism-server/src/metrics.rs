@@ -344,8 +344,9 @@ impl Metrics {
     /// Registry rendering does not query the database, node, or filesystem.
     /// Runtime/freshness are appended at HTTP request time by the snapshot owner,
     /// and the live families (`Family::is_live`: collector measurements, pool
-    /// waits, landing and node ages, and since #581 the accepted and rejected
-    /// share counters) are overlaid on the cached body at every scrape.
+    /// waits, landing and node ages, since #581 the accepted and rejected
+    /// share counters, and since #933 the accept and authorize failure
+    /// counters) are overlaid on the cached body at every scrape.
     pub fn render(&self) -> String {
         self.current_registry().render()
     }

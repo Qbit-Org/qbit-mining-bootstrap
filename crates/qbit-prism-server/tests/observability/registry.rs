@@ -383,6 +383,34 @@ fn refusal_and_cause_labels_are_closed_and_do_not_touch_share_rejections() {
     assert_eq!(sample(&body, "qbit_prism_rejected_shares_total"), 0.);
 }
 
+/// #933: the accept and authorize failure counters are overlaid on the
+/// cached body at every scrape, as the share refusals are (#581): descriptors
+/// running out can stall the health publisher that refreshes that body.
+#[tokio::test]
+async fn failure_counters_move_while_the_cached_body_is_stale() {
+    let metrics = Arc::new(Metrics::default());
+    let state = state(metrics.clone());
+    state.publish_metrics(metrics.render()).unwrap();
+    metrics.record_stratum_accept_failure(metrics::AcceptFailureKind::Descriptors);
+    metrics.record_stratum_authorize_failure(metrics::AuthorizeFailureReason::NodeUnavailable);
+    // No publication since: only the live overlay can show them.
+    let body = scrape(&state).await;
+    assert_eq!(
+        sample(
+            &body,
+            "qbit_prism_stratum_accept_failures_total{kind=\"descriptors\"}"
+        ),
+        1.
+    );
+    assert_eq!(
+        sample(
+            &body,
+            "qbit_prism_stratum_authorize_failures_total{reason=\"node_unavailable\"}"
+        ),
+        1.
+    );
+}
+
 #[tokio::test]
 async fn process_collector_reads_real_input_and_distinguishes_failure_from_zero() {
     let directory = tempfile::tempdir().unwrap();
