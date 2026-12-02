@@ -1336,10 +1336,15 @@ async fn prepare_job<B: MiningBackend>(
     let observation = DeliveryObservation::new(config.stats.clone());
     // #887: taken before the build below starts its lane and admission waits,
     // and shared by the persistence after it, so the session's one delivery
-    // slot (and every request it holds for the delivery) waits at most this
-    // long, not the deadline twice over.
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_secs_f64(config.initial_job_timeout_seconds);
+    // slot is held at most this long until its job is durable or the delivery
+    // has failed (a durable job's announcement then writes under its own
+    // bound), not the deadline twice over. As `tokio::time::timeout` does, a
+    // deadline beyond the clock's range is taken as far in the future.
+    const FAR_FUTURE: Duration = Duration::from_secs(86_400 * 365 * 30);
+    let now = tokio::time::Instant::now();
+    let deadline = now
+        .checked_add(Duration::from_secs_f64(config.initial_job_timeout_seconds))
+        .unwrap_or_else(|| now + FAR_FUTURE);
     // #604: a session that holds current work (its newest job, for this
     // worker, is on the published parent and payout revision) can keep
     // mining meanwhile, so its rebuild (a same-tip republication, a

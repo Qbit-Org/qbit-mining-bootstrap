@@ -246,6 +246,29 @@ async fn the_delivery_deadline_includes_the_rebuild_lane_wait() {
     assert_ended_at_the_deadline(elapsed);
 }
 
+/// A deadline beyond the clock's range, which the configuration accepts, is
+/// taken as far in the future, as `tokio::time::timeout` takes it, rather
+/// than panicking in every delivery.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_beyond_the_clocks_range_is_far_in_the_future() {
+    let unbounded = StratumConfig {
+        initial_job_timeout_seconds: 1.5e19,
+        ..config()
+    };
+    unbounded.validate().unwrap();
+    let backend = StalledPersistence::new(SLOW_BUILD);
+    assert!(
+        timeout(
+            Duration::from_secs(86_400),
+            deliver(&backend, &unbounded, None)
+        )
+        .await
+        .is_err(),
+        "a delivery under a far-future deadline ended within a day"
+    );
+    assert_eq!(backend.persist_calls.load(Ordering::SeqCst), 1);
+}
+
 /// A build that finishes only as the deadline passes leaves no time to
 /// persist, so persistence never starts: started, it would be polled once
 /// and dropped at once, which can begin ledger work for nothing.
