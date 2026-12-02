@@ -7,8 +7,8 @@ generated from registry descriptors or the inventory document. The census
 compares every family name and type, requires one HELP and TYPE per family, and
 compares every sample name and complete label tuple. Duplicate samples fail.
 
-The current bound is **108 families and 1125 series**, including histogram
-`_bucket`, `_sum`, `_count` and `le="+Inf"` series. Startup has **329 series**:
+The current bound is **109 families and 1135 series**, including histogram
+`_bucket`, `_sum`, `_count` and `le="+Inf"` series. Startup has **339 series**:
 histogram metadata exists, but derived series remain absent until observations
 occur (476 for the first-offer, advisory-lock and refresh histograms alone),
 and the hashrate rollup lag declares metadata
@@ -63,6 +63,11 @@ A hint's worker, username and difficulty never enter the exposition.
 present at zero from startup: 1 startup and 1 populated series, for 329 and
 1125 in all and still 108 families. The refused session's username and payout
 address enter neither the exposition nor the WARN that reports the refusals.
+#932 adds one counter family,
+`qbit_prism_found_blocks_not_recorded_total{stopped}`, whose ten closed
+endings are present at zero from startup: 10 startup and 10 populated series,
+for 339 and 1135 in all and 109 families. The block hash and share id it
+counts appear only in the ERROR log line, never in the exposition.
 Adjacent node/rollup additions are outside this branch's census and must be
 combined explicitly when integrating another metrics change.
 

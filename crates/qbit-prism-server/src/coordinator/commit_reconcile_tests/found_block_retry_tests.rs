@@ -1174,3 +1174,123 @@ async fn found_block_retry_submission_whose_revision_read_fails_is_logged_and_co
     .await;
     settle(outcome, fixture.close().await)
 }
+
+/// #932: the chain state is revoked, so the submit checks refuse the proof
+/// `backend-rpc-unavailable` before the payout-revision read. A
+/// block-bearing proof refused for a dependency the checks could not reach
+/// is logged and counted as `submit-check`; a plain share is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn found_block_retry_submission_refused_without_chain_state_is_logged_and_counted(
+) -> Result<()> {
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |_| {}).await?;
+    let outcome = async {
+        let plain = fixture.proof(false).await?;
+        let proof = fixture.block_bearing_proof().await?;
+        let (share_id, block_hash) = (proof.share_id.clone(), proof.block_hash.clone());
+        fixture.coordinator.invalidate_readiness().await;
+        let (submitted, plain_log) = fixture.submit(plain);
+        let plain_answer = answer(submitted).await?;
+        ensure!(
+            reason(&plain_answer).as_deref() == Some("backend-rpc-unavailable"),
+            "a plain share without chain state was answered {:?}",
+            reason(&plain_answer)
+        );
+        ensure_nothing_counted(&fixture, &plain_log)?;
+        let (submitted, log) = fixture.submit(proof);
+        let block_answer = answer(submitted).await?;
+        ensure!(
+            reason(&block_answer).as_deref() == Some("backend-rpc-unavailable"),
+            "a block-bearing proof without chain state was answered {:?}",
+            reason(&block_answer)
+        );
+        ensure_counted(&fixture, &log, &block_hash, "submit-check")?;
+        ensure_unrecorded(&fixture, (&share_id, &block_hash)).await
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+/// #932: with capture off, a settlement moved the payout revision after the
+/// job was issued, so the submit check refuses the block-bearing proof
+/// `stale-job`, as before #478, and nothing offers its block: it is logged
+/// and counted as `refused`. A plain share refused the same way counts
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn found_block_retry_submission_refused_with_capture_off_is_logged_and_counted() -> Result<()>
+{
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |config| config.capture_overpay_ceiling_bps = 0).await?;
+    let outcome = async {
+        let plain = fixture.proof(false).await?;
+        let proof = fixture.block_bearing_proof().await?;
+        let (share_id, block_hash) = (proof.share_id.clone(), proof.block_hash.clone());
+        sqlx::query(
+            "UPDATE qbit_prism_cluster SET payout_revision=payout_revision+1,updated_at=clock_timestamp() WHERE singleton",
+        )
+        .execute(&fixture.side)
+        .await?;
+        let (submitted, plain_log) = fixture.submit(plain);
+        let plain_answer = answer(submitted).await?;
+        ensure!(
+            reason(&plain_answer).as_deref() == Some("stale-job"),
+            "a plain share past its revision was answered {:?}",
+            reason(&plain_answer)
+        );
+        ensure_nothing_counted(&fixture, &plain_log)?;
+        let (submitted, log) = fixture.submit(proof);
+        let block_answer = answer(submitted).await?;
+        ensure!(
+            reason(&block_answer).as_deref() == Some("stale-job"),
+            "a block-bearing proof past its revision was answered {:?}",
+            reason(&block_answer)
+        );
+        ensure_counted(&fixture, &log, &block_hash, "refused")?;
+        ensure_unrecorded(&fixture, (&share_id, &block_hash)).await
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+/// #932: the server refuses the found block's COMMIT with a severity-ERROR
+/// reply, which proves the rollback. The append is not run again (its gate
+/// is spent), and the block is logged and counted as `not-transient`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn found_block_retry_share_append_whose_commit_is_refused_is_logged_and_counted() -> Result<()>
+{
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |_| {}).await?;
+    let outcome = async {
+        let proof = fixture.block_bearing_proof().await?;
+        let (share_id, block_hash) = (proof.share_id.clone(), proof.block_hash.clone());
+        fixture
+            .hold_commit("RAISE EXCEPTION 'commit refused by the test trigger'")
+            .await?;
+        let (submitted, log) = fixture.submit(proof);
+        let answer = answer(submitted).await?;
+        ensure!(
+            reason(&answer).as_deref() == Some("ledger-confirmation-failed"),
+            "a found block whose COMMIT was refused was answered {:?}",
+            reason(&answer)
+        );
+        ensure!(
+            log.text().contains("commit refused by the test trigger"),
+            "the refusal did not come from COMMIT:\n{}",
+            log.text()
+        );
+        ensure_not_run_again(&log)?;
+        ensure_counted(&fixture, &log, &block_hash, "not-transient")?;
+        ensure_unrecorded(&fixture, (&share_id, &block_hash)).await
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}

@@ -186,10 +186,10 @@ labels!(BlockAckPath { Share => "share", BlockOnly => "block_only" });
 // #932: why a found block ended with nothing recorded, so that nothing will
 // offer it. The found-block retry's endings (#904), as its ERROR log names
 // them; `refused`, a deliberate refusal (a window this primary does not hold,
-// #619, or a moved payout revision with capture off); `aborted`, a submission
-// cancelled in its submit checks before its append was spawned (#892); and
-// `submit-check`, a block-bearing proof refused because its submit check could
-// not read the payout revision.
+// #619, or, with capture off, a moved payout revision or block-only work);
+// `aborted`, a submission dropped before its append was spawned (#892); and
+// `submit-check`, a block-bearing proof refused because its submit checks
+// could not reach the ledger or the node.
 labels!(FoundBlockStop {
     NotTransient => "not-transient", Shutdown => "shutdown", OwnLog => "own-log",
     ParentChanged => "parent-changed", Attempts => "attempts", Window => "window",

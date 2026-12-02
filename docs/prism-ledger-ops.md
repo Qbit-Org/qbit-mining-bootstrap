@@ -3333,21 +3333,29 @@ included: a found block whose first attempt met a deliberate refusal
 (`refused`: a window this primary does not hold, #619, or a moved payout
 revision with capture off), a lost own log (`own-log`) or an error that is not
 a passing condition (`not-transient`: 57014, 25006, a protocol error) is still
-not retried and keeps its answer, but now logs the line too. A duplicate,
-whose share or header is already recorded with its block, logs nothing. Two
-ends before the append exists log it too, without `attempts` or `path`:
+not retried and keeps its answer, but now logs the line too. So does a COMMIT
+the server refused with a severity-ERROR reply, which rolled back
+(`not-transient`). A duplicate, whose share or header is already recorded with
+its block, logs nothing. Three ends before the append exists log it too,
+without `attempts` or `path`:
 
-- `aborted` (#892): the submission was cancelled in its submit checks, before
-  its append's task was spawned. Its session's task was aborted at the end of
-  the session drain of a shutdown (10 s) or of a withdrawal for a fault (3 s),
-  or at once at a `FrontendStop`, while a check still waited on a lock, the
-  node or the ledger. Nothing was written.
-- `submit-check`: a block-bearing proof on the current tip whose submit check
-  could not read the payout revision (the ledger pool timed out, the
-  connection failed, or the database is no serving primary) is refused
-  `backend-database-unavailable` before any append. Its retry never starts.
+- `aborted` (#892): the submission was dropped before its append's task was
+  spawned, in its submit checks or its candidate's build. Its session's task
+  was aborted at the end of the session drain of a shutdown (10 s) or of a
+  withdrawal for a fault (3 s), or at once at a `FrontendStop`, while a check
+  still waited on a lock, the node or the ledger. Nothing was written.
+- `submit-check`: the submit checks could not reach the ledger or the node,
+  and refused a block-bearing proof `backend-database-unavailable` or
+  `backend-rpc-unavailable` before any append: the payout revision could not
+  be read (the ledger pool timed out, the connection failed, or the database
+  is no serving primary), readiness had aged out or was revoked, or the tip
+  authority could not be proven. Its retry never starts.
+- `refused`, with capture off (`PRISM_CAPTURE_OVERPAY_CEILING_BPS=0`): a
+  block on the current tip whose payout revision moved, or that was found on
+  block-only work, is refused `stale-job` by the submit check, as before #478.
 
 A candidate that could not be built at all ends `rebuild-failed` the same way.
+A block-bearing proof on a parent that is no longer the tip is none of these.
 A block whose outcome is unknown (its COMMIT may have been sent) is followed,
 not counted, and a block recorded and then orphaned or refused by the node is
 none of these.

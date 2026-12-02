@@ -584,6 +584,26 @@ impl FoundBlockRetry {
         self.attempts > 1 && self.running().is_err()
     }
 
+    /// #932: the server answered the append's COMMIT with a severity-ERROR
+    /// reply, which proves its rollback: the block is not recorded, and is
+    /// not run again, since its gate is spent. Counted `not-transient`.
+    fn commit_refused(&self, error: &anyhow::Error) {
+        if found_block_duplicate(error) {
+            return;
+        }
+        let end = RetryEnd::NotTransient;
+        self.metrics.record_found_block_not_recorded(end.stop());
+        tracing::error!(
+            block_hash = self.block_hash(),
+            share_id = self.share_id,
+            path = self.path,
+            attempts = self.attempts,
+            stopped = end.label(),
+            error = %format_args!("{error:#}"),
+            "found block not recorded: the server refused its COMMIT, which rolled back, so the block is never offered"
+        );
+    }
+
     /// The append recorded the block, or found it recorded, after `attempts`.
     fn recorded(&self) {
         if self.attempts > 1 {
@@ -641,6 +661,29 @@ impl PendingFoundBlock {
                 .store(false, std::sync::atomic::Ordering::Relaxed);
         }
     }
+
+    /// #932: the submit checks refused the proof, for `stopped`, while it
+    /// was still armed: nothing was written, so nothing will offer its block.
+    /// Disarms it, then counts the block and logs it with `why`, once.
+    fn refused(pending: Option<&Self>, stopped: FoundBlockStop, why: std::fmt::Arguments<'_>) {
+        let Some(pending) = pending else {
+            return;
+        };
+        if !pending
+            .armed
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        pending.metrics.record_found_block_not_recorded(stopped);
+        tracing::error!(
+            block_hash = pending.block_hash.as_str(),
+            share_id = pending.share_id.as_str(),
+            stopped = stopped.as_str(),
+            error = %why,
+            "found block not recorded: its submit checks refused the proof, so the block is never offered"
+        );
+    }
 }
 
 impl Drop for PendingFoundBlock {
@@ -652,12 +695,15 @@ impl Drop for PendingFoundBlock {
             .record_found_block_not_recorded(FoundBlockStop::Aborted);
         // A future dropped inside `WithSubscriber` is dropped without its
         // dispatcher, so the one it logged to is set again here.
+        // A drop by a panic unwinding is no cancellation, and says so.
+        let panicking = std::thread::panicking();
         tracing::dispatcher::with_default(&self.dispatch, || {
             tracing::error!(
                 block_hash = self.block_hash.as_str(),
                 share_id = self.share_id.as_str(),
                 stopped = FoundBlockStop::Aborted.as_str(),
-                "found block not recorded: its submission was cancelled in its submit checks, before its append was spawned, so the block is never offered"
+                panicking,
+                "found block not recorded: its submission was dropped before its append was spawned, in its submit checks or its candidate's build, so the block is never offered"
             );
         });
     }
@@ -885,6 +931,23 @@ impl Coordinator {
         let answer = self
             .submit_share_checked(worker, job, submission, stale_grace, pending.as_ref())
             .await;
+        // #932: a proof the submit checks refused because they could not
+        // reach the ledger or the node (readiness aged out on a failed
+        // refresh, the payout revision unreadable, the tip authority
+        // unprovable) is never recorded. A found block's own answers come
+        // after it was disarmed and are not counted here.
+        if let Err(error) = &answer {
+            if matches!(
+                error.reason_id.as_deref(),
+                Some(DATABASE_UNAVAILABLE | "backend-rpc-unavailable")
+            ) {
+                PendingFoundBlock::refused(
+                    pending.as_ref(),
+                    FoundBlockStop::SubmitCheck,
+                    format_args!("{}", error.message),
+                );
+            }
+        }
         PendingFoundBlock::disarm(pending.as_ref());
         answer
     }
@@ -959,24 +1022,19 @@ impl Coordinator {
                 .revision_for(&context.prepared)
                 .ok_or_else(|| protocol_error("stale-job", "stale job"))?
         } else {
-            self.submit_ledger.payout_revision().await.map_err(|error| {
-                // #932: a block on the current tip refused here is never
-                // recorded, so nothing will offer it.
-                if submission.block_pass && selected.hash == job.wire.previousblockhash {
-                    self.metrics
-                        .record_found_block_not_recorded(FoundBlockStop::SubmitCheck);
-                    let share_id =
-                        format!("{}:{}", context.worker.username, submission.block_hash_hex);
-                    tracing::error!(
-                        block_hash = submission.block_hash_hex.as_str(),
-                        share_id = share_id.as_str(),
-                        stopped = FoundBlockStop::SubmitCheck.as_str(),
-                        error = %format_args!("{error:#}"),
-                        "found block not recorded: its submit check could not read the payout revision, so the proof is refused and the block is never offered"
+            self.submit_ledger
+                .payout_revision()
+                .await
+                .map_err(|error| {
+                    // #932: a block on the current tip refused here is never
+                    // recorded; logged with the read's own error.
+                    PendingFoundBlock::refused(
+                        pending,
+                        FoundBlockStop::SubmitCheck,
+                        format_args!("the payout revision could not be read: {error:#}"),
                     );
-                }
-                protocol_error(DATABASE_UNAVAILABLE, "current payout state is unavailable")
-            })?
+                    protocol_error(DATABASE_UNAVAILABLE, "current payout state is unavailable")
+                })?
         };
         let parent_stale = selected.hash != job.wire.previousblockhash;
         // One observation of the published tip, shared by the block-capture
@@ -1005,7 +1063,21 @@ impl Coordinator {
         // ordinary current-revision credit, and (below) not the deferred share
         // of its captured block. Only a block on the active parent passes.
         let block_only = job.wire.kind == codec::JobKind::BlockOnly;
+        // #932: with capture off, a block on the current tip that only capture
+        // would offer is refused `stale-job` below and never offered.
+        let refused_with_capture_off = self.config.capture_overpay_ceiling_bps == 0
+            && submission.block_pass
+            && !parent_stale
+            && !selected.share_lease
+            && observed_tip_is_parent;
         if block_only && !block_capture {
+            if refused_with_capture_off {
+                PendingFoundBlock::refused(
+                    pending,
+                    FoundBlockStop::Refused,
+                    format_args!("block-only work, and capture is off"),
+                );
+            }
             return Err(self.stale_job(if parent_stale {
                 StaleJobCause::ParentGrace
             } else {
@@ -1039,6 +1111,13 @@ impl Coordinator {
             // A plain share on a superseded revision is still refused for
             // credit; only a block-bearing proof on the current tip is spared,
             // and it is spared for capture, not credit.
+            if refused_with_capture_off {
+                PendingFoundBlock::refused(
+                    pending,
+                    FoundBlockStop::Refused,
+                    format_args!("the payout revision was superseded, and capture is off"),
+                );
+            }
             return Err(self.stale_job(StaleJobCause::PayoutRevision));
         }
         // Prior-parent share credit deliberately uses the current durable
@@ -1372,6 +1451,13 @@ impl Coordinator {
                     // was written and the transaction rolled back. A gate at
                     // `Committing` may have committed, and keeps its answer.
                     if task_gate.state() != GateState::Open {
+                        // #932: but a severity-ERROR reply to COMMIT proves
+                        // its rollback, so the block is not recorded.
+                        if task_gate.state() == GateState::Committing
+                            && database_error_severity(error) == Some(PgSeverity::Error)
+                        {
+                            retry.commit_refused(error);
+                        }
                         break result;
                     }
                     let Some(candidate) = retry.next_attempt(error, None).await else {
