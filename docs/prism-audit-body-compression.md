@@ -229,7 +229,9 @@ it:
    (`--max-new-stored-bytes`) with a `VACUUM` between them if space is tight,
    and rerun it until it reports `outcome: complete` and exits 0. Until then
    it fails, and counts what it left in `remaining`: busy rows, damaged
-   envelopes, envelopes written behind it, or a batch limit. `complete` means
+   envelopes, rows written during the run that its last look counted without
+   reading them (they may be raw: a raw seal still running counts there, and
+   a rerun settles it), or a batch limit. `complete` means
    that no envelope was visible to the run; it is not the proof (step 4).
 4. Confirm with `audit-bodies status --exact`, which reads every value:
    `envelope.rows`, `unreadable_envelopes.rows` and `unclassified.rows` are
@@ -286,9 +288,11 @@ can alternate: each row says what it holds.
    at most three times, and a fourth only counts.
 
 The summary's `outcome` is `complete` only when nothing visible to the run is
-left: busy rows, damaged envelopes and rows still written behind it are
-counted in `remaining` (the counts are never capped; the lists beside them
-show the first 100). An envelope committed after the run's last look, by a
+left: busy rows and damaged envelopes, listed (the first 100) and counted,
+and the rows written during the run that the last, counting-only look found
+but did not read, counted only, are in `remaining`. Those last may be raw
+rows, from a raw seal or import still running; the outcome is conservative,
+and a rerun, then `status --exact`, settles it. No count is capped. An envelope committed after the run's last look, by a
 transaction that was already open while it ran, is not visible to it: hence
 the rollback's first step (the codec unset everywhere) and its last
 (`status --exact`). The command exits non-zero for anything short of
