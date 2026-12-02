@@ -744,6 +744,29 @@ Its native observed boundary is authorized clients holding current-generation
 work (semantic coverage); it is a metrics-only timer and does not change health
 readiness decisions. This preserves the legacy alert threshold/reset semantics.
 
+An authorized client, for every gauge and check that counts them, is a
+session that has authorized and has attempted to subscribe (#888). That covers
+`qbit_prism_authorized_clients`, the current-work pair
+`qbit_prism_authorized_with_current_work` and
+`qbit_prism_authorized_missing_current_work`, the semantic coverage ratio and
+its gap timer, `qbit_prism_stratum_pending_initial_jobs` with
+`qbit_prism_stratum_oldest_pending_initial_job_seconds`, the health check's
+`job-delivery-stalled` status, the `authorized` and
+`authorized_missing_current_work` fields of `/healthz`'s `stratum` object,
+and the accepted-block landing tracker's sessions. The attempt is the server's first try to allocate the session's ID.
+It counts whether the allocation succeeds or fails, so a miner whose
+allocation failed still shows as a miner without work. A subscribe rejected
+as malformed before any allocation is not an attempt. A session is counted
+from whichever of the two requests completes the pair, so a miner that
+authorizes first waits for its first job from its subscribe. A later
+reauthorization, as before, waits for a first job again; a repeat subscribe
+does not. A connection that authorizes and never attempts to subscribe counts
+only in `qbit_prism_connections`, until the initial-job timeout closes it.
+Before 3.1.3 it counted as an authorized client waiting for its first job, so
+one or two of them could hold `PrismTimeToUsableWorkHigh` and, on a frontend
+with few miners, the coverage rules. Failed allocations have no counter of
+their own.
+
 Collector gauges, the pool histogram and, since #581, `qbit_prism_accepted_shares_total`
 and `qbit_prism_rejections_total` are refreshed from one registry read at scrape
 time, including when the health publisher stalls. This does not renew #277's

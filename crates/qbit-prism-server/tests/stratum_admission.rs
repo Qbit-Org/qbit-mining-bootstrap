@@ -71,7 +71,11 @@ async fn failed_allocation_leaves_authorized_session_unsubscribed_and_retryable(
         .request(json!({"id":1,"method":"mining.authorize","params":["original.worker","x"]}))
         .await;
     assert_eq!(authorized["result"], true);
+    // #888: it has not tried to subscribe, so it is not yet counted; its
+    // failed allocation counts it, as a miner without work.
+    assert_eq!(server.stats.snapshot(0).authorized, 0);
     assert_backend_error(&client.request(subscribe(2)).await);
+    assert_eq!(server.stats.snapshot(0).authorized, 1);
     let response = client
         .request(json!({"id":3,"method":"mining.get_health","params":[]}))
         .await;
@@ -79,9 +83,65 @@ async fn failed_allocation_leaves_authorized_session_unsubscribed_and_retryable(
     assert_eq!(server.backend.build_calls.load(Ordering::SeqCst), 0);
     let accepted = client.request(subscribe(4)).await;
     assert_eq!(accepted["result"], json!([[], "00000001", 8]));
+    assert_eq!(server.stats.snapshot(0).authorized, 1);
     let repeat = client.request(subscribe(5)).await;
     assert_eq!(repeat["result"], accepted["result"]);
+    assert_eq!(server.stats.snapshot(0).authorized, 1);
     assert_eq!(server.backend.allocation_calls.load(Ordering::SeqCst), 2);
+    drop(client);
+    server.stop().await;
+}
+
+/// #888: a miner whose session-ID allocation failed and that then authorizes
+/// wants work and has none, so it is counted as waiting for its first job
+/// and as missing current work.
+#[tokio::test]
+async fn a_failed_allocation_then_authorize_is_pending_and_missing_work() {
+    let backend = Arc::new(Backend::default());
+    backend.fail_once.store(true, Ordering::SeqCst);
+    let server = Server::start(StratumConfig::default(), backend).await;
+    let mut client = Client::connect(&server).await;
+    assert_backend_error(&client.request(subscribe(1)).await);
+    let authorized = client
+        .request(json!({"id":2,"method":"mining.authorize","params":["unserved.worker","x"]}))
+        .await;
+    assert_eq!(authorized["result"], true);
+    let snapshot = server.stats.snapshot(0);
+    assert_eq!(
+        (
+            snapshot.authorized,
+            snapshot.authorized_missing_current_work
+        ),
+        (1, 1)
+    );
+    assert_eq!(
+        server.stats.delivery_metrics().pending_initial_jobs,
+        Some(1)
+    );
+    drop(client);
+    server.stop().await;
+}
+
+/// #888: a subscribe rejected as malformed before any allocation is not an
+/// attempt, so a later authorize still leaves the session uncounted.
+#[tokio::test]
+async fn a_rejected_subscribe_then_authorize_is_not_counted() {
+    let server = Server::start(StratumConfig::default(), Arc::new(Backend::default())).await;
+    let mut client = Client::connect(&server).await;
+    let invalid = client
+        .request(json!({"id":1,"method":"mining.subscribe","params":{}}))
+        .await;
+    assert_eq!(invalid["error"][2]["reason_id"], "malformed-submit");
+    let authorized = client
+        .request(json!({"id":2,"method":"mining.authorize","params":["probe.worker","x"]}))
+        .await;
+    assert_eq!(authorized["result"], true);
+    assert_eq!(server.backend.allocation_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(server.stats.snapshot(0).authorized, 0);
+    assert_eq!(
+        server.stats.delivery_metrics().pending_initial_jobs,
+        Some(0)
+    );
     drop(client);
     server.stop().await;
 }
