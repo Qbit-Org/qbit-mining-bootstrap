@@ -3798,7 +3798,8 @@ impl Coordinator {
             }
             Settled::NotActive => {
                 let reason = format!(
-                    "block is not on the active chain after the offer ({offer}); kept for reconciliation, never offered again"
+                    "{} ({offer}); kept for reconciliation, never offered again",
+                    crate::ledger::NOT_ACTIVE_AFTER_OFFER_REASON_PREFIX
                 );
                 tracing::warn!(%block, %reason, "offered candidate awaits chain reconciliation");
                 self.ledger.reconcile_candidate(claim, &reason).await

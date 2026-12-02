@@ -194,6 +194,15 @@ pub fn adoption_evidence(block_hash: &str, height: u64, tip: &str) -> String {
 /// recovery overwrites this reason (#493).
 pub const LANDING_FAILED_REASON_PREFIX: &str = "landing failed after the offer";
 
+/// The `last_error` prefix of a reconciliation row whose audit landed and
+/// whose block the chain observation after the offer did not find active,
+/// and nothing else failed. A block-only proof whose block was refused with a
+/// side-chain reply and carries this reason lost a tip race, and is answered
+/// `stale-job` (#885); any other reason (a landing refusal, a post-offer
+/// error) keeps the strict answer.
+pub const NOT_ACTIVE_AFTER_OFFER_REASON_PREFIX: &str =
+    "block is not on the active chain after the offer";
+
 /// The `last_error` prefix of a `pending` row whose reservation was returned
 /// because its `submitblock` call provably never ran on the node: the
 /// connection the request would have been written to was never established
