@@ -14,11 +14,16 @@ name: PRISM PostgreSQL shards on the self-hosted runners (trial)
 #   (.github/scripts/run-as-test-user.sh): steps run as root on those runners,
 #   and initdb, pg_ctl and postgres refuse root.
 # - postgresql-16 comes from PostgreSQL's own apt repository
-#   (.github/scripts/add-pgdg-apt-source.sh), which Ubuntu 26.04 needs and
-#   Blacksmith's image already uses.
-# - Rust's test threads are held at matrix.threads: pool-runner's 8 are more
-#   than ledger_postgres, share_archive and the lib suite take against one
-#   PostgreSQL server (they need 4 or fewer).
+#   (.github/scripts/prepare-postgresql-16.sh), which Ubuntu 26.04 needs and
+#   Blacksmith's image already uses, with its message catalogs.
+# - Rust's test threads are held at matrix.threads (2, as on Blacksmith's 2
+#   vCPU runners): pool-runner's 8 are more than ledger_postgres,
+#   share_archive and the lib suite take against one PostgreSQL server, and
+#   at 4 the lib suite hit a lock timeout on a slower runner.
+# - /tmp, where the tests keep qbitd's data directories and their disposable
+#   PostgreSQL clusters, is a tmpfs: on a slower runner, during a spell of
+#   disk-write stalls, qbitd answered nine tests' calls later than their 45 s
+#   bound. The PostgreSQL service is on a tmpfs already (#677).
 # - Each round (matrix.threads, matrix.attempt) runs all four shards; the
 #   proof job checks every round's manifests as prism-integration-proof does.
 
@@ -53,8 +58,8 @@ jobs:
       # Four trial jobs at a time at most.
       max-parallel: 4
       matrix:
-        threads: [2, 4]
-        attempt: [1]
+        threads: [2]
+        attempt: [1, 2, 3, 4, 5]
         shard: [0, 1, 2, 3]
     services:
       postgres:
@@ -105,9 +110,9 @@ jobs:
             -c "SELECT pg_reload_conf()"
       - name: Set up Rust
         uses: ./.github/actions/rust-toolchain
-      - name: Add PostgreSQL's apt repository on the self-hosted runners
+      - name: Prepare the self-hosted runners for postgresql-16
         if: steps.pool.outputs.pool == 'true'
-        run: bash .github/scripts/add-pgdg-apt-source.sh
+        run: bash .github/scripts/prepare-postgresql-16.sh
       - name: Install tools for disposable primary and standby failover test
         uses: ./.github/actions/apt-install
         with:
@@ -131,6 +136,18 @@ jobs:
           key: prism-qbit-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-prism-qbit.sh') }}
       - name: Run the tests as an unprivileged user
         run: bash .github/scripts/run-as-test-user.sh setup
+      # Trial: a mount that is refused leaves /tmp on disk, with a warning,
+      # so the round still says how the disk fares.
+      - name: Keep the tests' temporary files in memory on the self-hosted runners
+        if: steps.pool.outputs.pool == 'true'
+        run: |
+          set -uo pipefail
+          if mount -t tmpfs -o size=16g,mode=1777,nosuid,nodev tmpfs /tmp; then
+            printf 'trial-tmp: tmpfs\n'
+          else
+            printf '::warning::trial-tmp: disk (a tmpfs could not be mounted on /tmp)\n'
+          fi
+          df -h /tmp
       # Trial only: what the runner gives the job, for comparing the kinds of
       # runner and explaining a failure.
       - name: Describe the runner before the tests
@@ -149,10 +166,18 @@ jobs:
           for f in cpu.max memory.max pids.max; do printf '%s: %s\n' "${f}" "$(cat "/sys/fs/cgroup/${f}" 2>/dev/null || printf 'n/a')"; done
           for f in io cpu memory; do printf 'pressure %s: %s\n' "${f}" "$(tr '\n' ' ' < "/proc/pressure/${f}" 2>/dev/null || printf 'n/a')"; done
           "${PRISM_TEST_PG_BIN_DIR}/postgres" --version
+          grep -rh '^path-' /etc/dpkg/dpkg.cfg /etc/dpkg/dpkg.cfg.d/ || true
+          printf 'German PostgreSQL 16 catalogs: %s\n' "$(find /usr/share/locale/de/LC_MESSAGES -name '*-16.mo' 2>/dev/null | wc -l)"
           "${PRISM_TEST_PG_BIN_DIR}/pg_dump" --version
           docker exec "${PG_CONTAINER}" postgres --version
           printf 'QBITD_BIN=%s\n' "${QBITD_BIN:-unset}"
           bash .github/scripts/run-as-test-user.sh run bash -c 'id; printf "HOME=%s\n" "${HOME}"; ulimit -a; cargo --version; "${QBITD_BIN}" --version | head -n 1'
+          # Every 15 s until the job ends: /tmp's use in MiB and the
+          # host's cumulative full I/O stall in microseconds.
+          nohup bash -c 'while :; do printf "%s %s %s\n" "$(date -u +%H:%M:%S)" \
+            "$(python3 -c "import shutil; print(shutil.disk_usage(\"/tmp\").used >> 20)")" \
+            "$(sed -n "s/^full .*total=//p" /proc/pressure/io)"; sleep 15; done' \
+            > "${RUNNER_TEMP}/trial-sampler.log" 2>&1 < /dev/null &
       - name: Run workspace test shard in required integration mode
         env:
           SHARD_INDEX: ${{ matrix.shard }}
@@ -182,6 +207,20 @@ jobs:
           du -sh "${GITHUB_WORKSPACE}/target" 2>/dev/null || true
           for f in io cpu memory; do printf 'pressure %s: %s\n' "${f}" "$(tr '\n' ' ' < "/proc/pressure/${f}" 2>/dev/null || printf 'n/a')"; done
           printf 'manifest lines: %s\n' "$(wc -l < "${PRISM_TEST_GATE_MANIFEST}" 2>/dev/null || printf 'none')"
+          python3 - "${RUNNER_TEMP}/trial-sampler.log" <<'PY'
+          import sys
+          rows = []
+          for line in open(sys.argv[1]):
+              parts = line.split()
+              if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                  rows.append((parts[0], int(parts[1]), int(parts[2])))
+          if not rows:
+              sys.exit("trial-sampler: no samples")
+          print(f"trial-sampler: {len(rows)} samples, /tmp peak {max(r[1] for r in rows)} MiB")
+          stalls = sorted(((b[2] - a[2]) / 1e6, b[0]) for a, b in zip(rows, rows[1:]))
+          print(f"trial-sampler: host full I/O stall {(rows[-1][2] - rows[0][2]) / 1e6:.1f} s in all; "
+                "worst 15 s windows: " + ", ".join(f"{s:.1f} s to {t}" for s, t in stalls[-5:][::-1]))
+          PY
       - name: Upload the shard gate manifest and test log
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
