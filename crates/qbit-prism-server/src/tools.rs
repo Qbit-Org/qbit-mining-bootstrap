@@ -290,9 +290,12 @@ struct AuditBodiesConvertArgs {
     /// Stop after this many rows.
     #[arg(long)]
     max_rows: Option<u64>,
-    /// Stop once the rows rewritten held this many stored bytes before.
+    /// Stop once the values this run has written occupy this many bytes in
+    /// the table (as stored, read back after each row), in either direction:
+    /// the new space a batch takes before VACUUM makes the old space
+    /// reusable. The row that reaches it is finished.
     #[arg(long)]
-    max_stored_bytes: Option<u64>,
+    max_new_stored_bytes: Option<u64>,
     /// The share of the time rows may take: after a row that took t, rest
     /// t * (1 - duty cycle) / duty cycle. From 0.01 to 1.
     #[arg(long, default_value_t = crate::ledger::audit_bodies::ConvertOptions::DEFAULT_DUTY_CYCLE,
@@ -1350,28 +1353,21 @@ async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
                     "decompress"
                 };
                 if !args.confirm {
-                    let status = audit_bodies::status(&ledger, false).await?;
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "schema": "qbit.prism.audit-bodies-plan.v1",
-                            "command": name,
-                            "to": to.name(),
-                            "status": status,
-                            "live_instances": instances,
-                            "precondition": if to == AuditBodyCodec::Zstd {
-                                "every frontend, public API and tool host that reads this database or its replicas runs a release that reads envelopes; an older one answers 500 for every converted artifact"
-                            } else {
-                                "none: every release reads raw bodies"
-                            },
-                        }))?
-                    );
+                    let mut plan = audit_bodies::plan(&ledger, to).await?;
+                    plan["command"] = json!(name);
+                    plan["live_instances"] = json!(instances);
+                    plan["precondition"] = json!(if to == AuditBodyCodec::Zstd {
+                        "every frontend, public API and tool host that reads this database or its replicas runs a release that reads envelopes; an older one answers 500 for every converted artifact"
+                    } else {
+                        "PRISM_AUDIT_BODY_CODEC is unset (or raw) for every seal and import against this database, so no new envelope is written behind the conversion"
+                    });
+                    println!("{}", serde_json::to_string_pretty(&plan)?);
                     bail!("nothing was changed; rerun audit-bodies {name} with --confirm");
                 }
                 let options = audit_bodies::ConvertOptions {
                     to,
                     max_rows: args.max_rows,
-                    max_stored_bytes: args.max_stored_bytes,
+                    max_new_stored_bytes: args.max_new_stored_bytes,
                     duty_cycle: args.duty_cycle,
                     max_wal_backlog_bytes: args.max_wal_backlog_bytes,
                     stop,
@@ -1392,6 +1388,11 @@ async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
         failed == 0,
         "{failed} stored audit bodies failed verification"
     );
+    if result["schema"] == "qbit.prism.audit-bodies-convert.v2" {
+        if let Some(refusal) = audit_bodies::convert_refusal(&result) {
+            bail!(refusal);
+        }
+    }
     Ok(())
 }
 

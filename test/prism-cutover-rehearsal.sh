@@ -10,7 +10,9 @@
 # must be taken with --no-owner --no-privileges) into a
 # private PostgreSQL cluster it creates under WORKDIR and removes afterwards,
 # runs check-config, migrate and import-audits exactly as
-# docs/prism-rust-migration.md does, checks the recovery evidence, balances,
+# docs/prism-rust-migration.md does (the import with PRISM_AUDIT_BODY_CODEC=raw
+# whatever ENV_FILE sets, so its evidence can equal the source's), checks the
+# recovery evidence, balances,
 # payout window and table sums against the source, starts one frontend
 # (self-check, API balances, first Stratum job) and prints a PASS/FAIL report.
 # It connects to no database but the one it creates.

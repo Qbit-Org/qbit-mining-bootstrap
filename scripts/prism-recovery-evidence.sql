@@ -378,12 +378,11 @@ FROM qbit_pool_blocks b ORDER BY block_hash COLLATE "C";
 -- itself and its stored metadata, unconditionally: a restore that changes
 -- either still changes the evidence. A raw row's line is unchanged, so only
 -- the rows a conversion rewrote change its evidence, and
--- `qbit-prism-server audit-bodies verify` decodes and checks every one. Only
--- a value PostgreSQL stores uncompressed is read for the magic: its first
--- bytes cost one TOAST chunk, where a compressed value would be fetched
--- whole a second time. An envelope does not compress further, so PostgreSQL
--- stores it as it is; pg_column_size and octet_length both come from the
--- value's header without reading it.
+-- `qbit-prism-server audit-bodies verify` decodes and checks every one,
+-- against its metadata too. A value is read for the magic only when its own
+-- digest is not the row's: a raw row whose bytes authenticate is raw, and
+-- every envelope, compressed by PostgreSQL or not, is read, so how PostgreSQL
+-- stored a value never decides what it is.
 SELECT EXISTS (
     SELECT 1 FROM pg_catalog.pg_attribute
     WHERE attrelid = to_regclass('qbit_pool_audit_bundles')
@@ -422,13 +421,18 @@ FROM (
     SELECT block_hash, audit_bundle_sha256, coinbase_tx_hex, found_block_bits, created_at,
         schema_version, found_block_network_difficulty, found_block_coinbase_value_sats,
         audit_commitment_leaves_hex, witness_merkle_leaves_hex, canonical_audit_bytes,
-        encode(pg_catalog.sha256(canonical_audit_bytes), 'hex') AS canonical_sha256,
-        CASE WHEN pg_catalog.pg_column_size(canonical_audit_bytes)
-                >= pg_catalog.octet_length(canonical_audit_bytes)
+        canonical_sha256,
+        CASE WHEN canonical_sha256 IS DISTINCT FROM audit_bundle_sha256
             THEN CASE WHEN substring(canonical_audit_bytes FROM 1 FOR 4) = '\x00514142'::bytea
                 THEN encode(substring(canonical_audit_bytes FROM 17 FOR 32), 'hex') END
         END AS claimed_sha256
-    FROM qbit_pool_audit_bundles OFFSET 0
+    FROM (
+        SELECT block_hash, audit_bundle_sha256, coinbase_tx_hex, found_block_bits, created_at,
+            schema_version, found_block_network_difficulty, found_block_coinbase_value_sats,
+            audit_commitment_leaves_hex, witness_merkle_leaves_hex, canonical_audit_bytes,
+            encode(pg_catalog.sha256(canonical_audit_bytes), 'hex') AS canonical_sha256
+        FROM qbit_pool_audit_bundles OFFSET 0
+    ) hashed OFFSET 0
 ) a
 -- Decode only authenticated raw bytes; corrupt bytes can be invalid UTF-8.
 LEFT JOIN LATERAL json_to_record(CASE WHEN a.claimed_sha256 IS NULL
