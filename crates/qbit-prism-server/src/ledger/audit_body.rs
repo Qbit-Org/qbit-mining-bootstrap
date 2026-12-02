@@ -60,7 +60,7 @@ pub const MAX_DECODED_LEN: u64 = 1 << 30;
 /// zstd level 9 with long-distance matching over the whole body. A body holds
 /// its share window twice, about half a body apart (`shares` and
 /// `reward_manifest.shares`), which only a window that spans the body can
-/// find. Measured on production-shaped native bodies of 16, 51 and 303 MB:
+/// find. Measured on synthetic native bodies of 16, 51 and 303 MB:
 /// 17.1x, 17.2x and 16.1x, against 8.8x, 8.1x and 6.9x for gzip -9 and
 /// about 5x for PostgreSQL's own LZ4, at 150 to 250 MB/s to compress and over
 /// 2 GB/s to decompress; the levels from 16 up gain 10 to 20% more at a
