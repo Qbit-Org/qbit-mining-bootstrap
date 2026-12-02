@@ -256,12 +256,15 @@ it, do steps 2 to 4 on each node's primary: the column is local to each
 database (peer sync does not carry it), so each node's envelopes are
 converted back, and proven gone, only on that node.
 
-1. Remove `PRISM_AUDIT_BODY_CODEC` from every environment on every host, so
-   no `share-archive seal` or `import-audits` against any node's database
-   writes a new envelope. Remove it; do not set it to `raw`: the release
-   below does not know the name, and its `run` and `check-config` refuse to
-   start in production mode with `set but unread by native PRISM:
-   PRISM_AUDIT_BODY_CODEC` (outside production mode they only warn). Let a
+1. Remove `PRISM_AUDIT_BODY_CODEC` from every environment on every host:
+   the command lines, service units, timers and scripts that run
+   `share-archive seal` or `import-audits` against any node's database, and
+   every environment file, so none of them writes a new envelope. Delete it;
+   do not set it to `raw` or leave it blank (`PRISM_AUDIT_BODY_CODEC=`): the
+   release below does not know the name, whatever its value, and its `run`
+   and `check-config` refuse to start in production mode with `set but
+   unread by native PRISM: PRISM_AUDIT_BODY_CODEC` (outside production mode
+   they only warn). Let a
    seal or an import that is still running finish, or stop it, before the final
    `decompress` run on its node: each
    value it writes during that run is one `decompress` has to look at again,
@@ -304,7 +307,7 @@ converted back, and proven gone, only on that node.
    does not parse). It already answers 500 on every release, this one
    included. Repair it the way
    [Converting existing rows](#converting-existing-rows) repairs a raw row
-   that fails its digest, with the codec unset so the row is written raw:
+   that fails its digest, with the codec absent so the row is written raw:
    set its `canonical_audit_bytes` to NULL, then run `import-audits` again
    from its sidecar or body (an imported legacy row), or `share-archive seal`
    for its partition (a native row whose shares are still online). Then
@@ -394,7 +397,7 @@ but did not read, counted only, are in `remaining`. Those last may be raw
 rows, from a raw seal or import still running; the outcome is conservative,
 and a rerun, then `status --exact`, settles it. No count is capped. An envelope committed after the run's last
 look, by a transaction that was already open while it ran, is not visible to it: hence
-the rollback's first step (the codec unset everywhere) and its last
+the rollback's first step (the codec removed from every environment) and its last
 (`status --exact`). The command exits non-zero for anything short of
 `complete`, except a `compress` stopped by its own batch limit that left no
 busy or damaged row: a run that left one fails whatever else ended it, a

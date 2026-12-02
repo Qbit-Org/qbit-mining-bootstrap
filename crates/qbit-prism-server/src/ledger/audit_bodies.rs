@@ -40,8 +40,8 @@
 //! envelopes among them. What it cannot see is an envelope committed after
 //! its last look, by a transaction that was still open while it ran: its
 //! `complete` means "no envelope visible to this run", and
-//! `audit-bodies status --exact` afterwards, with the codec unset everywhere
-//! first, is the proof that none is left.
+//! `audit-bodies status --exact` afterwards, with the codec removed from
+//! every environment first, is the proof that none is left.
 //!
 //! One session advisory lock admits one conversion per database at a time.
 use super::audit_body::{self, AuditBodyCodec, Representation, ENVELOPE_HEADER_LEN};
@@ -75,11 +75,14 @@ const SWEEPS: u32 = 3;
 const WRITE_LOCK_TIMEOUT: &str = "5s";
 /// A write and its read-back, as a whole legacy body may take.
 const WRITE_STATEMENT_TIMEOUT: &str = "600s";
-/// How long the write's transaction may wait on this client, which holds
-/// the row lock from its UPDATE to its commit: sending the largest value,
-/// then decoding and checking the read-back of the largest body (seconds).
-/// A client that hangs or loses its network there has its session ended
-/// within this long, and with it the row lock and the advisory lock.
+/// The write transaction's `idle_in_transaction_session_timeout`: how long
+/// the server waits on this client between the transaction's statements.
+/// That covers receiving the UPDATE with its new value (a whole body for
+/// `decompress`), before any row lock is held, and then, while the UPDATE's
+/// row lock is held until `COMMIT`, the client's decode and check of the
+/// read-back (seconds for the largest body). A client that hangs or loses
+/// its network there has its session ended within this long, and with it
+/// the row lock and the advisory lock.
 const WRITE_IDLE_TIMEOUT: &str = "600s";
 /// How often a paused conversion reads the backlog again.
 const BACKLOG_POLL: Duration = Duration::from_secs(5);
@@ -958,6 +961,7 @@ struct Totals {
 }
 
 /// Why a conversion stopped before its end.
+#[derive(Debug, PartialEq, Eq)]
 enum Halt {
     Limit,
     Stopped,
@@ -976,11 +980,7 @@ async fn process_row(
     audit_bodies_progress: &mut impl FnMut(&Value),
 ) -> Result<Option<Halt>> {
     let to = options.to;
-    if options.max_rows.is_some_and(|max| totals.converted >= max)
-        || options
-            .max_new_stored_bytes
-            .is_some_and(|max| totals.new_stored_bytes >= max)
-    {
+    if limit_reached(options, totals) {
         return Ok(Some(Halt::Limit));
     }
     if options.max_wal_backlog_bytes > 0 {
@@ -1061,9 +1061,45 @@ async fn process_row(
     let took = row_started.elapsed();
     let rest_for = took.mul_f64((1.0 - options.duty_cycle) / options.duty_cycle);
     if !rest(stop, rest_for).await {
-        return Ok(Some(Halt::Stopped));
+        return Ok(Some(stopped_halt(options, totals)));
     }
     Ok(None)
+}
+
+/// Whether the run has done the batch it was asked for.
+fn limit_reached(options: &ConvertOptions, totals: &Totals) -> bool {
+    options.max_rows.is_some_and(|max| totals.converted >= max)
+        || options
+            .max_new_stored_bytes
+            .is_some_and(|max| totals.new_stored_bytes >= max)
+}
+
+/// How a stop ends the run: at its batch limit if the batch was already
+/// done, so the outcome does not depend on where the stop found the run.
+fn stopped_halt(options: &ConvertOptions, totals: &Totals) -> Halt {
+    if limit_reached(options, totals) {
+        Halt::Limit
+    } else {
+        Halt::Stopped
+    }
+}
+
+/// The check before every page of a walk: the batch limit first, as before
+/// every row, then the stop. A walk over rows that are not candidates (a raw
+/// table for `decompress`, a converted one for `compress`) meets no row to
+/// check before.
+fn page_halt(
+    options: &ConvertOptions,
+    totals: &Totals,
+    stop: &Option<tokio::sync::watch::Receiver<bool>>,
+) -> Option<Halt> {
+    if limit_reached(options, totals) {
+        Some(Halt::Limit)
+    } else if stopped(stop) {
+        Some(Halt::Stopped)
+    } else {
+        None
+    }
 }
 
 /// One page of `decompress`'s look for rows written behind its cursor:
@@ -1165,12 +1201,8 @@ async fn run_conversion(
     let exact = to == AuditBodyCodec::Raw;
     let mut cursor = String::new();
     loop {
-        // A stop is read before every page as well as before every row: a
-        // walk over rows that are not candidates (a raw table for
-        // `decompress`, a converted one for `compress`) meets no row to stop
-        // before.
-        if stopped(stop) {
-            run.halt = Some(Halt::Stopped);
+        run.halt = page_halt(options, &run.totals, stop);
+        if run.halt.is_some() {
             return Ok(());
         }
         let rows = page(connection, &cursor, exact).await?;
@@ -1206,8 +1238,8 @@ async fn run_conversion(
         let mut found = 0u64;
         let mut after = String::new();
         loop {
-            if stopped(stop) {
-                run.halt = Some(Halt::Stopped);
+            run.halt = page_halt(options, &run.totals, stop);
+            if run.halt.is_some() {
                 return Ok(());
             }
             let (last, written) = sweep_page(connection, &after, since).await?;
@@ -1738,6 +1770,54 @@ pub async fn benchmark(ledger: &Ledger, sample: usize) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stop ends a run at its batch limit once the batch is done, before a
+    /// page as before a row, so where the stop finds the run does not
+    /// change its outcome; the limit is checked before every page even
+    /// without a stop.
+    #[test]
+    fn a_stop_after_the_batch_is_done_ends_the_run_at_its_limit() {
+        let options = |max_rows, max_new_stored_bytes| ConvertOptions {
+            to: AuditBodyCodec::Zstd,
+            max_rows,
+            max_new_stored_bytes,
+            duty_cycle: 1.0,
+            max_wal_backlog_bytes: 0,
+            stop: None,
+            skip_damaged: false,
+        };
+        let (_stop, stopping) = tokio::sync::watch::channel(true);
+        let stopping = Some(stopping);
+        let (_idle, running) = tokio::sync::watch::channel(false);
+        let running = Some(running);
+        let done = Totals {
+            converted: 2,
+            new_stored_bytes: 500,
+            ..Totals::default()
+        };
+        let partway = Totals {
+            converted: 1,
+            new_stored_bytes: 100,
+            ..Totals::default()
+        };
+        for limits in [(Some(2), None), (None, Some(500)), (Some(2), Some(10_000))] {
+            let options = options(limits.0, limits.1);
+            assert_eq!(page_halt(&options, &done, &stopping), Some(Halt::Limit));
+            assert_eq!(page_halt(&options, &done, &running), Some(Halt::Limit));
+            assert_eq!(page_halt(&options, &done, &None), Some(Halt::Limit));
+            assert_eq!(stopped_halt(&options, &done), Halt::Limit);
+            assert_eq!(
+                page_halt(&options, &partway, &stopping),
+                Some(Halt::Stopped)
+            );
+            assert_eq!(page_halt(&options, &partway, &running), None);
+            assert_eq!(stopped_halt(&options, &partway), Halt::Stopped);
+        }
+        let unbounded = options(None, None);
+        assert_eq!(page_halt(&unbounded, &done, &stopping), Some(Halt::Stopped));
+        assert_eq!(page_halt(&unbounded, &done, &running), None);
+        assert_eq!(stopped_halt(&unbounded, &done), Halt::Stopped);
+    }
 
     #[test]
     fn duty_cycle_is_bounded() {

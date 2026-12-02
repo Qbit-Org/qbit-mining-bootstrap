@@ -1310,8 +1310,8 @@ async fn share_archive(command: ShareArchiveCommand) -> Result<()> {
 /// `audit-bodies` (#913): every command runs as the operator against the
 /// primary, with the frontends running, prints its result as JSON, and
 /// closes its pool whichever way it ends. `compress` and `decompress` write
-/// one line to stderr per row and per pause, and stop before the next row on
-/// SIGINT or SIGTERM.
+/// one line to stderr per row and per pause, and on SIGINT or SIGTERM stop
+/// before the next row or page of row headers.
 async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
     use crate::ledger::audit_bodies;
     use crate::ledger::audit_body::AuditBodyCodec;
@@ -1336,7 +1336,8 @@ async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
     };
     // Every audit-bodies command handles SIGINT and SIGTERM: as a container's
     // PID 1 it would otherwise ignore a SIGTERM. A conversion stops before its
-    // next row; anything else changes nothing and is abandoned at once.
+    // next row or page of row headers; anything else changes nothing and is
+    // abandoned at once.
     let stop = stop_on_signals("audit-bodies")?;
     let confirmed = matches!(conversion, Some((_, true)));
     let mut stopping = stop.clone();
@@ -1378,7 +1379,7 @@ async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
                     plan["precondition"] = json!(if to == AuditBodyCodec::Zstd {
                         "every frontend, public API and tool host that reads this database or its replicas runs a release that reads envelopes; an older one answers 500 for every converted artifact"
                     } else {
-                        "PRISM_AUDIT_BODY_CODEC is unset (or raw) for every seal and import against this database, so no new envelope is written behind the conversion"
+                        "PRISM_AUDIT_BODY_CODEC is removed from every environment (command lines, units, timers, scripts and environment files) of every seal and import against this database, not set to raw, so no new envelope is written behind the conversion and the release below starts"
                     });
                     println!("{}", serde_json::to_string_pretty(&plan)?);
                     bail!("nothing was changed; rerun audit-bodies {name} with --confirm");

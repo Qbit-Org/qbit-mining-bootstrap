@@ -12,7 +12,8 @@ import unittest
 from unittest import mock
 
 from scripts.run_rust_test_shard import (
-    COMPACT_SCALE, DURATION_SECONDS, IGNORED, main, shard_commands, typical_seconds, workspace_targets,
+    COMPACT_SCALE, DEFAULT_DURATION_SECONDS, DURATION_SECONDS, IGNORED, main, shard_commands,
+    typical_seconds, workspace_targets,
 )
 
 
@@ -75,12 +76,20 @@ class RustTestShardTests(unittest.TestCase):
 
     def test_heavy_targets_spread_across_shards_and_loads_stay_balanced(self):
         # Round-robin over the sorted list put the server lib,
-        # compact_runtime_scale and live_regtest on one shard (#647).
+        # compact_runtime_scale and live_regtest on one shard (#647), and
+        # estimates too low for ledger_postgres and compact_runtime_scale put
+        # those two on one shard at the job's cap (#913, #950). Every measured
+        # target sits in its own package, as Cargo reports it.
         metadata = fixture_metadata()
-        server = metadata["packages"][0]["targets"]
+        packages = {package["name"]: package for package in metadata["packages"]}
         for package, kind, name in DURATION_SECONDS:
-            if {"kind": [kind], "name": name} not in server:
-                server.append({"kind": [kind], "name": name})
+            if package not in packages:
+                packages[package] = {"id": package, "name": package, "targets": []}
+                metadata["packages"].append(packages[package])
+                metadata["workspace_members"].append(package)
+            if {"kind": [kind], "name": name} not in packages[package]["targets"]:
+                packages[package]["targets"].append({"kind": [kind], "name": name})
+        server = packages["qbit-prism-server"]["targets"]
         for index in range(40):
             server.append({"kind": ["test"], "name": f"light_{index:02}"})
         targets = workspace_targets(metadata)
@@ -99,7 +108,8 @@ class RustTestShardTests(unittest.TestCase):
         heaviest = sorted(DURATION_SECONDS, key=typical_seconds, reverse=True)[:count]
         self.assertEqual(len({owners[target] for target in heaviest}), count)
         loads = [sum(typical_seconds(target) for target in targets if owners[target] == index) for index in range(count)]
-        self.assertLessEqual(max(loads), max(DURATION_SECONDS.values()) + max(typical_seconds(target) for target in targets if target not in DURATION_SECONDS))
+        # The light targets go last and level the shards to within one of them.
+        self.assertLessEqual(max(loads) - min(loads), DEFAULT_DURATION_SECONDS)
 
     def test_local_database_mode_selects_the_same_ignored_contracts(self):
         script = NATIVE_SCRIPT.read_text(encoding="utf-8").replace("\\\n", " ")

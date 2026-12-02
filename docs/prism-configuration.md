@@ -113,7 +113,9 @@ it is set, to any value, `raw` included, that release's `run` and
 PRISM: PRISM_AUDIT_BODY_CODEC`; outside it they warn). While one still runs,
 pass the setting only to the command that should write envelopes, never in an
 environment file it also reads, and before a rollback below this release
-remove it from every environment rather than set it to `raw`. No server
+remove it from every environment rather than set it to `raw`: delete the line,
+since a blank value (`PRISM_AUDIT_BODY_CODEC=`) still sets the name, and an
+older release refuses the name whatever its value. No server
 process reads it; the existing rows are converted by `audit-bodies compress`
 and back by `audit-bodies decompress`
 ([prism-audit-body-compression.md](prism-audit-body-compression.md)).
