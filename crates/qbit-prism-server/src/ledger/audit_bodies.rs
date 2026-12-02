@@ -59,7 +59,7 @@ pub const CHEAP_HEAD_BYTES: i64 = 1 << 20;
 /// A row that keeps changing under a conversion is left for the next run
 /// after this many reads.
 const ROW_ATTEMPTS: u32 = 3;
-/// How many times `decompress` looks again for envelopes written behind its
+/// How many times `decompress` looks again for rows written behind its
 /// cursor during the run.
 const SWEEPS: u32 = 3;
 /// The conversion's own write waits this long for a row lock, then reads the
@@ -1194,7 +1194,7 @@ pub fn convert_refusal(summary: &Value) -> Option<String> {
         ),
         "stopped" => Some("the run was stopped before it finished; rerun it to continue".to_owned()),
         _ => Some(format!(
-            "the run left {} busy, {} damaged and {} newly written row(s) unconverted; rerun it, and see the rows listed above",
+            "the run left {} busy row(s) and {} damaged envelope(s) unconverted (listed above), and counted {} row(s) written during the run that it did not read, which may be raw; rerun it, then confirm with audit-bodies status --exact",
             remaining["busy"], remaining["damaged"], remaining["written_behind"]
         )),
     }
@@ -1597,7 +1597,13 @@ mod tests {
         for to in ["zstd", "raw"] {
             assert!(convert_refusal(&summary(to, "stopped")).is_some());
             let incomplete = convert_refusal(&summary(to, "incomplete")).unwrap();
-            assert!(incomplete.contains("1 busy, 2 damaged"), "{incomplete}");
+            assert!(
+                incomplete.contains("1 busy row(s) and 2 damaged envelope(s)")
+                    && incomplete
+                        .contains("counted 0 row(s) written during the run that it did not read")
+                    && incomplete.contains("status --exact"),
+                "{incomplete}"
+            );
         }
     }
 
