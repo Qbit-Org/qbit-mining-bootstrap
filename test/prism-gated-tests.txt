@@ -646,6 +646,7 @@ qbit-prism-server::ledger_single_execution::distinct_hashes_hold_independent_cla
 qbit-prism-server::ledger_single_execution::fanout_journal_timeout_executes_once
 qbit-prism-server::ledger_single_execution::restored_authority_requires_fresh_claim
 qbit-prism-server::ledger_single_execution::superseded_landing_reports_failure
+qbit-prism-server::ledger_tcp_liveness::postgres_a_ledger_connect_installs_the_tcp_liveness_and_asks_the_server_for_the_same
 qbit-prism-server::ledger_wait_metrics::advisory_lock_and_pool_waits_are_recorded_by_outcome
 qbit-prism-server::ledger_wait_metrics::unattached_ledger_keeps_results_and_error_shape
 qbit-prism-server::live_regtest::compact_runtime_tests::real_large_template_first_insertion_resumes_and_mines_with_bounded_jsonb_and_wal
@@ -896,7 +897,6 @@ qbit-prism-server::qbit_prism_server::ledger::connect::acquire::probe_tests::a_d
 qbit-prism-server::qbit_prism_server::ledger::connect::acquire::probe_tests::a_dead_idle_connection_is_replaced_when_the_idle_gap_reaches_the_threshold
 qbit-prism-server::qbit_prism_server::ledger::connect::acquire::test_support::postgres_fixture_cleans_up_after_setup_error_and_body_panic
 qbit-prism-server::qbit_prism_server::ledger::connect::acquire::tests::postgres_checkout_boundaries_and_callers
-qbit-prism-server::qbit_prism_server::ledger::connect::liveness_tests::postgres_a_ledger_session_asks_the_server_for_the_same_keepalives_and_user_timeout
 qbit-prism-server::qbit_prism_server::ledger::difficulty::tests::postgres_a_committed_hint_leaves_its_connection_at_the_pools_settings
 qbit-prism-server::qbit_prism_server::ledger::difficulty::tests::postgres_a_custom_begin_cancelled_mid_round_trip_retires_its_connection
 qbit-prism-server::qbit_prism_server::ledger::difficulty::tests::postgres_a_custom_begin_that_completes_returns_its_connection_at_the_pool_timeout

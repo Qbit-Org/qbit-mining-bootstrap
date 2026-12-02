@@ -5,8 +5,6 @@ use sqlx::PgConnection;
 
 mod acquire;
 mod liveness;
-#[cfg(test)]
-mod liveness_tests;
 
 const SESSION_ALLOCATION_ATTEMPTS: usize = 1024;
 /// How long a ledger checkout may wait for a connection.
