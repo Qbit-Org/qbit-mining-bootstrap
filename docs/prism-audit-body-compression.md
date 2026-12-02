@@ -223,14 +223,16 @@ touch an envelope. No schema migration and no capability are added, so any
    public replica's readers included) and every host that runs operator tools
    against the database runs this release or a later one. Writes stay raw:
    `PRISM_AUDIT_BODY_CODEC` is unset.
-2. **Measure.** On a restored copy, run `audit-bodies status` and
-   `audit-bodies benchmark` (below), and decide the disk plan.
+2. **Measure.** On a restored copy of each node's database, run
+   `audit-bodies status` and `audit-bodies benchmark` (below), and decide the
+   disk plan for each node: the column is local to each database, so each
+   node has its own rows and its own figures.
 3. **Enable compressed writes** for `share-archive seal` and `import-audits`
    by running them with `PRISM_AUDIT_BODY_CODEC=zstd`. The setting is read by
    those two commands only; frontends never write the column.
 4. **Convert the existing rows** with `audit-bodies compress --confirm`, on each
    node's primary.
-5. **Reclaim** space as below.
+5. **Reclaim** space as below, on each node's primary.
 
 The database cannot tell which release each reader runs: heartbeats carry no
 release, and the public replica's readers write nothing. `compress` without
@@ -240,27 +242,32 @@ operator's step.
 
 **Rollback.** Once any envelope exists, the floor for a rollback that keeps
 every artifact readable is the first release with this change. To go below
-it:
+it, do steps 2 to 4 on each node's primary: the column is local to each
+database (peer sync does not carry it), so each node's envelopes are
+converted back, and proven gone, only on that node.
 
 1. Unset `PRISM_AUDIT_BODY_CODEC` (or set it to `raw`) for every
-   `share-archive seal` and `import-audits` that runs against the database, on
-   every host, so no new envelope is written. Let a seal or an import that is
-   still running finish, or stop it, before the final `decompress` run: each
+   `share-archive seal` and `import-audits` that runs against any node's
+   database, on every host, so no new envelope is written. Let a seal or an
+   import that is still running finish, or stop it, before the final
+   `decompress` run on its node: each
    value it writes during that run is one `decompress` has to look at again,
    and one written after its last look keeps it `incomplete` even when raw.
-2. Check the space. `audit-bodies decompress` without `--confirm` reads every
-   value's first bytes and prints `new_value_bytes_estimate`, the decoded
-   size of every envelope. It is an estimate, not a bound: PostgreSQL usually
+2. Check the space, on each node's primary. `audit-bodies decompress` without
+   `--confirm` reads the first bytes of every value in that node's database
+   and prints `new_value_bytes_estimate`, the decoded size of its envelopes.
+   It is an estimate, not a bound: PostgreSQL usually
    compresses the raw values again as it writes them, to about the stored
    size the raw rows had before `compress` (S below), but a value it cannot
    compress takes its decoded size plus PostgreSQL's per-value and per-chunk
    storage and its TOAST index entries, a few percent more. Count it per
-   physical copy
+   physical copy of that node's database
    ([Disk, WAL and getting space back](#disk-wal-and-getting-space-back)).
-3. Run `audit-bodies decompress --confirm`, in batches
-   (`--max-new-stored-bytes`) with a `VACUUM` between them if space is tight,
-   and rerun it until it reports `outcome: complete` and exits 0. Until then
-   it fails, and counts what it left in `remaining`: busy rows, damaged
+3. On each node's primary, run `audit-bodies decompress --confirm`, in
+   batches (`--max-new-stored-bytes`) with a `VACUUM` between them if space
+   is tight, and rerun it until it reports `outcome: complete` and exits 0
+   there. Until then it fails, and counts what it left in `remaining`: busy
+   rows, damaged
    envelopes, rows written during the run that its last look counted without
    reading them (they may be raw: a raw seal still running counts there, and
    a rerun settles it), or a batch limit. A run that ends in an error prints
@@ -269,14 +276,15 @@ it:
    converted without being counted, and a rerun classifies it by its bytes.
    `complete` means
    that no envelope was visible to the run; it is not the proof (step 4).
-4. Confirm with `audit-bodies status --exact`, which reads every value:
-   `envelope.rows`, `unreadable_envelopes.rows` and `unclassified.rows` are
-   all 0. This is the proof that no envelope is left: it also sees an
+4. Confirm on each node's primary with `audit-bodies status --exact`, which
+   reads every value of that node's database: `envelope.rows`,
+   `unreadable_envelopes.rows` and `unclassified.rows` are all 0, on every
+   node. This is the proof that no envelope is left: it also sees an
    envelope committed after `decompress` last looked, by a seal or an import
    whose transaction was already open while it ran, which step 1 prevents
    from then on. A damaged envelope answers 500 on every release, this one included;
    `decompress` lists it and leaves it to be investigated.
-5. Roll back.
+5. Roll back, once step 4 holds on every node.
 
 A rollback without this keeps the pool running, with 500 for every converted
 artifact until a reader release returns.
@@ -413,23 +421,27 @@ WAL. The WAL of the conversion is about the old stored size plus the new one:
 with full-page writes, the first change to each old TOAST page after a
 checkpoint (marking its chunks dead) logs the whole page.
 
-For a production database, with S the stored bytes of the rows to convert
-(`status`'s `raw.stored_bytes`) and E their size as envelopes (the projection
-of `benchmark`):
+The figures are per node, since each node converts its own database's rows.
+For one node's database, with S the stored bytes of its rows to convert
+(`status`'s `raw.stored_bytes` on that node's primary) and E their size as
+envelopes (the projection of `benchmark` on a restored copy of it):
 
 - **Table growth at the peak, per copy:** at most E, the new envelopes
   appended before any dead space is reused; less once autovacuum has run, or
   if the conversion runs in batches with a `VACUUM` between them. Every
-  physical copy grows the same: a host with a primary and a replica on one
-  volume needs 2E free there.
-- **WAL:** about S + E, all of it shipped to every standby and to the archive.
+  physical copy of that node's database grows the same: a host with its
+  primary and a replica on one volume needs 2E free there.
+- **WAL:** about S + E on that node, all of it shipped to every standby of its
+  primary and to its archive.
   What stays on disk at once is bounded by `max_wal_size`, the replication and
   archive backlog the throttle allows, and any slot that retains more.
 - **Reclaim without extra space (the default):** `VACUUM` after the
-  conversion. The filesystem gets nothing back; the S − E freed inside the
+  conversion, on each node's primary. The filesystem gets nothing back; the
+  S − E freed inside the
   table absorbs future seals and imports.
-- **Reclaim to the filesystem:** `VACUUM FULL qbit_pool_audit_bundles` needs E
-  of free space for the new copy plus E of WAL, on every physical copy, and
+- **Reclaim to the filesystem:** `VACUUM FULL qbit_pool_audit_bundles`, on
+  each node's primary, needs E of free space for the new copy plus E of WAL,
+  on every physical copy of that node's database, and
   holds an `ACCESS EXCLUSIVE` lock for the whole rewrite, which blocks every
   landing and every artifact read: only with every frontend stopped.
   `pg_repack`, where installed, rewrites online with the same space.
@@ -438,9 +450,10 @@ of `benchmark`):
   `compress` freed is still free inside the table (after `VACUUM`, before any
   rewrite), the raw values fill it. Once it has been returned to the
   filesystem (`VACUUM FULL`, `pg_repack`) or reused by later seals and
-  imports, `decompress` needs about S of new space per physical copy, 2S on a
-  volume holding a primary and its replica: several times what `compress`
-  needed. Its WAL is about S + E too. The dry run prints the decoded size of
+  imports, `decompress` needs about S of new space per physical copy of each
+  node's database, 2S on a volume holding a primary and its replica: several
+  times what `compress` needed. Its WAL is about S + E on each node too. The
+  dry run prints the decoded size of
   every envelope as an estimate (rollback step 2 says what it leaves out).
 - **Reads on a hot standby.** Vacuuming the dead TOAST chunks of converted
   rows is replayed on every hot standby, where it can conflict with a query
@@ -455,29 +468,36 @@ of `benchmark`):
 issue measured (S = 86.93 GiB as PostgreSQL stores it with LZ4, 51.37 GiB as
 gzip files), the ratios between codecs measured above (zstd 3.4x to 3.8x
 smaller than LZ4, about 2x smaller than gzip -9) put E at roughly 23 to 26
-GiB: about 2 × 25 GiB free for the in-place conversion on a volume holding a
-primary and its replica, about 110 GiB of WAL, and for a rollback after the
-space has been returned, about 2 × 87 GiB. Run `audit-bodies benchmark` on a
-restored copy for the corpus's own number: it measures sampled bodies of the
-corpus and projects E.
+GiB. For each node whose database holds that corpus: about 2 × 25 GiB free for
+the in-place conversion on a volume holding its primary and its replica, about
+110 GiB of WAL, and for a rollback after the space has been returned, about
+2 × 87 GiB. Run `audit-bodies benchmark` on a restored copy of each node's
+database for its own number: it measures sampled bodies of that corpus and
+projects E.
 
 ## Operator procedure
 
-All commands run as the operator against the primary, with the frontends
-running, and print JSON. `PRISM_DATABASE_URL` selects the database.
+All commands run as the operator against a node's primary, with the frontends
+running, and print JSON. `PRISM_DATABASE_URL` selects the database, and each
+command acts on that database's rows only: the column is local to each
+database (peer sync does not carry it), so every step below that measures,
+converts, vacuums, verifies or proves runs on each node's primary in turn
+(`benchmark` on a restored copy of each node's database), and its figures are
+that node's.
 
 ```sh
-# Counts, decoded and stored bytes per representation, and the table's sizes.
-# Reads the first bytes of values stored uncompressed or in at most 1 MiB and
+# On each node's primary: counts, decoded and stored bytes per
+# representation, and the table's sizes, of that node's database. Reads the
+# first bytes of values stored uncompressed or in at most 1 MiB and
 # reports the rest as unclassified; --exact reads every value's.
 qbit-prism-server audit-bodies status
 
-# On a restored copy: zstd and gzip -9 on sampled bodies, ranked by decoded
-# length (the median and the largest always among them; a value stored
-# compressed in more than 1 MiB is ranked by its own length), against what the
-# table holds, with the read cost
-# of each and a projection for the corpus. Memory: about four times the
-# largest sampled body.
+# On a restored copy of each node's database: zstd and gzip -9 on sampled
+# bodies, ranked by decoded length (the median and the largest always among
+# them; a value stored compressed in more than 1 MiB is ranked by its own
+# length), against what the table holds, with the read cost of each and a
+# projection for the corpus. Memory: about four times the largest sampled
+# body.
 qbit-prism-server audit-bodies benchmark --sample 16
 
 # What a conversion would do, the instances heartbeating into the database,
@@ -488,16 +508,19 @@ qbit-prism-server audit-bodies benchmark --sample 16
 # (see Rollback). Changes nothing, and fails.
 qbit-prism-server audit-bodies compress
 
-# Convert, in batches if disk is tight. Resumable: rerun the same command.
+# On each node's primary in turn, the dry run above and then the conversion,
+# in batches if disk is tight, with a VACUUM between batches and after the
+# last. Resumable: rerun the same command.
 qbit-prism-server audit-bodies compress --confirm --max-new-stored-bytes 4000000000
 psql "$PRISM_DATABASE_URL" -c 'VACUUM (VERBOSE, TRUNCATE false) qbit_pool_audit_bundles'
 qbit-prism-server audit-bodies compress --confirm
 
-# Decode every envelope and check it against its digest and metadata
-# columns. A raw row is not checked, but a value PostgreSQL stores compressed
-# in more than 1 MiB is read whole to learn that it is raw: before or during
-# a conversion that is most of the stored corpus; after one, little beyond
-# the envelopes. Without --envelopes-only, every stored body is checked. It
+# On each node's primary: decode every envelope of that node's database and
+# check it against its digest and metadata columns. A raw row is not
+# checked, but a value PostgreSQL stores compressed in more than 1 MiB is
+# read whole to learn that it is raw: before or during a conversion that is
+# most of the stored corpus; after one, little beyond the envelopes. Without
+# --envelopes-only, every stored body is checked. It
 # fails on a damaged row (failures) and on a row it could not check for lack
 # of memory (unchecked_rows).
 qbit-prism-server audit-bodies verify --envelopes-only
@@ -507,7 +530,9 @@ PRISM_AUDIT_BODY_CODEC=zstd qbit-prism-server share-archive seal <partition>
 PRISM_AUDIT_BODY_CODEC=zstd qbit-prism-server import-audits
 
 # Before a rollback to a release without envelope readers, with
-# PRISM_AUDIT_BODY_CODEC unset everywhere (see Rollback above).
+# PRISM_AUDIT_BODY_CODEC unset everywhere (see Rollback above), on each
+# node's primary in turn: the column is local to each database, so every
+# node's envelopes are converted back and proven gone on that node.
 qbit-prism-server audit-bodies decompress                 # the space it needs
 qbit-prism-server audit-bodies decompress --confirm       # until it exits 0
 qbit-prism-server audit-bodies status --exact             # 0 envelopes left
