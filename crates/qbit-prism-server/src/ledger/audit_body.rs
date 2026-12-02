@@ -129,15 +129,14 @@ impl AuditBodyCodec {
         }
     }
 
-    /// The setting from the environment; unset or empty is `raw`.
+    /// The setting from the environment, read as every setting is
+    /// (`config::optional`): unset, empty or only whitespace is `raw`, and any
+    /// other value is parsed as it is, so one with surrounding space is
+    /// refused as [`AuditBodyCodec::parse`] refuses it.
     pub fn from_env() -> Result<Self> {
-        match std::env::var(Self::SETTING) {
-            Ok(value) if value.trim().is_empty() => Ok(Self::Raw),
-            Ok(value) => Self::parse(value.trim()),
-            Err(std::env::VarError::NotPresent) => Ok(Self::Raw),
-            Err(std::env::VarError::NotUnicode(_)) => {
-                bail!("{} is not valid Unicode", Self::SETTING)
-            }
+        match crate::config::optional(Self::SETTING) {
+            None => Ok(Self::Raw),
+            Some(value) => Self::parse(&value),
         }
     }
 
@@ -257,6 +256,14 @@ pub fn parse_header(stored: &[u8]) -> Result<EnvelopeHeader> {
     })
 }
 
+/// [`canonical_from_stored`] could not get the memory or the decoder it
+/// needed: the value may be sound, so this is not a damaged value. Every
+/// other error of [`canonical_from_stored`] is a check of the value itself
+/// that it failed.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct DecoderResources(String);
+
 /// The canonical bytes a stored value represents, proved against the row's
 /// `expected` digest (lowercase hex). A raw value is returned as it is once
 /// its digest matches; an envelope is decoded within its declared length and
@@ -325,11 +332,13 @@ fn decode_zstd(stream: &[u8], decoded_len: usize) -> Result<Vec<u8>> {
     // refers back into this buffer, so a frame that declares a huge window
     // costs nothing more.
     let mut decoded = Vec::new();
-    decoded
-        .try_reserve_exact(decoded_len)
-        .context("allocating an audit body's declared length")?;
+    decoded.try_reserve_exact(decoded_len).map_err(|error| {
+        DecoderResources(format!(
+            "allocating an audit body's declared length: {error}"
+        ))
+    })?;
     let written = zstd::bulk::Decompressor::new()
-        .context("creating a zstd decoder")?
+        .map_err(|error| DecoderResources(format!("creating a zstd decoder: {error}")))?
         .decompress_to_buffer(stream, &mut decoded)
         .map_err(|error| {
             anyhow::anyhow!("stored canonical audit envelope's zstd frame is corrupt: {error}")
@@ -347,8 +356,6 @@ fn window_log(len: usize) -> u32 {
     log.clamp(MIN_WINDOW_LOG, MAX_WINDOW_LOG)
 }
 
-/// An envelope of `canonical`, not yet decoded again; see
-/// [`encode_verified`].
 /// The decoded length an envelope of a body of `len` bytes declares, or why
 /// no envelope may hold it: an empty body, or one longer than
 /// [`MAX_DECODED_LEN`].
@@ -374,6 +381,8 @@ pub fn envelope_bound(len: u64) -> u64 {
     ENVELOPE_HEADER_LEN as u64 + len + (len >> 8) + small
 }
 
+/// An envelope of `canonical`, not yet decoded again; see
+/// [`encode_verified`].
 pub fn encode(canonical: &[u8]) -> Result<Vec<u8>> {
     use zstd::zstd_safe::CParameter;
     let decoded_len = checked_body_len(canonical.len())?;
@@ -396,7 +405,10 @@ pub fn encode(canonical: &[u8]) -> Result<Vec<u8>> {
 
 /// [`encode`], then decode the result with the reader's own decoder and
 /// require the original bytes back, so nothing is stored that the readers
-/// could not serve.
+/// could not serve. At its peak this holds the body, its envelope and a
+/// second, decoded copy of the body, about twice the body, plus the
+/// compressor's tables (about 75 MB for a 303 MB body at the level and window
+/// used here).
 pub fn encode_verified(canonical: &[u8]) -> Result<Vec<u8>> {
     let envelope = encode(canonical)?;
     let expected = hex::encode(&envelope[16..48]);

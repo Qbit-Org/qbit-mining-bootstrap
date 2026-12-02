@@ -889,9 +889,9 @@ fn import_timeout(name: &str, default: Duration, floor: Duration) -> Result<Dura
     Ok(Duration::from_millis(millis))
 }
 
-/// `import-audits`' stop signal (#765): the first SIGTERM or SIGINT asks
-/// the import to stop, and a second one exits at once, for a stop that
-/// something outside the importer's bounds holds up.
+/// The stop signal of `import-audits` (#765) and `audit-bodies` (#913): the
+/// first SIGTERM or SIGINT asks the command to stop, and a second one exits
+/// at once, for a stop that something outside the command's bounds holds up.
 fn stop_on_signals() -> Result<tokio::sync::watch::Receiver<bool>> {
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let (signal, mut signals) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -925,10 +925,7 @@ fn stop_on_signals() -> Result<tokio::sync::watch::Receiver<bool>> {
         while signals.recv().await.is_some() {
             received += 1;
             if received > 1 {
-                refuse(
-                    1,
-                    "import-audits: a second stop signal; exiting now".to_owned(),
-                );
+                refuse(1, "a second stop signal; exiting now".to_owned());
             }
             stop.send_replace(true);
         }
@@ -1360,6 +1357,12 @@ async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
                 } else {
                     "decompress"
                 };
+                // Refused in the dry run too, so a rehearsal is refused as
+                // the real run would be.
+                ensure!(
+                    !(args.skip_damaged && to == AuditBodyCodec::Raw),
+                    "--skip-damaged is for compress; decompress always lists and skips a damaged envelope"
+                );
                 if !args.confirm {
                     let mut plan = audit_bodies::plan(&ledger, to).await?;
                     plan["command"] = json!(name);
@@ -1372,10 +1375,6 @@ async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&plan)?);
                     bail!("nothing was changed; rerun audit-bodies {name} with --confirm");
                 }
-                ensure!(
-                    !(args.skip_damaged && to == AuditBodyCodec::Raw),
-                    "--skip-damaged is for compress; decompress always lists and skips a damaged envelope"
-                );
                 let options = audit_bodies::ConvertOptions {
                     to,
                     max_rows: args.max_rows,
@@ -1410,7 +1409,13 @@ async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
                         std::future::pending::<()>().await;
                     }
                 }
-            } => Err(anyhow::anyhow!("stopped by a signal; nothing was changed")),
+            } => {
+                // A blocking job already running (a body being decoded or
+                // compressed) would hold up the runtime's shutdown: exit now,
+                // as `import-audits` does. Nothing was changed.
+                let _ = tokio::time::timeout(Duration::from_secs(1), ledger.pool.close()).await;
+                refuse(1, "Error: stopped by a signal; nothing was changed".to_owned())
+            }
         }
     };
     ledger.pool.close().await;

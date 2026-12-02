@@ -720,9 +720,17 @@ enum Converted {
     Damaged(String),
 }
 
+/// A stored value that failed a check of the value itself against its row's
+/// digest: raw bytes with another digest, or an envelope that does not decode
+/// to the row's bytes. Any other error of a conversion is not this.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct DamagedValue(String);
+
 /// The value one row should hold, from the bytes it holds now: `None` when it
-/// already holds the target representation. Refuses bytes that do not match
-/// the row's digest.
+/// already holds the target representation. Bytes that do not match the
+/// row's digest are refused as a [`DamagedValue`]; a decoder that could not
+/// get its memory, or an encoder that failed, is another error.
 fn target_value(
     bytes: Vec<u8>,
     digest: &str,
@@ -736,7 +744,13 @@ fn target_value(
     if already {
         return Ok(None);
     }
-    let canonical = audit_body::canonical_from_stored(bytes, digest)?;
+    let canonical = audit_body::canonical_from_stored(bytes, digest).map_err(|error| {
+        if error.is::<audit_body::DecoderResources>() {
+            error
+        } else {
+            DamagedValue(format!("{error:#}")).into()
+        }
+    })?;
     let decoded = u64::try_from(canonical.len())?;
     Ok(Some((to.store(canonical)?, decoded)))
 }
@@ -763,13 +777,20 @@ async fn convert_row(
             // A damaged envelope answers 500 on every release: `decompress`
             // leaves it, lists it and converts every other row. `compress`
             // does so with a raw row only when asked (`skip_damaged`).
-            Err(error) if to == AuditBodyCodec::Raw || skip_damaged => {
+            Err(error)
+                if error.is::<DamagedValue>() && (to == AuditBodyCodec::Raw || skip_damaged) =>
+            {
                 return Ok(Converted::Damaged(format!("{error:#}")))
             }
-            Err(error) => {
+            Err(error) if error.is::<DamagedValue>() => {
                 return Err(error.context(format!(
                     "block {block_hash}'s stored canonical audit failed its check against its digest {}; it was not converted, and the run stops here (--skip-damaged lists such rows and continues)",
                     row.digest
+                )))
+            }
+            Err(error) => {
+                return Err(error.context(format!(
+                    "converting block {block_hash} failed; it was not converted, and the run stops here"
                 )))
             }
         };
@@ -1303,6 +1324,35 @@ pub fn convert_refusal(summary: &Value) -> Option<String> {
     let outcome = summary["outcome"].as_str().unwrap_or("unknown");
     let decompress = summary["to"] == "raw";
     let remaining = &summary["remaining"];
+    let count = |name: &str| remaining[name].as_u64().unwrap_or(0);
+    let left = count("busy") + count("damaged") + count("written_behind");
+    if outcome == "failed" {
+        return Some(format!(
+            "the run ended in an error after converting {} row(s): {}",
+            summary["converted"],
+            summary["error"].as_str().unwrap_or("unknown")
+        ));
+    }
+    // Rows left behind fail the run whatever else ended it: a batch limit or
+    // a stop does not excuse a damaged row the run skipped.
+    if left > 0 {
+        let damaged = if decompress {
+            "damaged envelope(s)"
+        } else {
+            "raw row(s) that failed their digest"
+        };
+        let ended = match outcome {
+            "limit" => "; it also stopped at its batch limit",
+            "stopped" => "; it was also stopped before it finished",
+            _ => "",
+        };
+        return Some(format!(
+            "the run left {} busy row(s) and {} {damaged} unconverted (listed above), and counted {} row(s) written during the run that it did not read, which may be raw{ended}; rerun it, then confirm with audit-bodies status --exact",
+            count("busy"),
+            count("damaged"),
+            count("written_behind")
+        ));
+    }
     match outcome {
         "complete" => None,
         "limit" if !decompress => None,
@@ -1311,15 +1361,7 @@ pub fn convert_refusal(summary: &Value) -> Option<String> {
                 .to_owned(),
         ),
         "stopped" => Some("the run was stopped before it finished; rerun it to continue".to_owned()),
-        "failed" => Some(format!(
-            "the run ended in an error after converting {} row(s): {}",
-            summary["converted"],
-            summary["error"].as_str().unwrap_or("unknown")
-        )),
-        _ => Some(format!(
-            "the run left {} busy row(s) and {} damaged envelope(s) unconverted (listed above), and counted {} row(s) written during the run that it did not read, which may be raw; rerun it, then confirm with audit-bodies status --exact",
-            remaining["busy"], remaining["damaged"], remaining["written_behind"]
-        )),
+        other => Some(format!("the run ended {other}; rerun it")),
     }
 }
 
@@ -1333,34 +1375,40 @@ pub fn compress_bound(bytes: u64, rows: u64) -> u64 {
 }
 
 /// What `compress` or `decompress` would do, for its dry run: the status
-/// (exact for `decompress`, which must find every envelope) and the most new
-/// space the conversion's values can take: for `compress`,
-/// [`compress_bound`] of the rows not known to be envelopes;
-/// `decompress` writes the decoded bytes of every envelope, which PostgreSQL
-/// then compresses as it stores them, back to about what the raw rows took
-/// before they were compressed.
+/// (exact for `decompress`, which must find every envelope) and the new
+/// space the conversion's values can take: for `compress` an upper bound on
+/// the values, [`compress_bound`] of the rows not known to be envelopes; for
+/// `decompress` an estimate, the decoded bytes of every envelope, which
+/// PostgreSQL usually compresses as it stores them, back to about what the
+/// raw rows took before they were compressed, and which leaves out
+/// PostgreSQL's per-value and per-chunk storage when it cannot.
 pub async fn plan(ledger: &Ledger, to: AuditBodyCodec) -> Result<Value> {
     let exact = to == AuditBodyCodec::Raw;
     let status = status(ledger, exact).await?;
-    let new_bytes_upper_bound = match to {
-        AuditBodyCodec::Zstd => compress_bound(
-            status["raw"]["bytes"].as_u64().unwrap_or(0)
-                + status["unclassified"]["value_bytes"].as_u64().unwrap_or(0),
-            status["raw"]["rows"].as_u64().unwrap_or(0)
-                + status["unclassified"]["rows"].as_u64().unwrap_or(0),
-        ),
-        AuditBodyCodec::Raw => status["envelope"]["bytes"].as_u64().unwrap_or(0),
-    };
-    Ok(json!({
+    let mut plan = json!({
         "schema": "qbit.prism.audit-bodies-plan.v1",
         "to": to.name(),
         "status": status,
-        "new_value_bytes_upper_bound": new_bytes_upper_bound,
-        "new_space": match to {
-            AuditBodyCodec::Zstd => "at most new_value_bytes_upper_bound per physical copy, about a sixteenth of it on synthetic bodies (audit-bodies benchmark projects it for this corpus); the old values' space becomes reusable after VACUUM",
-            AuditBodyCodec::Raw => "PostgreSQL compresses the raw values as it writes them, so expect about the stored size they had before compress, per physical copy (twice on a volume holding a primary and its replica), never more than new_value_bytes_upper_bound; the envelopes' space becomes reusable after VACUUM, which is too small to absorb it",
-        },
-    }))
+    });
+    match to {
+        AuditBodyCodec::Zstd => {
+            plan["new_value_bytes_upper_bound"] = json!(compress_bound(
+                plan["status"]["raw"]["bytes"].as_u64().unwrap_or(0)
+                    + plan["status"]["unclassified"]["value_bytes"]
+                        .as_u64()
+                        .unwrap_or(0),
+                plan["status"]["raw"]["rows"].as_u64().unwrap_or(0)
+                    + plan["status"]["unclassified"]["rows"].as_u64().unwrap_or(0),
+            ));
+            plan["new_space"] = json!("the envelopes take at most new_value_bytes_upper_bound per physical copy, about a sixteenth of it on synthetic bodies (audit-bodies benchmark projects it for this corpus); add PostgreSQL's per-value and per-chunk storage, a few percent; the old values' space becomes reusable after VACUUM");
+        }
+        AuditBodyCodec::Raw => {
+            plan["new_value_bytes_estimate"] =
+                json!(plan["status"]["envelope"]["bytes"].as_u64().unwrap_or(0));
+            plan["new_space"] = json!("an estimate, not a bound: new_value_bytes_estimate is the decoded size of every envelope. PostgreSQL usually compresses raw values as it writes them, to about the stored size they had before compress; a value it cannot compress takes its decoded size plus its per-value and per-chunk storage and its TOAST index entries, a few percent more. Count it per physical copy (twice on a volume holding a primary and its replica); the envelopes' space becomes reusable after VACUUM, which is too small to absorb it");
+        }
+    }
+    Ok(plan)
 }
 
 /// gzip at level 9, the representation the legacy sidecars use, measured
@@ -1739,23 +1787,37 @@ mod tests {
 
     #[test]
     fn only_a_complete_run_or_a_compress_batch_succeeds() {
-        let summary = |to: &str, outcome: &str| json!({"to": to, "outcome": outcome, "remaining": {"busy": 1, "damaged": 2, "written_behind": 0}});
-        assert_eq!(convert_refusal(&summary("zstd", "complete")), None);
-        assert_eq!(convert_refusal(&summary("raw", "complete")), None);
-        assert_eq!(convert_refusal(&summary("zstd", "limit")), None);
-        assert!(convert_refusal(&summary("raw", "limit"))
+        let summary = |to: &str, outcome: &str, busy: u64, damaged: u64| {
+            json!({"to": to, "outcome": outcome,
+                "remaining": {"busy": busy, "damaged": damaged, "written_behind": 0}})
+        };
+        assert_eq!(convert_refusal(&summary("zstd", "complete", 0, 0)), None);
+        assert_eq!(convert_refusal(&summary("raw", "complete", 0, 0)), None);
+        assert_eq!(convert_refusal(&summary("zstd", "limit", 0, 0)), None);
+        assert!(convert_refusal(&summary("raw", "limit", 0, 0))
             .unwrap()
             .contains("envelopes may remain"));
         for to in ["zstd", "raw"] {
-            assert!(convert_refusal(&summary(to, "stopped")).is_some());
-            let incomplete = convert_refusal(&summary(to, "incomplete")).unwrap();
-            assert!(
-                incomplete.contains("1 busy row(s) and 2 damaged envelope(s)")
-                    && incomplete
-                        .contains("counted 0 row(s) written during the run that it did not read")
-                    && incomplete.contains("status --exact"),
-                "{incomplete}"
-            );
+            assert!(convert_refusal(&summary(to, "stopped", 0, 0)).is_some());
+            // Rows left behind fail the run whatever else ended it, a batch
+            // limit and a stop included.
+            for outcome in ["incomplete", "limit", "stopped"] {
+                let refusal = convert_refusal(&summary(to, outcome, 1, 2))
+                    .unwrap_or_else(|| panic!("{to} {outcome} with rows left succeeded"));
+                let damaged = if to == "raw" {
+                    "2 damaged envelope(s)"
+                } else {
+                    "2 raw row(s) that failed their digest"
+                };
+                assert!(
+                    refusal.contains(&format!("1 busy row(s) and {damaged}"))
+                        && refusal.contains(
+                            "counted 0 row(s) written during the run that it did not read"
+                        )
+                        && refusal.contains("status --exact"),
+                    "{refusal}"
+                );
+            }
         }
     }
 
@@ -1787,6 +1849,21 @@ mod tests {
         assert!(backlog_allows(&WalBacklog::Known(100), 100));
         assert!(!backlog_allows(&WalBacklog::Known(101), 100));
         assert!(!backlog_allows(&WalBacklog::Unknown("hidden".into()), 100));
+    }
+
+    #[test]
+    fn only_a_check_of_the_value_is_a_damaged_value() {
+        let canonical = br#"{"schema":"qbit.prism.audit-bundle.v1","shares":[]}"#.to_vec();
+        let digest = hex::encode(Sha256::digest(&canonical));
+        let mut corrupt = canonical.clone();
+        corrupt[3] ^= 1;
+        let error = target_value(corrupt, &digest, AuditBodyCodec::Zstd).unwrap_err();
+        assert!(error.is::<DamagedValue>(), "{error:#}");
+        let mut envelope = audit_body::encode_verified(&canonical).unwrap();
+        let last = envelope.len() - 1;
+        envelope[last] ^= 1;
+        let error = target_value(envelope, &digest, AuditBodyCodec::Raw).unwrap_err();
+        assert!(error.is::<DamagedValue>(), "{error:#}");
     }
 
     #[test]

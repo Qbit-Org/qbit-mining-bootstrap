@@ -1509,12 +1509,15 @@ pub async fn seal_with(
     let record = catalog_row(&mut *ledger.acquire().await?, partition_name).await?;
     let mut sealed = 0i64;
     let mut sealed_bytes = 0i64;
-    let mut stored_bytes = 0i64;
+    let mut written_value_bytes = 0i64;
     let mut cursor = String::new();
     let mut connection = maintenance_connection(ledger).await?;
     loop {
         // One artifact at a time: a production window is hundreds of
-        // megabytes, and nothing here may hold two of them.
+        // megabytes, and nothing here may hold two of them for long. Storing
+        // one as a zstd envelope holds it twice for a moment (the body and a
+        // second copy decoded from its envelope to check it), plus the
+        // compressor's tables.
         let row = sqlx::query(
             "SELECT a.block_hash,a.audit_bundle_sha256 FROM qbit_pool_audit_bundles a \
              JOIN qbit_prism_audit_snapshots s ON s.snapshot_sha256=a.share_snapshot_sha256 \
@@ -1558,7 +1561,7 @@ pub async fn seal_with(
         if updated == 1 {
             sealed += 1;
             sealed_bytes += length;
-            stored_bytes += stored_length;
+            written_value_bytes += stored_length;
         }
     }
     drop(connection);
@@ -1585,8 +1588,9 @@ pub async fn seal_with(
         "intersecting_audits": intersecting,
         "sealed_now": sealed,
         "sealed_bytes": sealed_bytes,
-        // #913: what those artifacts occupy as written, and how.
-        "stored_bytes": stored_bytes,
+        // #913: the length of the values written, raw or envelopes, and how;
+        // not what PostgreSQL stores them in (`audit-bodies status`).
+        "written_value_bytes": written_value_bytes,
         "codec": codec.name(),
         "unsealed_remaining": unsealed,
         "sealed_at": recorded,
