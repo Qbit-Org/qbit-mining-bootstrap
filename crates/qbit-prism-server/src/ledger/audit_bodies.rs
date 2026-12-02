@@ -645,11 +645,16 @@ pub struct ConvertOptions {
     /// The share of the time rows may take: after a row that took t, rest
     /// t * (1 - duty_cycle) / duty_cycle. From 0.01 to 1.
     pub duty_cycle: f64,
-    /// Pause before a row while the WAL backlog ([`wal_backlog`]) is above
-    /// this many bytes or cannot be read; 0 never reads it.
+    /// Pause before a row while the WAL backlog ([`wal_backlog`]) is more
+    /// than this many bytes or cannot be read; 0 never reads it.
     pub max_wal_backlog_bytes: u64,
     /// Reads `true` to stop before the next row.
     pub stop: Option<tokio::sync::watch::Receiver<bool>>,
+    /// `compress` only: list, count and leave a raw row whose bytes do not
+    /// match its digest, convert every other row, and fail at the end,
+    /// instead of stopping at it. `decompress` always does this with a
+    /// damaged envelope.
+    pub skip_damaged: bool,
 }
 
 impl ConvertOptions {
@@ -663,6 +668,12 @@ impl ConvertOptions {
         );
         Ok(duty_cycle)
     }
+}
+
+/// Whether a row may go ahead under `max` (more than 0): only a known backlog
+/// of at most `max` bytes lets it; more, or unknown, pauses.
+fn backlog_allows(backlog: &WalBacklog, max: u64) -> bool {
+    matches!(backlog, WalBacklog::Known(bytes) if *bytes <= max)
 }
 
 fn stopped(stop: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
@@ -735,6 +746,7 @@ async fn convert_row(
     connection: &mut PgConnection,
     block_hash: &str,
     to: AuditBodyCodec,
+    skip_damaged: bool,
 ) -> Result<Converted> {
     for _ in 0..ROW_ATTEMPTS {
         let Some(row) = read_row(connection, block_hash).await? else {
@@ -749,13 +761,14 @@ async fn convert_row(
         let prepared = match prepared {
             Ok(prepared) => prepared,
             // A damaged envelope answers 500 on every release: `decompress`
-            // leaves it, lists it and converts every other row.
-            Err(error) if to == AuditBodyCodec::Raw => {
+            // leaves it, lists it and converts every other row. `compress`
+            // does so with a raw row only when asked (`skip_damaged`).
+            Err(error) if to == AuditBodyCodec::Raw || skip_damaged => {
                 return Ok(Converted::Damaged(format!("{error:#}")))
             }
             Err(error) => {
                 return Err(error.context(format!(
-                    "block {block_hash}'s stored canonical audit failed its check against its digest {}; it was not converted, and the run stops here",
+                    "block {block_hash}'s stored canonical audit failed its check against its digest {}; it was not converted, and the run stops here (--skip-damaged lists such rows and continues)",
                     row.digest
                 )))
             }
@@ -903,8 +916,7 @@ async fn process_row(
                 return Ok(Some(Halt::Stopped));
             }
             let backlog = wal_backlog(connection).await?;
-            if matches!(backlog, WalBacklog::Known(bytes) if bytes <= options.max_wal_backlog_bytes)
-            {
+            if backlog_allows(&backlog, options.max_wal_backlog_bytes) {
                 break;
             }
             let changed = last_state.as_ref() != Some(&backlog);
@@ -936,7 +948,7 @@ async fn process_row(
     }
     let row_started = Instant::now();
     totals.handled.insert(block_hash.to_owned());
-    match convert_row(connection, block_hash, to).await? {
+    match convert_row(connection, block_hash, to, options.skip_damaged).await? {
         Converted::Done {
             decoded,
             new_stored,
@@ -983,21 +995,31 @@ async fn process_row(
 /// each row's key, its stored size and whether it was written since `$2`, all
 /// from the row itself, never its value. `$2` is the oldest transaction
 /// running as the run began; a row written by it or anything later has an
-/// `xmin` at least as new.
+/// `xmin` at least as new, so the look also sees rows written shortly before
+/// the run by a transaction still open when it began.
 ///
 /// `age(xmin)` counts back from now, so a row frozen more than 2^31
 /// transactions ago, whose raw `xmin` the column still shows, would wrap to a
 /// negative age and look new; `BETWEEN 0` leaves it out, and an `xmin` that is
 /// not a normal transaction ID has the largest age and is left out too. Only
-/// the rows this run did not handle itself are then read, one at a time, as
-/// the main walk reads them.
+/// the rows this run did not handle itself are then looked at, one at a time
+/// ([`SWEEP_HEAD_SQL`]).
 pub const SWEEP_PAGE_SQL: &str = "SELECT block_hash,\
      pg_column_size(canonical_audit_bytes)::bigint AS stored_bytes,\
      (canonical_audit_bytes IS NOT NULL AND age(xmin) BETWEEN 0 AND age($2::text::xid)) AS written \
      FROM qbit_pool_audit_bundles WHERE block_hash>$1 ORDER BY block_hash LIMIT $3";
 
-/// The rows written since `since` that this run has not handled, one page at
-/// a time; no statement reads a value or spans more than one page.
+/// The first bytes of one row the look found, where they are cheap to read
+/// (as [`PAGE_SQL`] decides): a value whose first bytes say it is raw is not
+/// read further.
+const SWEEP_HEAD_SQL: &str =
+    "SELECT CASE WHEN pg_column_size(canonical_audit_bytes)>=octet_length(canonical_audit_bytes) \
+         OR pg_column_size(canonical_audit_bytes)<=$2 \
+     THEN substring(canonical_audit_bytes FROM 1 FOR 48) END \
+     FROM qbit_pool_audit_bundles WHERE block_hash=$1 AND canonical_audit_bytes IS NOT NULL";
+
+/// The rows written since `since`, one page at a time; no statement reads a
+/// value or spans more than one page.
 async fn sweep_page(
     connection: &mut PgConnection,
     after: &str,
@@ -1019,15 +1041,162 @@ async fn sweep_page(
     ))
 }
 
+/// What a look knows of one row from its cheap first bytes.
+enum SweepHead {
+    /// Raw by its own first bytes: nothing to convert, nothing more to read.
+    Raw,
+    /// An envelope, or a value too costly to classify here; the row is read
+    /// whole like any other.
+    Read,
+    /// No longer stored.
+    Gone,
+}
+
+async fn sweep_head(connection: &mut PgConnection, block_hash: &str) -> Result<SweepHead> {
+    let head: Option<Option<Vec<u8>>> = sqlx::query_scalar(SWEEP_HEAD_SQL)
+        .bind(block_hash)
+        .bind(CHEAP_HEAD_BYTES)
+        .fetch_optional(&mut *connection)
+        .await?;
+    Ok(match head {
+        None => SweepHead::Gone,
+        Some(Some(head)) if Representation::of(&head) == Representation::Raw => SweepHead::Raw,
+        Some(_) => SweepHead::Read,
+    })
+}
+
+/// Everything `convert` tells of a run, whichever way it ended.
+struct Run {
+    totals: Totals,
+    halt: Option<Halt>,
+    sweeps: u32,
+    sweep_rows_read: u64,
+    left_behind: u64,
+}
+
+/// The main walk and the looks behind the cursor, on the run's connection.
+/// An error leaves `run` holding what was done before it.
+async fn run_conversion(
+    connection: &mut PgConnection,
+    options: &ConvertOptions,
+    since: &str,
+    stop: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    run: &mut Run,
+    audit_bodies_progress: &mut impl FnMut(&Value),
+) -> Result<()> {
+    let to = options.to;
+    // `decompress` must find every envelope, so it reads the first bytes of
+    // every value (see the module documentation).
+    let exact = to == AuditBodyCodec::Raw;
+    let mut cursor = String::new();
+    loop {
+        let rows = page(connection, &cursor, exact).await?;
+        let Some(last) = rows.last() else { break };
+        cursor = last.block_hash.clone();
+        for head in rows.iter().filter(|head| candidate(head, to)) {
+            run.halt = process_row(
+                connection,
+                &head.block_hash,
+                head.stored_bytes,
+                options,
+                stop,
+                &mut run.totals,
+                audit_bodies_progress,
+            )
+            .await?;
+            if run.halt.is_some() {
+                return Ok(());
+            }
+        }
+    }
+    if to != AuditBodyCodec::Raw {
+        return Ok(());
+    }
+    // `decompress` then looks again for envelopes a seal or an import wrote
+    // behind its cursor: rows written since `since` that it did not handle,
+    // found from their headers. A row whose cheap first bytes say raw is set
+    // aside; any other is read and converted like any other row. A look that
+    // finds none ends it; after the last allowed look, rows still found are
+    // counted, not read.
+    loop {
+        let counting = run.sweeps == SWEEPS;
+        let mut found = 0u64;
+        let mut after = String::new();
+        loop {
+            let (last, written) = sweep_page(connection, &after, since).await?;
+            let Some(last) = last else { break };
+            after = last;
+            for (block_hash, stored_bytes) in written {
+                if run.totals.handled.contains(&block_hash) {
+                    continue;
+                }
+                match sweep_head(connection, &block_hash).await? {
+                    SweepHead::Gone => continue,
+                    SweepHead::Raw => {
+                        run.totals.handled.insert(block_hash);
+                        continue;
+                    }
+                    SweepHead::Read => {}
+                }
+                found += 1;
+                if counting {
+                    continue;
+                }
+                run.sweep_rows_read += 1;
+                run.halt = process_row(
+                    connection,
+                    &block_hash,
+                    stored_bytes,
+                    options,
+                    stop,
+                    &mut run.totals,
+                    audit_bodies_progress,
+                )
+                .await?;
+                if run.halt.is_some() {
+                    return Ok(());
+                }
+            }
+        }
+        if found == 0 {
+            return Ok(());
+        }
+        if counting {
+            run.left_behind = found;
+            return Ok(());
+        }
+        run.sweeps += 1;
+    }
+}
+
+/// A conversion that ended in an error, with the summary of what it did
+/// before the error, which the operator plans the next batch and the vacuum
+/// from. Its message is the error's.
+#[derive(Debug)]
+pub struct ConvertFailed {
+    pub summary: Value,
+    message: String,
+}
+
+impl std::fmt::Display for ConvertFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ConvertFailed {}
+
 /// `audit-bodies compress` (`to` zstd) and `audit-bodies decompress` (`to`
 /// raw): rewrite every row not yet in the target representation, one row per
 /// transaction, as the module documentation describes. `audit_bodies_progress`
 /// is called with each row done, busy or damaged and each pause. The summary's
 /// `outcome` is `complete` only when nothing visible to the run is left
 /// unconverted (not a proof that nothing is: see the module documentation);
-/// [`convert_refusal`] says when a summary must fail the command. A raw row whose bytes do not match its digest, a value that does
-/// not read back and a lost connection end the run with an error; every row
-/// before it stays converted.
+/// [`convert_refusal`] says when a summary must fail the command. A raw row
+/// whose bytes do not match its digest (unless `skip_damaged`), a value that
+/// does not read back and a lost connection end the run with an error, a
+/// [`ConvertFailed`] carrying the summary of what was done before it; every
+/// row before it stays converted.
 pub async fn convert(
     ledger: &Ledger,
     options: &ConvertOptions,
@@ -1060,95 +1229,36 @@ pub async fn convert(
     .fetch_one(&mut connection)
     .await?;
     let started = Instant::now();
-    let mut totals = Totals::default();
-    let mut cursor = String::new();
-    let mut halt = None;
-    let mut sweeps = 0u32;
-    let mut sweep_rows_read = 0u64;
-    let mut left_behind = 0u64;
-    // `decompress` must find every envelope, so it reads the first bytes of
-    // every value (see the module documentation).
-    let exact = to == AuditBodyCodec::Raw;
-    'rows: loop {
-        let rows = page(&mut connection, &cursor, exact).await?;
-        let Some(last) = rows.last() else { break };
-        cursor = last.block_hash.clone();
-        for head in rows.iter().filter(|head| candidate(head, to)) {
-            halt = process_row(
-                &mut connection,
-                &head.block_hash,
-                head.stored_bytes,
-                options,
-                &mut stop,
-                &mut totals,
-                &mut audit_bodies_progress,
-            )
-            .await?;
-            if halt.is_some() {
-                break 'rows;
-            }
-        }
-    }
-    // `decompress` then looks again for envelopes a seal or an import wrote
-    // behind its cursor: rows written since it began that it did not handle,
-    // found from their headers, then read and converted like any other row.
-    // A look that finds none ends it; after the last allowed look, rows still
-    // found are counted, not read.
-    if halt.is_none() && to == AuditBodyCodec::Raw {
-        'sweeps: loop {
-            let counting = sweeps == SWEEPS;
-            let mut found = 0u64;
-            let mut after = String::new();
-            loop {
-                let (last, written) = sweep_page(&mut connection, &after, &since).await?;
-                let Some(last) = last else { break };
-                after = last;
-                for (block_hash, stored_bytes) in written {
-                    if totals.handled.contains(&block_hash) {
-                        continue;
-                    }
-                    found += 1;
-                    if counting {
-                        continue;
-                    }
-                    sweep_rows_read += 1;
-                    halt = process_row(
-                        &mut connection,
-                        &block_hash,
-                        stored_bytes,
-                        options,
-                        &mut stop,
-                        &mut totals,
-                        &mut audit_bodies_progress,
-                    )
-                    .await?;
-                    if halt.is_some() {
-                        break 'sweeps;
-                    }
-                }
-            }
-            if found == 0 {
-                break;
-            }
-            if counting {
-                left_behind = found;
-                break;
-            }
-            sweeps += 1;
-        }
-    }
+    let mut run = Run {
+        totals: Totals::default(),
+        halt: None,
+        sweeps: 0,
+        sweep_rows_read: 0,
+        left_behind: 0,
+    };
+    let ended = run_conversion(
+        &mut connection,
+        options,
+        &since,
+        &mut stop,
+        &mut run,
+        &mut audit_bodies_progress,
+    )
+    .await;
     let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(AUDIT_BODIES_LOCK)
         .execute(&mut connection)
         .await;
     let _ = connection.close().await;
-    let outcome = match halt {
-        Some(Halt::Limit) => "limit",
-        Some(Halt::Stopped) => "stopped",
-        None if totals.busy + totals.damaged + left_behind > 0 => "incomplete",
-        None => "complete",
+    let totals = &run.totals;
+    let outcome = match (&ended, &run.halt) {
+        (Err(_), _) => "failed",
+        (_, Some(Halt::Limit)) => "limit",
+        (_, Some(Halt::Stopped)) => "stopped",
+        _ if totals.busy + totals.damaged + run.left_behind > 0 => "incomplete",
+        _ => "complete",
     };
-    Ok(json!({
+    let mut summary = json!({
         "schema": "qbit.prism.audit-bodies-convert.v2",
         "to": to.name(),
         "outcome": outcome,
@@ -1157,22 +1267,30 @@ pub async fn convert(
         "stored_bytes_before": totals.stored_bytes_before,
         "stored_bytes_after": totals.new_stored_bytes,
         "skipped": totals.skipped,
-        "written_behind_sweeps": sweeps,
-        // Rows the looks behind the cursor read: only rows another session
-        // wrote during the run, never one this run converted.
-        "written_behind_rows_read": sweep_rows_read,
+        "written_behind_sweeps": run.sweeps,
+        // Rows the looks behind the cursor read whole: only rows written
+        // since the run began that it did not handle and whose cheap first
+        // bytes did not show them raw, never one this run converted.
+        "written_behind_rows_read": run.sweep_rows_read,
         "remaining": {
             "busy": totals.busy,
             "damaged": totals.damaged,
-            // Written during the run and found after the last allowed look:
-            // counted, not read.
-            "written_behind": left_behind,
+            // Found by the last, counting-only look: counted, not read.
+            "written_behind": run.left_behind,
         },
         "busy": totals.busy_rows,
         "damaged": totals.damaged_rows,
         "paused_seconds": totals.paused.as_secs_f64(),
         "elapsed_seconds": started.elapsed().as_secs_f64(),
-    }))
+    });
+    match ended {
+        Ok(()) => Ok(summary),
+        Err(error) => {
+            let message = format!("{error:#}");
+            summary["error"] = json!(message);
+            Err(ConvertFailed { summary, message }.into())
+        }
+    }
 }
 
 /// Why a conversion's summary must fail the command, if it must. A
@@ -1193,6 +1311,11 @@ pub fn convert_refusal(summary: &Value) -> Option<String> {
                 .to_owned(),
         ),
         "stopped" => Some("the run was stopped before it finished; rerun it to continue".to_owned()),
+        "failed" => Some(format!(
+            "the run ended in an error after converting {} row(s): {}",
+            summary["converted"],
+            summary["error"].as_str().unwrap_or("unknown")
+        )),
         _ => Some(format!(
             "the run left {} busy row(s) and {} damaged envelope(s) unconverted (listed above), and counted {} row(s) written during the run that it did not read, which may be raw; rerun it, then confirm with audit-bodies status --exact",
             remaining["busy"], remaining["damaged"], remaining["written_behind"]
@@ -1200,10 +1323,19 @@ pub fn convert_refusal(summary: &Value) -> Option<String> {
     }
 }
 
+/// The most bytes `compress` can write for `rows` bodies of `bytes` in all:
+/// the sum of [`audit_body::envelope_bound`] over any split of `bytes`
+/// among `rows`, since each envelope takes at most its body, a 256th of it,
+/// its header and 64 bytes of zstd's own small-input margin. An envelope is
+/// written even when it is larger than its body.
+pub fn compress_bound(bytes: u64, rows: u64) -> u64 {
+    bytes + bytes / 256 + rows * (ENVELOPE_HEADER_LEN as u64 + 64)
+}
+
 /// What `compress` or `decompress` would do, for its dry run: the status
 /// (exact for `decompress`, which must find every envelope) and the most new
-/// space the conversion's values can take. An envelope is never larger than
-/// its body and its header, so `compress` writes at most the raw rows' bytes;
+/// space the conversion's values can take: for `compress`,
+/// [`compress_bound`] of the rows not known to be envelopes;
 /// `decompress` writes the decoded bytes of every envelope, which PostgreSQL
 /// then compresses as it stores them, back to about what the raw rows took
 /// before they were compressed.
@@ -1211,10 +1343,12 @@ pub async fn plan(ledger: &Ledger, to: AuditBodyCodec) -> Result<Value> {
     let exact = to == AuditBodyCodec::Raw;
     let status = status(ledger, exact).await?;
     let new_bytes_upper_bound = match to {
-        AuditBodyCodec::Zstd => {
+        AuditBodyCodec::Zstd => compress_bound(
             status["raw"]["bytes"].as_u64().unwrap_or(0)
-                + status["unclassified"]["value_bytes"].as_u64().unwrap_or(0)
-        }
+                + status["unclassified"]["value_bytes"].as_u64().unwrap_or(0),
+            status["raw"]["rows"].as_u64().unwrap_or(0)
+                + status["unclassified"]["rows"].as_u64().unwrap_or(0),
+        ),
         AuditBodyCodec::Raw => status["envelope"]["bytes"].as_u64().unwrap_or(0),
     };
     Ok(json!({
@@ -1322,13 +1456,30 @@ pub async fn benchmark(ledger: &Ledger, sample: usize) -> Result<Value> {
         "--sample must be from 1 to 256, not {sample}"
     );
     let mut connection = own_connection(ledger).await?;
-    let sizes: Vec<(String, i64, i64)> = sqlx::query_as(
-        "SELECT block_hash,octet_length(canonical_audit_bytes)::bigint,pg_column_size(canonical_audit_bytes)::bigint \
-         FROM qbit_pool_audit_bundles WHERE canonical_audit_bytes IS NOT NULL \
-         ORDER BY octet_length(canonical_audit_bytes),block_hash",
-    )
-    .fetch_all(&mut connection)
-    .await?;
+    // Ranked by decoded length: a raw value's own length, an envelope's
+    // declared length. A value whose first bytes were not cheap to read
+    // (stored compressed in more than 1 MiB) is ranked by its own length,
+    // which is its decoded length when it is raw; the measurement itself
+    // decodes whichever it is.
+    let mut sizes: Vec<(String, i64, i64)> = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let rows = page(&mut connection, &cursor, false).await?;
+        let Some(last) = rows.last() else { break };
+        cursor = last.block_hash.clone();
+        for row in rows {
+            let decoded = match row.kind() {
+                Kind::Absent => continue,
+                Kind::Envelope => audit_body::parse_header(row.head.as_deref().unwrap_or_default())
+                    .ok()
+                    .and_then(|header| i64::try_from(header.decoded_len).ok())
+                    .unwrap_or(row.value_bytes),
+                Kind::Raw | Kind::Unclassified => row.value_bytes,
+            };
+            sizes.push((row.block_hash, decoded, row.stored_bytes));
+        }
+    }
+    sizes.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
     ensure!(!sizes.is_empty(), "no audit row stores canonical bytes");
     let mut picks: BTreeSet<usize> = (0..sample)
         .map(|k| {
@@ -1387,6 +1538,7 @@ pub async fn benchmark(ledger: &Ledger, sample: usize) -> Result<Value> {
     let share = |part: u64| (sum_decoded > 0).then(|| part as f64 / sum_decoded as f64);
     Ok(json!({
         "schema": "qbit.prism.audit-bodies-benchmark.v1",
+        "ranked_by": "decoded length; a value stored compressed in more than 1 MiB by its own length",
         "zstd_level": audit_body::ZSTD_LEVEL,
         "envelope_header_bytes": ENVELOPE_HEADER_LEN,
         "sample": measured,
@@ -1605,6 +1757,36 @@ mod tests {
                 "{incomplete}"
             );
         }
+    }
+
+    #[test]
+    fn the_compress_bound_covers_any_split_of_the_bodies() {
+        for lens in [
+            vec![1u64],
+            vec![1, 1, 1],
+            vec![1000, 130_000, 7],
+            vec![300_000_000, 5],
+        ] {
+            let bytes: u64 = lens.iter().sum();
+            let each: u64 = lens
+                .iter()
+                .map(|len| audit_body::envelope_bound(*len))
+                .sum();
+            assert!(
+                each <= compress_bound(bytes, lens.len() as u64),
+                "{lens:?}: {each} > {}",
+                compress_bound(bytes, lens.len() as u64)
+            );
+        }
+        assert_eq!(compress_bound(0, 0), 0);
+    }
+
+    #[test]
+    fn the_backlog_gate_lets_a_row_through_only_at_or_under_its_limit() {
+        assert!(backlog_allows(&WalBacklog::Known(0), 100));
+        assert!(backlog_allows(&WalBacklog::Known(100), 100));
+        assert!(!backlog_allows(&WalBacklog::Known(101), 100));
+        assert!(!backlog_allows(&WalBacklog::Unknown("hidden".into()), 100));
     }
 
     #[test]

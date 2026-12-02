@@ -218,7 +218,10 @@ it:
 
 1. Unset `PRISM_AUDIT_BODY_CODEC` (or set it to `raw`) for every
    `share-archive seal` and `import-audits` that runs against the database, on
-   every host, so no new envelope is written.
+   every host, so no new envelope is written. Let a seal or an import that is
+   still running finish, or stop it, before the final `decompress` run: each
+   value it writes during that run is one `decompress` has to look at again,
+   and one written after its last look keeps it `incomplete` even when raw.
 2. Check the space. `audit-bodies decompress` without `--confirm` reads every
    value's first bytes and prints `new_value_bytes_upper_bound`, the decoded
    size of every envelope. PostgreSQL compresses the raw values again as it
@@ -231,7 +234,9 @@ it:
    it fails, and counts what it left in `remaining`: busy rows, damaged
    envelopes, rows written during the run that its last look counted without
    reading them (they may be raw: a raw seal still running counts there, and
-   a rerun settles it), or a batch limit. `complete` means
+   a rerun settles it), or a batch limit. A run that ends in an error prints
+   its summary too, so what it converted before the error is known.
+   `complete` means
    that no envelope was visible to the run; it is not the proof (step 4).
 4. Confirm with `audit-bodies status --exact`, which reads every value:
    `envelope.rows`, `unreadable_envelopes.rows` and `unclassified.rows` are
@@ -260,10 +265,18 @@ can alternate: each row says what it holds.
    own progress record, so a rerun resumes wherever the last one stopped.
 3. Check the bytes against `audit_bundle_sha256`. A raw row that fails its own
    digest **stops `compress`** and is not touched: it is a corruption to
-   investigate, not one to preserve in another form. A damaged envelope does
-   not stop `decompress`: it answers 500 on every release whatever happens, so
-   `decompress` lists and counts it, leaves it, converts every other row, and
-   fails at the end.
+   investigate, not one to preserve in another form. Such a row already
+   answers 500 on every release, and every rerun stops at it again, so
+   nothing after it in `block_hash` order is compressed until it is dealt
+   with. Either repair it (an imported legacy row: set its
+   `canonical_audit_bytes` to NULL and run `import-audits` again from its
+   sidecar or body; a native row whose shares are still online: set it to NULL
+   and run `share-archive seal` for its partition), or rerun with
+   `--skip-damaged`, which lists and counts such rows, leaves them, converts
+   every other row, and still fails at the end. A damaged envelope does not
+   stop `decompress`: it answers 500 on every release whatever happens, so
+   `decompress` always lists and counts it, leaves it, converts every other
+   row, and fails at the end.
 4. Encode, then decode with the readers' decoder and require the original
    bytes back.
 5. In one short transaction: `UPDATE ... SET canonical_audit_bytes=<new> WHERE
@@ -274,32 +287,38 @@ can alternate: each row says what it holds.
 6. A row that changed after it was read, or that another session holds, is
    read again, three times at most, then left for the next run and listed as
    `busy`.
-7. `decompress` then looks again for rows written since it began that it did
-   not handle itself: what a seal or an import wrote behind its cursor. A look
-   walks the table by `block_hash`, one page of 100 rows per statement, and
-   reads only each row's header: its key, its stored size and whether its
+7. `decompress` then looks again for rows it did not handle itself whose
    version (`xmin`) is at least as new as the oldest transaction running when
-   the run began. It never reads the value of a row the run converted, which
-   would fetch every raw value whole again. The rows it does find are read
-   and converted one at a time like any other row, with the same pause and
-   rest. A look costs one index walk of the table's headers (a few hundred
-   short statements for tens of thousands of rows) plus a full read of each
-   row another session wrote during the run; it repeats while it finds any,
-   at most three times, and a fourth only counts.
+   the run began: what a seal or an import wrote behind its cursor, and
+   possibly a row written shortly before the run by a transaction still open
+   when it began. A look walks the table by `block_hash`, one page of 100 rows
+   per statement, and reads only each row's header: its key, its stored size
+   and its version. It never reads the value of a row the run converted,
+   which would fetch every raw value whole again. For each row it finds it
+   reads the first bytes where they are cheap (the value stored uncompressed
+   or in at most 1 MiB): a row they show raw is set aside unread. Any other is
+   read whole and converted like any other row, with the same pause and rest.
+   A look costs one index walk of the table's headers (a few hundred short
+   statements for tens of thousands of rows), plus a full read of each row it
+   found whose first bytes could not be read cheaply; it repeats while it
+   finds any, at most three times, and a fourth only counts.
 
 The summary's `outcome` is `complete` only when nothing visible to the run is
 left: busy rows and damaged envelopes, listed (the first 100) and counted,
 and the rows written during the run that the last, counting-only look found
 but did not read, counted only, are in `remaining`. Those last may be raw
 rows, from a raw seal or import still running; the outcome is conservative,
-and a rerun, then `status --exact`, settles it. No count is capped. An envelope committed after the run's last look, by a
-transaction that was already open while it ran, is not visible to it: hence
+and a rerun, then `status --exact`, settles it. No count is capped. An envelope committed after the run's last
+look, by a transaction that was already open while it ran, is not visible to it: hence
 the rollback's first step (the codec unset everywhere) and its last
 (`status --exact`). The command exits non-zero for anything short of
 `complete`, except a `compress` stopped by its own batch limit, which leaves
 only raw rows.
 
-A crash, `SIGINT`/`SIGTERM` (honoured before the next row), a refused check or
+Every `audit-bodies` command handles `SIGINT` and `SIGTERM` (as a
+container's PID 1 it would otherwise ignore a `SIGTERM`): a read-only one
+stops at once, and a conversion before its next row. A crash, a signal, a
+refused check or
 a lost connection leaves every row either as it was or converted and verified,
 never torn. `seal` and `import-audits` write only rows whose bytes are NULL
 and a conversion only rows whose bytes are not, so they cannot overwrite each
@@ -310,8 +329,8 @@ Throttles, all optional:
 - `--duty-cycle F` (default 0.5): after a row that took t, rest
   t × (1 − F) / F.
 - `--max-wal-backlog-bytes N` (default 1 GiB): before each row, pause while
-  any connected standby, any replication slot or the WAL archive is N bytes or
-  more behind the primary. A standby's position is where it has replayed to,
+  any connected standby, any replication slot or the WAL archive is more than
+  N bytes behind the primary. A standby's position is where it has replayed to,
   or for a receiver that never replays (`pg_receivewal`) where it has flushed,
   else written, to; a base backup's walsender is not counted. A slot's is the
   WAL it retains, and the archive's the segments waiting to be archived
@@ -414,14 +433,19 @@ running, and print JSON. `PRISM_DATABASE_URL` selects the database.
 # reports the rest as unclassified; --exact reads every value's.
 qbit-prism-server audit-bodies status
 
-# On a restored copy: zstd and gzip -9 on sampled bodies (the median and the
-# largest always among them), against what the table holds, with the read cost
+# On a restored copy: zstd and gzip -9 on sampled bodies, ranked by decoded
+# length (the median and the largest always among them; a value stored
+# compressed in more than 1 MiB is ranked by its own length), against what the
+# table holds, with the read cost
 # of each and a projection for the corpus. Memory: about four times the
 # largest sampled body.
 qbit-prism-server audit-bodies benchmark --sample 16
 
-# What a conversion would do, and the instances heartbeating into the
-# database. Changes nothing, and fails.
+# What a conversion would do, the instances heartbeating into the database,
+# and new_value_bytes_upper_bound, the most the conversion can write (for
+# compress: every body not known to be an envelope with each envelope's header
+# and zstd's worst case, since an envelope is written even when it is larger
+# than its body). Changes nothing, and fails.
 qbit-prism-server audit-bodies compress
 
 # Convert, in batches if disk is tight. Resumable: rerun the same command.

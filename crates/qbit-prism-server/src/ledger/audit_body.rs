@@ -349,14 +349,34 @@ fn window_log(len: usize) -> u32 {
 
 /// An envelope of `canonical`, not yet decoded again; see
 /// [`encode_verified`].
-pub fn encode(canonical: &[u8]) -> Result<Vec<u8>> {
-    use zstd::zstd_safe::CParameter;
-    ensure!(!canonical.is_empty(), "an audit body cannot be empty");
-    let decoded_len = u64::try_from(canonical.len())?;
+/// The decoded length an envelope of a body of `len` bytes declares, or why
+/// no envelope may hold it: an empty body, or one longer than
+/// [`MAX_DECODED_LEN`].
+pub fn checked_body_len(len: usize) -> Result<u64> {
+    ensure!(len > 0, "an audit body cannot be empty");
+    let decoded_len = u64::try_from(len)?;
     ensure!(
         decoded_len <= MAX_DECODED_LEN,
         "an audit body of {decoded_len} bytes is more than the {MAX_DECODED_LEN} an envelope may hold"
     );
+    Ok(decoded_len)
+}
+
+/// The most bytes an envelope of a body of `len` bytes can take: the header
+/// and zstd's own worst case for one frame (`ZSTD_COMPRESSBOUND`), which an
+/// incompressible body reaches. An envelope can be larger than its body.
+pub fn envelope_bound(len: u64) -> u64 {
+    let small = if len < (128 << 10) {
+        ((128 << 10) - len) >> 11
+    } else {
+        0
+    };
+    ENVELOPE_HEADER_LEN as u64 + len + (len >> 8) + small
+}
+
+pub fn encode(canonical: &[u8]) -> Result<Vec<u8>> {
+    use zstd::zstd_safe::CParameter;
+    let decoded_len = checked_body_len(canonical.len())?;
     let header = EnvelopeHeader {
         codec: EnvelopeCodec::Zstd,
         decoded_len,

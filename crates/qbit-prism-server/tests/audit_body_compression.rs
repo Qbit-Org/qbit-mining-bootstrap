@@ -244,6 +244,7 @@ fn conversion(to: audit_body::AuditBodyCodec) -> audit_bodies::ConvertOptions {
         duty_cycle: 1.0,
         max_wal_backlog_bytes: 0,
         stop: None,
+        skip_damaged: false,
     }
 }
 
@@ -677,6 +678,22 @@ async fn compress_and_decompress_resume_and_convert_each_row_once() -> Result<()
             .await
             .expect_err("the injected failure did not stop the run");
         ensure!(format!("{error:#}").contains("injected write failure"), "{error:#}");
+        // The failed run still says what it did before the error.
+        let failed = error
+            .downcast_ref::<audit_bodies::ConvertFailed>()
+            .context("a failed run carries its summary")?;
+        ensure!(
+            failed.summary["outcome"] == "failed"
+                && failed.summary["converted"] == 1
+                && failed.summary["stored_bytes_after"].as_u64().unwrap_or(0) > 0
+                && failed.summary["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("injected write failure"))
+                && audit_bodies::convert_refusal(&failed.summary)
+                    .is_some_and(|refusal| refusal.contains("after converting 1 row(s)")),
+            "{}",
+            failed.summary
+        );
         ensure!(representation(&stored(ledger, &landed[1].block_hash).await?.unwrap())
             == audit_body::Representation::Envelope);
         ensure!(stored(ledger, failing).await?.as_deref() == Some(&landed[2].canonical[..]));
@@ -1609,6 +1626,152 @@ async fn decompress_looks_behind_its_cursor_without_reading_what_it_converted() 
         ensure!(
             buffers * 10 < toast_pages,
             "one page of the look read {buffers} buffers against {toast_pages} TOAST pages"
+        );
+        Ok(())
+    }
+    .await;
+    fixture.close(result).await
+}
+
+/// Pre-push review, item 9: `compress --skip-damaged` lists, counts and
+/// leaves a raw row that fails its digest, converts every other row, and
+/// still fails.
+#[tokio::test]
+async fn compress_can_skip_a_raw_row_that_fails_its_digest_and_still_fails() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let ledger = &fixture.ledger;
+        let mut landed = Vec::new();
+        for nonce in 161..164 {
+            landed.push(land_block(ledger, nonce).await?);
+        }
+        archive::seal(ledger, P0).await?;
+        landed.sort_by(|a, b| a.block_hash.cmp(&b.block_hash));
+        let mut corrupt = landed[0].canonical.clone();
+        corrupt.push(b' ');
+        set_stored(ledger, &landed[0].block_hash, Some(&corrupt)).await?;
+        let mut options = conversion(audit_body::AuditBodyCodec::Zstd);
+        options.skip_damaged = true;
+        let (summary, _) = convert(ledger, &options).await?;
+        ensure!(
+            summary["outcome"] == "incomplete"
+                && summary["converted"] == 2
+                && summary["remaining"]["damaged"] == 1
+                && summary["damaged"][0]["block_hash"] == json!(landed[0].block_hash)
+                && audit_bodies::convert_refusal(&summary).is_some(),
+            "{summary}"
+        );
+        ensure!(stored(ledger, &landed[0].block_hash).await?.as_deref() == Some(&corrupt[..]));
+        for row in &landed[1..] {
+            ensure!(
+                representation(&stored(ledger, &row.block_hash).await?.unwrap())
+                    == audit_body::Representation::Envelope
+            );
+        }
+        Ok(())
+    }
+    .await;
+    fixture.close(result).await
+}
+
+/// Pre-push review, item 8: a raw value written behind `decompress`'s cursor
+/// whose first bytes are cheap to read is seen to be raw from them and is not
+/// read whole.
+#[tokio::test]
+async fn decompress_reads_no_raw_row_written_behind_it_whose_first_bytes_show_it() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let ledger = &fixture.ledger;
+        let mut landed = Vec::new();
+        for nonce in 171..174 {
+            landed.push(land_block(ledger, nonce).await?);
+        }
+        archive::seal_with(ledger, P0, audit_body::AuditBodyCodec::Zstd).await?;
+        landed.sort_by(|a, b| a.block_hash.cmp(&b.block_hash));
+        let (behind, last) = (&landed[0], &landed[2]);
+        set_stored(ledger, &behind.block_hash, None).await?;
+        // As the conversion rewrites the last row, a raw "seal" stores the
+        // first row, which the cursor has passed.
+        sqlx::raw_sql(&format!(
+            "CREATE FUNCTION audit_body_test_raw_behind() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN IF NEW.block_hash='{last}' AND substring(NEW.canonical_audit_bytes FROM 1 FOR 4)<>'\\x00514142'::bytea THEN \
+             UPDATE qbit_pool_audit_bundles SET canonical_audit_bytes=decode('{raw}','hex') \
+             WHERE block_hash='{behind}' AND canonical_audit_bytes IS NULL; END IF; RETURN NULL; END $$; \
+             CREATE TRIGGER audit_body_test_raw_behind AFTER UPDATE OF canonical_audit_bytes ON qbit_pool_audit_bundles \
+             FOR EACH ROW EXECUTE FUNCTION audit_body_test_raw_behind();",
+            last = last.block_hash,
+            behind = behind.block_hash,
+            raw = hex::encode(&behind.canonical),
+        ))
+        .execute(&ledger.pool)
+        .await?;
+        let (summary, _) = convert(ledger, &conversion(audit_body::AuditBodyCodec::Raw)).await?;
+        ensure!(
+            summary["outcome"] == "complete"
+                && summary["converted"] == 2
+                && summary["written_behind_rows_read"] == 0
+                && summary["remaining"]["written_behind"] == 0,
+            "{summary}"
+        );
+        ensure!(stored(ledger, &behind.block_hash).await?.as_deref() == Some(&behind.canonical[..]));
+        Ok(())
+    }
+    .await;
+    fixture.close(result).await
+}
+
+/// Pre-push review, item 3: `benchmark` ranks bodies by decoded length, so
+/// after a conversion its largest is the largest body, not the largest
+/// envelope.
+#[tokio::test]
+async fn benchmark_ranks_bodies_by_their_decoded_length() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let ledger = &fixture.ledger;
+        let mut landed = Vec::new();
+        for nonce in 181..184 {
+            landed.push(land_block(ledger, nonce).await?);
+        }
+        archive::seal(ledger, P0).await?;
+        // The largest body is repetitive, so its envelope is the smallest.
+        let largest = synthetic_body(30_000, false);
+        let random = synthetic_body(3_000, true);
+        let middle = synthetic_body(1_000, true);
+        for (row, body) in landed.iter().zip([&largest, &random, &middle]) {
+            store_synthetic(ledger, &row.block_hash, body, body).await?;
+        }
+        let (summary, _) = convert(ledger, &conversion(audit_body::AuditBodyCodec::Zstd)).await?;
+        ensure!(summary["converted"] == 3, "{summary}");
+        let envelope_len = |block_hash: String| async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT octet_length(canonical_audit_bytes)::bigint FROM qbit_pool_audit_bundles WHERE block_hash=$1",
+            )
+            .bind(block_hash)
+            .fetch_one(&ledger.pool)
+            .await
+        };
+        ensure!(
+            envelope_len(landed[0].block_hash.clone()).await?
+                < envelope_len(landed[1].block_hash.clone()).await?,
+            "precondition: the largest body's envelope is not the smaller"
+        );
+        let report = audit_bodies::benchmark(ledger, 1).await?;
+        let top = report["sample"]
+            .as_array()
+            .context("no sample")?
+            .iter()
+            .max_by_key(|entry| entry["size_rank"].as_u64().unwrap_or(0))
+            .context("an empty sample")?;
+        ensure!(
+            top["block_hash"] == json!(landed[0].block_hash)
+                && top["decoded_bytes"] == largest.len(),
+            "{report}"
         );
         Ok(())
     }
