@@ -2648,7 +2648,8 @@ mod difficulty_hint_tests;
 mod stale_grace_tests;
 
 /// The landing tracker counts the sessions `serve_connection` authorizes
-/// (#758): without them its mature checkpoint would retire a stall's waits.
+/// (#758), once they have also attempted to subscribe (#888): without them
+/// its mature checkpoint would retire a stall's waits.
 #[cfg(test)]
 mod landing_session_tests {
     use super::*;

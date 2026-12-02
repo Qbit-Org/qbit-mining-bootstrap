@@ -751,8 +751,9 @@ session that has authorized and has attempted to subscribe (#888). That covers
 `qbit_prism_authorized_missing_current_work`, the semantic coverage ratio and
 its gap timer, `qbit_prism_stratum_pending_initial_jobs` with
 `qbit_prism_stratum_oldest_pending_initial_job_seconds`, the health check's
-`job-delivery-stalled` status, and the accepted-block landing tracker's
-sessions. The attempt is the server's first try to allocate the session's ID.
+`job-delivery-stalled` status, the `authorized` and
+`authorized_missing_current_work` fields of `/healthz`'s `stratum` object,
+and the accepted-block landing tracker's sessions. The attempt is the server's first try to allocate the session's ID.
 It counts whether the allocation succeeds or fails, so a miner whose
 allocation failed still shows as a miner without work. A subscribe rejected
 as malformed before any allocation is not an attempt. A session is counted
