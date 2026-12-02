@@ -162,12 +162,115 @@ async fn ensure_unrecorded(fixture: &Fixture, proof_ids: (&str, &str)) -> Result
     Ok(())
 }
 
-/// The append ended at its first attempt, without a retry or its give-up.
+/// The append ended at its first attempt: it was not run again.
 fn ensure_not_run_again(log: &SharedLog) -> Result<()> {
     let text = log.text();
     ensure!(
-        !text.contains(RAN_AGAIN) && !text.contains(GAVE_UP),
-        "the append was run again or logged as given up:\n{text}"
+        !text.contains(RAN_AGAIN),
+        "the append was run again:\n{text}"
+    );
+    Ok(())
+}
+
+/// What `qbit_prism_found_blocks_not_recorded_total` counts, by `stopped`
+/// (#932). Each fixture has a registry of its own.
+fn not_recorded(fixture: &Fixture) -> BTreeMap<String, u64> {
+    fixture
+        .coordinator
+        .metrics
+        .render()
+        .lines()
+        .filter_map(|line| {
+            let (stopped, value) = line
+                .strip_prefix("qbit_prism_found_blocks_not_recorded_total{stopped=\"")?
+                .split_once("\"} ")?;
+            Some((stopped.to_owned(), value.trim().parse::<f64>().ok()? as u64))
+        })
+        .collect()
+}
+
+/// The block ended unrecorded for `stopped`: logged once at ERROR with its
+/// hash, and counted once, under that label and no other (#932).
+fn ensure_counted(
+    fixture: &Fixture,
+    log: &SharedLog,
+    block_hash: &str,
+    stopped: &str,
+) -> Result<()> {
+    ensure_gave_up(log, block_hash, stopped)?;
+    ensure!(
+        log.text().matches(GAVE_UP).count() == 1,
+        "the block's end was logged more than once:\n{}",
+        log.text()
+    );
+    let counted = not_recorded(fixture);
+    ensure!(
+        counted.get(stopped) == Some(&1) && counted.values().sum::<u64>() == 1,
+        "expected the block counted once as `{stopped}`: {counted:?}"
+    );
+    Ok(())
+}
+
+/// No block ended unrecorded: no ERROR, and every series reads a real zero
+/// (#932).
+fn ensure_nothing_counted(fixture: &Fixture, log: &SharedLog) -> Result<()> {
+    ensure!(
+        !log.text().contains(GAVE_UP),
+        "a recorded block was logged as not recorded:\n{}",
+        log.text()
+    );
+    let counted = not_recorded(fixture);
+    ensure!(
+        counted.len() == crate::metrics::FoundBlockStop::ALL.len()
+            && counted.values().all(|counted| *counted == 0),
+        "expected every series at zero: {counted:?}"
+    );
+    Ok(())
+}
+
+/// Check out every session of the coordinator's ledger pool and keep them,
+/// so that its next acquire waits.
+async fn hold_every_ledger_session(
+    fixture: &Fixture,
+) -> Result<Vec<sqlx::pool::PoolConnection<sqlx::Postgres>>> {
+    let pool = &fixture.coordinator.ledger.pool;
+    let mut held = Vec::new();
+    for _ in 0..pool.options().get_max_connections() {
+        held.push(pool.acquire().await?);
+    }
+    Ok(held)
+}
+
+/// Make every session of the coordinator's ledger pool read-only, or
+/// writable again. A read-only session is no serving primary, so the submit
+/// check's payout-revision read (`SERVING`) finds no row and fails.
+async fn ledger_sessions_read_only(fixture: &Fixture, read_only: bool) -> Result<()> {
+    let pool = &fixture.coordinator.ledger.pool;
+    let mut held = Vec::new();
+    for _ in 0..pool.options().get_max_connections() {
+        let mut session = pool.acquire().await?;
+        sqlx::query("SELECT set_config('default_transaction_read_only',$1,false)")
+            .bind(if read_only { "on" } else { "off" })
+            .execute(&mut *session)
+            .await?;
+        held.push(session);
+    }
+    Ok(())
+}
+
+/// Cancel a submission, as the end of a drain aborts its session's task, and
+/// wait until its future has been dropped.
+async fn cancel(submitted: AbortOnDropHandle<Answer>) -> Result<()> {
+    submitted.abort();
+    let joined = tokio::time::timeout(PATIENCE, submitted)
+        .await
+        .context("the cancelled submission was never dropped")?;
+    ensure!(
+        joined
+            .as_ref()
+            .is_err_and(tokio::task::JoinError::is_cancelled),
+        "the submission finished before it was cancelled: {:?}",
+        joined.map(|answer| reason(&answer))
     );
     Ok(())
 }
@@ -325,6 +428,7 @@ async fn shutdown_in_the_backoff_starts_no_attempt(fixture: &Fixture, proof: Pro
         "the unrecorded block's proof was answered {:?}",
         reason(&answer)
     );
+    ensure_counted(fixture, &log, &block_hash, "shutdown")?;
     release_order_lock(&mut holder).await?;
     // Room for any attempt still to come to take the free lock and commit.
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -382,6 +486,7 @@ async fn found_block_retry_share_append_held_past_its_lock_timeout_is_recorded_a
             text.contains(RECORDED_LATER) && text.contains(&block_hash) && !text.contains(GAVE_UP),
             "the recovered block was not logged with its hash:\n{text}"
         );
+        ensure_nothing_counted(&fixture, &log)?;
         ensure!(
             outbox_rows(&fixture, &block_hash).await? == 1,
             "expected exactly one outbox row"
@@ -446,7 +551,7 @@ async fn found_block_retry_share_append_stops_once_its_parent_is_no_longer_the_t
             reason(&answer)
         );
         restore_lock_timeout(&fixture, &sessions).await?;
-        ensure_gave_up(&log, &block_hash, "parent-changed")?;
+        ensure_counted(&fixture, &log, &block_hash, "parent-changed")?;
         ensure_unrecorded(&fixture, (&share_id, &block_hash)).await?;
         ensure!(
             fixture
@@ -510,6 +615,7 @@ async fn found_block_retry_share_append_in_flight_at_shutdown_stands() -> Result
             log.text()
         );
         ensure_not_run_again(&log)?;
+        ensure_nothing_counted(&fixture, &log)?;
         ensure!(
             outbox_rows(&fixture, &block_hash).await? == 1,
             "expected exactly one outbox row"
@@ -553,6 +659,7 @@ async fn found_block_retry_share_append_ends_when_the_ledger_pool_closes() -> Re
             "the unrecorded block's share was answered {:?}",
             reason(&answer)
         );
+        ensure_counted(&fixture, &log, &block_hash, "shutdown")?;
         release_order_lock(&mut holder).await?;
         ensure_unrecorded(&fixture, (&share_id, &block_hash)).await?;
         drop(holder);
@@ -586,6 +693,7 @@ async fn found_block_retry_share_append_refused_for_a_lost_own_log_is_not_run_ag
             reason(&answer)
         );
         ensure_not_run_again(&log)?;
+        ensure_counted(&fixture, &log, &block_hash, "own-log")?;
         ensure_unrecorded(&fixture, (&share_id, &block_hash)).await
     }
     .await;
@@ -623,6 +731,7 @@ async fn found_block_retry_share_append_refused_by_the_revision_fence_is_not_run
             log.text()
         );
         ensure_not_run_again(&log)?;
+        ensure_counted(&fixture, &log, &block_hash, "refused")?;
         ensure_unrecorded(&fixture, (&share_id, &block_hash)).await?;
         drop(holder);
         Ok::<_, anyhow::Error>(())
@@ -657,6 +766,7 @@ async fn found_block_retry_share_append_refused_for_a_window_not_held_is_not_run
             log.text()
         );
         ensure_not_run_again(&log)?;
+        ensure_counted(&fixture, &log, &block_hash, "refused")?;
         ensure_unrecorded(&fixture, (&share_id, &block_hash)).await
     }
     .await;
@@ -690,6 +800,7 @@ async fn found_block_retry_share_append_refused_by_a_foreign_fingerprint_is_not_
             log.text()
         );
         ensure_not_run_again(&log)?;
+        ensure_counted(&fixture, &log, &block_hash, "not-transient")?;
         ensure_unrecorded(&fixture, (&share_id, &block_hash)).await
     }
     .await;
@@ -748,6 +859,7 @@ async fn found_block_retry_block_only_enqueue_held_past_its_lock_timeout_is_enqu
             text.contains(RECORDED_LATER) && text.contains(&block_hash) && !text.contains(GAVE_UP),
             "the recovered block was not logged with its hash:\n{text}"
         );
+        ensure_nothing_counted(&fixture, &log)?;
         ensure!(
             outbox_rows(&fixture, &block_hash).await? == 1,
             "expected exactly one outbox row"
@@ -806,7 +918,7 @@ async fn found_block_retry_block_only_enqueue_stops_once_its_parent_is_no_longer
             reason(&answer)
         );
         restore_lock_timeout(&fixture, &sessions).await?;
-        ensure_gave_up(&log, &block_hash, "parent-changed")?;
+        ensure_counted(&fixture, &log, &block_hash, "parent-changed")?;
         ensure_unrecorded(&fixture, (&share_id, &block_hash)).await?;
         drop(holder);
         Ok::<_, anyhow::Error>(())
@@ -849,7 +961,7 @@ async fn found_block_retry_block_only_enqueue_is_not_run_again_once_the_own_log_
             reason(&answer)
         );
         restore_lock_timeout(&fixture, &sessions).await?;
-        ensure_gave_up(&log, &block_hash, "own-log")?;
+        ensure_counted(&fixture, &log, &block_hash, "own-log")?;
         ensure_unrecorded(&fixture, (&share_id, &block_hash)).await?;
         drop(holder);
         Ok::<_, anyhow::Error>(())
@@ -902,6 +1014,7 @@ async fn found_block_retry_block_only_enqueue_refused_for_a_window_not_held_is_n
             log.text()
         );
         ensure_not_run_again(&log)?;
+        ensure_counted(&fixture, &log, &block_hash, "refused")?;
         ensure_unrecorded(&fixture, (&share_id, &block_hash)).await
     }
     .await;
@@ -935,6 +1048,127 @@ async fn found_block_retry_block_only_enqueue_refused_by_a_foreign_fingerprint_i
             log.text()
         );
         ensure_not_run_again(&log)?;
+        ensure_counted(&fixture, &log, &block_hash, "not-transient")?;
+        ensure_unrecorded(&fixture, (&share_id, &block_hash)).await
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+// ---------------------------------------------------------------------------
+// Found blocks that end before their append's task exists (#892, #932)
+// ---------------------------------------------------------------------------
+
+/// #892: every ledger session is held, so the submit check's payout-revision
+/// read waits for a connection, and the submission is cancelled there, as
+/// the end of a shutdown's or a withdrawal's drain aborts its session.
+/// Nothing was written and nothing will offer the block, so it is logged at
+/// ERROR with its hash and counted as `aborted`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn found_block_retry_submission_cancelled_in_its_submit_checks_is_logged_and_counted(
+) -> Result<()> {
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |_| {}).await?;
+    let outcome = async {
+        let proof = fixture.block_bearing_proof().await?;
+        let (share_id, block_hash) = (proof.share_id.clone(), proof.block_hash.clone());
+        let held = hold_every_ledger_session(&fixture).await?;
+        let (submitted, log) = fixture.submit(proof);
+        // Room to reach the read; with every session held it cannot pass it.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cancel(submitted).await?;
+        drop(held);
+        ensure_not_run_again(&log)?;
+        ensure_counted(&fixture, &log, &block_hash, "aborted")?;
+        ensure_unrecorded(&fixture, (&share_id, &block_hash)).await
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+/// The control: a submission cancelled once its found block's append is
+/// queued on `ORDER_LOCK`, past the spawn of the append's task. That task
+/// runs on, records the share and its block once, and nothing is logged or
+/// counted as not recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn found_block_retry_submission_cancelled_after_its_append_started_counts_nothing(
+) -> Result<()> {
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |_| {}).await?;
+    let outcome = async {
+        let proof = fixture.block_bearing_proof().await?;
+        let (share_id, block_hash) = (proof.share_id.clone(), proof.block_hash.clone());
+        // The default `lock_timeout`: the append waits out the hold.
+        let sessions = ledger_sessions(&fixture, None).await?;
+        let (mut holder, holder_pid) = fixture.hold_order_lock().await?;
+        let (submitted, log) = fixture.submit(proof);
+        wait_for_our_append(&fixture, holder_pid, &sessions).await?;
+        cancel(submitted).await?;
+        release_order_lock(&mut holder).await?;
+        until("the found block's outbox row", || async {
+            Ok(outbox_rows(&fixture, &block_hash).await? == 1)
+        })
+        .await?;
+        ensure!(
+            fixture.rows(&share_id).await? == 1,
+            "expected exactly one credit row"
+        );
+        ensure_not_run_again(&log)?;
+        ensure_nothing_counted(&fixture, &log)?;
+        drop(holder);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+/// #932: the submit check cannot read the payout revision (every ledger
+/// session is read-only, so no serving primary answers). A block-bearing
+/// proof on the current tip is refused there, before its append exists, so
+/// it is logged at ERROR with its hash and counted as `submit-check`. A plain
+/// share refused the same way carries no block and counts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn found_block_retry_submission_whose_revision_read_fails_is_logged_and_counted() -> Result<()>
+{
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |_| {}).await?;
+    let outcome = async {
+        // Built while the ledger is writable: building a job persists it.
+        let plain = fixture.proof(false).await?;
+        let proof = fixture.block_bearing_proof().await?;
+        let (share_id, block_hash) = (proof.share_id.clone(), proof.block_hash.clone());
+        ledger_sessions_read_only(&fixture, true).await?;
+        let refused = async {
+            let (submitted, plain_log) = fixture.submit(plain);
+            let plain_answer = answer(submitted).await?;
+            ensure!(
+                reason(&plain_answer).as_deref() == Some("backend-database-unavailable"),
+                "a plain share whose revision read failed was answered {:?}",
+                reason(&plain_answer)
+            );
+            ensure_nothing_counted(&fixture, &plain_log)?;
+            let (submitted, log) = fixture.submit(proof);
+            let block_answer = answer(submitted).await?;
+            ensure!(
+                reason(&block_answer).as_deref() == Some("backend-database-unavailable"),
+                "a block-bearing proof whose revision read failed was answered {:?}",
+                reason(&block_answer)
+            );
+            Ok::<_, anyhow::Error>(log)
+        }
+        .await;
+        ledger_sessions_read_only(&fixture, false).await?;
+        let log = refused?;
+        ensure_counted(&fixture, &log, &block_hash, "submit-check")?;
         ensure_unrecorded(&fixture, (&share_id, &block_hash)).await
     }
     .await;

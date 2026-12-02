@@ -3322,28 +3322,45 @@ still being run again at the deadline is answered `ledger-outcome-unknown`,
 counted in `block_proof_ack_capped_total`, and followed. Each attempt run
 again logs a WARN `found block's append failed before COMMIT; appending it
 again`; a block recorded by a later attempt logs a WARN `found block recorded
-after its append was run again`; a retry that ends with the block unrecorded
-logs an ERROR `found block not recorded: ...` with `block_hash`, `share_id`,
-`attempts` and `stopped` (`not-transient`, `shutdown`, `own-log`,
-`parent-changed`, `attempts`, `window` or `rebuild-failed`). That block is
-never offered.
+after its append was run again`; an append that ends with the block
+unrecorded logs an ERROR `found block not recorded: ...` with `block_hash`,
+`share_id`, `attempts` and `stopped` (`not-transient`, `refused`,
+`shutdown`, `own-log`, `parent-changed`, `attempts`, `window` or
+`rebuild-failed`). That block is never offered.
 
-**Alert on `found block not recorded`.** That ERROR line is the only trace of
-such a block: no metric counts it, no alert rule reads it, and no outbox row
-exists for the candidate gauges, `candidates list` or the claim lanes to see.
-Match the message's start, `found block not recorded`, in the frontends' logs
-and page on it: each line is a block the pool found and will never offer.
-A found block whose first attempt met a deliberate refusal or an error that
-is not a passing condition (57014, 25006, a protocol error) is not retried
-and does not log this line: it keeps the answer and the log lines it had
-before. Those are the WARN `share persistence failed`, which names no block
-hash, when the error came before the miner's answer deadline (25006 from a
-read-only database, say), or, when it came after (57014 from an expired
-`statement_timeout`, at the default settings), the WARN `share outcome
-unknown at the acknowledgement deadline` with its `block_hash`, then
-`unknown share outcome resolved` with `outcome=error`, or with
-`outcome=probe-error` when it was a block-only proof's duplicate probe that
-failed.
+Since #932 that ERROR is logged at every such end, the first attempt's
+included: a found block whose first attempt met a deliberate refusal
+(`refused`: a window this primary does not hold, #619, or a moved payout
+revision with capture off), a lost own log (`own-log`) or an error that is not
+a passing condition (`not-transient`: 57014, 25006, a protocol error) is still
+not retried and keeps its answer, but now logs the line too. A duplicate,
+whose share or header is already recorded with its block, logs nothing. Two
+ends before the append exists log it too, without `attempts` or `path`:
+
+- `aborted` (#892): the submission was cancelled in its submit checks, before
+  its append's task was spawned. Its session's task was aborted at the end of
+  the session drain of a shutdown (10 s) or of a withdrawal for a fault (3 s),
+  or at once at a `FrontendStop`, while a check still waited on a lock, the
+  node or the ledger. Nothing was written.
+- `submit-check`: a block-bearing proof on the current tip whose submit check
+  could not read the payout revision (the ledger pool timed out, the
+  connection failed, or the database is no serving primary) is refused
+  `backend-database-unavailable` before any append. Its retry never starts.
+
+A candidate that could not be built at all ends `rebuild-failed` the same way.
+A block whose outcome is unknown (its COMMIT may have been sent) is followed,
+not counted, and a block recorded and then orphaned or refused by the node is
+none of these.
+
+**Alert on `found block not recorded`.** Each line is a block the pool found
+and will never offer: no outbox row exists for the candidate gauges,
+`candidates list` or the claim lanes to see. Match the message's start,
+`found block not recorded`, in the frontends' logs and page on it.
+`qbit_prism_found_blocks_not_recorded_total{stopped}` counts the same ends,
+one per block, with `stopped` as the line names it. No alert rule reads it
+yet, and it cannot replace the line: it is process-local, and a block lost
+while the frontend stops (`shutdown`, `aborted`) may be counted after the last
+scrape before the process exits.
 
 ### Deadlines
 

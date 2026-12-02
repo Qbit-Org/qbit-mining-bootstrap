@@ -210,6 +210,15 @@ pub fn expected(populated: bool) -> Census {
         &[],
     );
     result.family(
+        "found_blocks_not_recorded_total",
+        "counter",
+        &labels(
+            "stopped",
+            "not-transient,shutdown,own-log,parent-changed,attempts,window,rebuild-failed,refused,aborted,submit-check",
+        ),
+        &[],
+    );
+    result.family(
         "block_offer_standby_wait_total",
         "counter",
         &labels("outcome", "confirmed,absent,lagging,failed"),
