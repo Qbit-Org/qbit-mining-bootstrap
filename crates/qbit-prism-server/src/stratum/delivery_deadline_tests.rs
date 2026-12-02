@@ -329,8 +329,10 @@ async fn a_request_held_behind_a_stalled_delivery_is_answered_by_the_delivery_de
         .unwrap();
     assert_eq!(answer(&mut lines, 3).await["result"], true);
     let waited = delivery_started.elapsed();
+    // Answered when the delivery failed at its deadline, not before.
     assert!(
-        waited <= DEADLINE + Duration::from_millis(10),
+        waited >= DEADLINE - Duration::from_millis(10)
+            && waited <= DEADLINE + Duration::from_millis(10),
         "a held request was answered {waited:?} after its session's delivery started"
     );
     // The health probe sent after it was not read until it was answered.
