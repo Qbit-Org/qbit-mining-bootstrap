@@ -172,11 +172,14 @@ jobs:
           docker exec "${PG_CONTAINER}" postgres --version
           printf 'QBITD_BIN=%s\n' "${QBITD_BIN:-unset}"
           bash .github/scripts/run-as-test-user.sh run bash -c 'id; printf "HOME=%s\n" "${HOME}"; ulimit -a; cargo --version; "${QBITD_BIN}" --version | head -n 1'
-          # Every 15 s until the job ends: /tmp's use in MiB and the
-          # host's cumulative full I/O stall in microseconds.
-          nohup bash -c 'while :; do printf "%s %s %s\n" "$(date -u +%H:%M:%S)" \
+          # Every 15 s until the job ends: /tmp's use in MiB, the host's
+          # cumulative full I/O stall and CPU wait, and this job's own CPU
+          # wait, in microseconds.
+          nohup bash -c 'while :; do printf "%s %s %s %s %s\n" "$(date -u +%H:%M:%S)" \
             "$(python3 -c "import shutil; print(shutil.disk_usage(\"/tmp\").used >> 20)")" \
-            "$(sed -n "s/^full .*total=//p" /proc/pressure/io)"; sleep 15; done' \
+            "$(sed -n "s/^full .*total=//p" /proc/pressure/io)" \
+            "$(sed -n "s/^some .*total=//p" /proc/pressure/cpu)" \
+            "$(sed -n "s/^some .*total=//p" /sys/fs/cgroup/cpu.pressure 2>/dev/null || printf 0)"; sleep 15; done' \
             > "${RUNNER_TEMP}/trial-sampler.log" 2>&1 < /dev/null &
       - name: Run workspace test shard in required integration mode
         env:
@@ -212,14 +215,15 @@ jobs:
           rows = []
           for line in open(sys.argv[1]):
               parts = line.split()
-              if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
-                  rows.append((parts[0], int(parts[1]), int(parts[2])))
+              if len(parts) == 5 and all(p.isdigit() for p in parts[1:]):
+                  rows.append((parts[0], *map(int, parts[1:])))
           if not rows:
               sys.exit("trial-sampler: no samples")
           print(f"trial-sampler: {len(rows)} samples, /tmp peak {max(r[1] for r in rows)} MiB")
-          stalls = sorted(((b[2] - a[2]) / 1e6, b[0]) for a, b in zip(rows, rows[1:]))
-          print(f"trial-sampler: host full I/O stall {(rows[-1][2] - rows[0][2]) / 1e6:.1f} s in all; "
-                "worst 15 s windows: " + ", ".join(f"{s:.1f} s to {t}" for s, t in stalls[-5:][::-1]))
+          for column, label in ((2, "host full I/O stall"), (3, "host CPU wait"), (4, "job CPU wait")):
+              worst = sorted(((b[column] - a[column]) / 1e6, b[0]) for a, b in zip(rows, rows[1:]))
+              print(f"trial-sampler: {label} {(rows[-1][column] - rows[0][column]) / 1e6:.1f} s in all; "
+                    "worst 15 s windows: " + ", ".join(f"{s:.1f} s to {t}" for s, t in worst[-5:][::-1]))
           PY
       - name: Upload the shard gate manifest and test log
         if: ${{ !cancelled() }}
