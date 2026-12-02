@@ -377,6 +377,28 @@ class ScrapeCarryTests(unittest.TestCase):
         self.assertEqual(scrape_carried(scrape_carried(named)), scrape_carried(named))
         self.assertEqual(scrape_uncarried(scrape_carried(named)), named)
 
+    def test_the_guard_and_the_carry_fail_closed_on_spellings_they_cannot_read(self) -> None:
+        target, window = self.TARGET, scrape_carry_window()
+        # Any quoting: a brace in a single-quoted value, and a single-quoted
+        # or escaped job matcher, read as PromQL reads them.
+        quoted = f"(foo{{{target},instance=~'x}}'}} > 0)"
+        self.assertEqual(scrape_carried(quoted), f"(last_over_time(foo{{{target},instance=~'x}}'}}[{window}]) > 0)")
+        self.assertEqual(instant_target_selectors("foo{job!='qbit-prism'} > 0"), [])
+        self.assertTrue(instant_target_selectors('foo{job=~"qbit\\\\-prism"} > 0'))
+        # A job regex Python cannot compile is checked, not skipped.
+        self.assertTrue(instant_target_selectors('foo{job=~"(?<n>qbit-prism)"} > 0'))
+        # A metric named without braces, or a space before them.
+        self.assertTrue(instant_target_selectors("qbit_prism_block_candidates_pending >= bool 2"))
+        with self.assertRaises(SystemExit):
+            scrape_carried("(qbit_prism_block_candidates_pending >= bool 2)")
+        spaced = f"(up {{{target}}} == 1)"
+        self.assertEqual(scrape_carried(spaced), f"(max_over_time(up {{{target}}}[{window}]) == 1)")
+        # absent or timestamp anywhere, and a carry written another way.
+        for expr in (f"absent((foo{{{target}}}))", f"absent(sum(foo{{{target}}}))"):
+            with self.subTest(expr=expr), self.assertRaises(SystemExit):
+                scrape_carried(expr)
+        self.assertEqual(scrape_uncarried(f"last_over_time(foo{{{target}}}[60s]) > 0"), f"foo{{{target}}} > 0")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -503,7 +503,11 @@ fn paging_mirrors(reasons: &BTreeSet<String>) -> Result<Vec<Mirror>> {
         snapshot_stale()?,
         Mirror::new(
             "PrismDatabaseUnavailable",
-            &["collector=\"database\"}[", ") == bool 0", "up{"],
+            &[
+                "collector=\"database\"}[",
+                "]) == bool 0",
+                "max_over_time(up{",
+            ],
             // A scrape that answered within the carry is the rule's
             // `max_over_time(up[...]) == 1` (#909).
             |_, s| {

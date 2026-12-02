@@ -176,8 +176,8 @@ sample in the last 1 minute, one standard evaluation interval, and `up` as a
 successful scrape in it (`max_over_time(up[1m]) == 1`), as
 `PrismShareAppendAdmissionWaitHigh`'s gate has since #907. A gauge the frontend
 publishes, a stale or unpublished snapshot, an unavailable collector or a
-cleared reading, is the last sample and counts at the next evaluation; rate and
-histogram windows still drain as before. A restart whose warm-up scrapes fail
+cleared reading, is the last sample and counts at the next evaluation; a rule's
+own range windows still keep each sample for their full length, as before. A restart whose warm-up scrapes fail
 carries the old process's last readings for that minute too, so a rule pending
 before the restart can complete its dwell on them. A frontend not scraped for 1
 minute drops out of these rules (a cluster-wide sum that needs every frontend

@@ -487,17 +487,23 @@ SCRAPE_CARRIED_TITLES = (
 # Each carried rule's texts end with a note that starts with this, so a
 # regeneration replaces it.
 SCRAPE_CARRY_NOTE = "One failed scrape (#909):"
+# PromQL's three string quotings.
+STRING = r'"(?:[^"\\]|\\.)*"|' + r"'(?:[^'\\]|\\.)*'|`[^`]*`"
+QUOTED = re.compile(STRING)
+MATCHER = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*(=~|!~|!=|=)\s*(" + STRING + ")")
 # A selector, its metric named before its braces or by __name__, that no
 # range follows. Selectors are read with every quoted string blanked
 # (blank_strings), so a brace in a label value is not taken for one.
-INSTANT_SELECTOR = re.compile(r"(?<![A-Za-z0-9_:])([A-Za-z_:][A-Za-z0-9_:]*)?\{([^{}]*)\}(?!\s*\[)")
-MATCHER = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)\s*(=~|!~|!=|=)\s*"((?:[^"\\]|\\.)*)"')
-QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
+INSTANT_SELECTOR = re.compile(r"(?<![A-Za-z0-9_:])([A-Za-z_:][A-Za-z0-9_:]*)?\s*\{([^{}]*)\}(?!\s*\[)")
+# A metric named without braces, which the checks below cannot read the job of.
+BARE_TARGET = re.compile(r"(?<![A-Za-z0-9_:])(qbit_prism_[A-Za-z0-9_:]*|up)(?![A-Za-z0-9_:])(?!\s*[{(])")
 # What scrape_carried writes, read back so a regeneration replaces it.
-CARRIED_SELECTOR = re.compile(
-    r"(last_over_time|max_over_time)\((([A-Za-z_:][A-Za-z0-9_:]*)?\{([^{}]*)\})\[([0-9a-z]+)\]\)")
+CARRIED_SELECTOR = re.compile(r"(last_over_time|max_over_time)\(\s*(([A-Za-z_:][A-Za-z0-9_:]*)?\s*\{([^{}]*)\})"
+                              r"\s*\[([^\]]*)\]\s*\)")
 # A carry the rule's own text could already hold.
-OVER_TIME_SELECTOR = re.compile(r"(last_over_time|max_over_time)\(\s*(?:([A-Za-z_:][A-Za-z0-9_:]*))?\{([^{}]*)\}")
+OVER_TIME_SELECTOR = re.compile(r"(last_over_time|max_over_time)\(\s*([A-Za-z_:][A-Za-z0-9_:]*)?\s*\{([^{}]*)\}")
+# Calls that would read the carry's window rather than the sample.
+WINDOW_READERS = re.compile(r"\b(absent|absent_over_time|timestamp)\s*\(", re.I)
 TargetSelector = collections.namedtuple("TargetSelector", "start end text metric")
 
 
@@ -506,9 +512,18 @@ def scrape_carry_window():
     return promql_duration(STANDARD_EVALUATION_MINUTES * 60)
 
 
+def duration_seconds(text):
+    """A PromQL duration such as 1m or 1m30s in seconds, or None."""
+    units = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800, "y": 31536000}
+    parts = re.findall(r"(\d+)(ms|s|m|h|d|w|y)", text.strip())
+    if not parts or "".join(number + unit for number, unit in parts) != text.strip():
+        return None
+    return sum(int(number) * units[unit] for number, unit in parts)
+
+
 def blank_strings(expr):
     """expr with each quoted string's contents blanked, keeping every offset."""
-    return QUOTED.sub(lambda match: '"' + "_" * (len(match.group(0)) - 2) + '"', expr)
+    return QUOTED.sub(lambda match: match.group(0)[0] + "_" * (len(match.group(0)) - 2) + match.group(0)[-1], expr)
 
 
 def promql_matches(pattern, expr):
@@ -519,12 +534,25 @@ def promql_matches(pattern, expr):
         yield match.start(), match.end(), groups
 
 
+def string_value(literal):
+    """The value of a PromQL string literal."""
+    body = literal[1:-1]
+    return body if literal.startswith("`") else body.encode("latin-1", "backslashreplace").decode("unicode_escape")
+
+
 def selects_prism_target(labels):
     """Whether a selector's matchers can select the coordinator's scrape job: a job matcher that admits
-    qbit-prism, or none at all."""
-    for label, operator, value in MATCHER.findall(labels):
+    qbit-prism, none at all, or a job regex Python cannot read (so it is checked rather than skipped)."""
+    for label, operator, literal in MATCHER.findall(labels):
         if label == "job":
-            admitted = value == "qbit-prism" if operator in ("=", "!=") else re.fullmatch(value, "qbit-prism") is not None
+            value = string_value(literal)
+            if operator in ("=", "!="):
+                admitted = value == "qbit-prism"
+            else:
+                try:
+                    admitted = re.fullmatch(value, "qbit-prism") is not None
+                except re.error:
+                    return True
             if admitted != (operator in ("=", "=~")):
                 return False
     return True
@@ -532,14 +560,19 @@ def selects_prism_target(labels):
 
 def selector_metric(name, labels):
     """The metric a selector names, before its braces or as __name__."""
-    names = [value for label, operator, value in MATCHER.findall(labels) if label == "__name__" and operator == "="]
+    names = [string_value(literal) for label, operator, literal in MATCHER.findall(labels)
+             if label == "__name__" and operator == "="]
     return name or (names[0] if names else None)
 
 
 def instant_target_selectors(expr):
-    """The qbit-prism target selectors in expr that a failed scrape leaves without a sample."""
-    return [TargetSelector(start, end, expr[start:end], selector_metric(name, labels))
-            for start, end, (name, labels) in promql_matches(INSTANT_SELECTOR, expr) if selects_prism_target(labels)]
+    """The qbit-prism target selectors in expr that a failed scrape leaves without a sample, and every
+    qbit_prism_ or up metric named without braces, whose job cannot be read."""
+    found = [TargetSelector(start, end, expr[start:end], selector_metric(name, labels))
+             for start, end, (name, labels) in promql_matches(INSTANT_SELECTOR, expr) if selects_prism_target(labels)]
+    found += [TargetSelector(start, end, expr[start:end], name)
+              for start, end, (name,) in promql_matches(BARE_TARGET, expr)]
+    return sorted(found)
 
 
 def scrape_uncarried(expr, keep=frozenset()):
@@ -547,8 +580,8 @@ def scrape_uncarried(expr, keep=frozenset()):
     pieces, last = [], 0
     for start, end, (function, selector, name, labels, window) in promql_matches(CARRIED_SELECTOR, expr):
         metric = selector_metric(name, labels)
-        if (metric in keep or window != scrape_carry_window() or not selects_prism_target(labels)
-                or (function == "max_over_time") != (metric == "up")):
+        if (metric in keep or duration_seconds(window) != STANDARD_EVALUATION_MINUTES * 60
+                or not selects_prism_target(labels) or (function == "max_over_time") != (metric == "up")):
             continue
         pieces += [expr[last:start], selector]
         last = end
@@ -563,13 +596,16 @@ def scrape_carried(expr):
             raise SystemExit(f"{expr[start:end]!r} in {expr!r} carries a frontend series over a window other than "
                              f"the carry ({scrape_carry_window()}): write it at an instant and let scrape_carried "
                              "carry it, or re-window the carried rules where STANDARD_EVALUATION_MINUTES changed (#909)")
+    # absent or timestamp would read the window rather than the sample.
+    if WINDOW_READERS.search(blank_strings(expr)):
+        raise SystemExit(f"{expr!r} calls absent or timestamp, which the carry would change (#909)")
     window, pieces, last = scrape_carry_window(), [], 0
     for selector in instant_target_selectors(expr):
         before, after = expr[:selector.start].rstrip(), expr[selector.end:]
-        # Wrapped, an offset or @ modifier would not parse, and absent or
-        # timestamp would read the window rather than the sample.
-        if (selector.metric is None or re.match(r"\s*(offset\b|@)", after, re.I)
-                or re.search(r"\b(absent|timestamp)\s*\($", before, re.I)):
+        # Wrapped, an offset or @ modifier would not parse; a metric named
+        # without braces or a selector without one cannot be read.
+        if (selector.metric is None or "{" not in selector.text
+                or re.match(r"\s*(offset\b|@)", after, re.I)):
             raise SystemExit(f"{selector.text!r} in {expr!r} cannot be carried as written (#909)")
         if selector.metric == "up":
             # Only a test for a successful scrape or a count of targets
@@ -621,9 +657,11 @@ def scrape_carry_rules(spec):
             raise SystemExit(f"{rule['title']} answers no data with {rule['no_data_state']}: the carry is for rules "
                              "quiet on no data (#909)")
         rule["expr"] = scrape_carried(rule["expr"])
-        # Any range left besides the carry's own is the rule's.
-        windowed = re.search(r"\[(?!" + re.escape(scrape_carry_window()) + r"\])[0-9][0-9a-z]*\]", rule["expr"]) is not None
-        notes = dict(zip(("basis", "description"), scrape_carry_notes("max_over_time(up{" in rule["expr"], windowed)))
+        # The rule's own ranges and up gates, read before the carry.
+        own = scrape_uncarried(rule["expr"])
+        windowed = "[" in blank_strings(own)
+        reads_up = any(selector.metric == "up" for selector in instant_target_selectors(own))
+        notes = dict(zip(("basis", "description"), scrape_carry_notes(reads_up, windowed)))
         for key, note in notes.items():
             rule[key] = rule[key].split(" " + SCRAPE_CARRY_NOTE, 1)[0] + " " + note
 
