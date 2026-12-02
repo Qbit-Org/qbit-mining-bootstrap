@@ -311,7 +311,8 @@ struct AuditBodiesConvertArgs {
     /// stopping at it. Such a row already answers 500 on every release.
     /// decompress always does this with a damaged envelope. Neither passes a
     /// row whose conversion failed for another reason (no memory for its
-    /// decode, a failed encoder): that stops the run, and every rerun, there.
+    /// decode, a failed encoder): that stops the run at that row, and every
+    /// rerun there too, until the cause is dealt with.
     #[arg(long)]
     skip_damaged: bool,
 }
@@ -1423,12 +1424,11 @@ async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
     ledger.pool.close().await;
     let result = result?;
     println!("{}", serde_json::to_string_pretty(&result)?);
-    let failed = result["failed"].as_u64().unwrap_or(0);
-    let unchecked = result["unchecked"].as_u64().unwrap_or(0);
-    ensure!(
-        failed == 0 && unchecked == 0,
-        "{failed} stored audit bodies failed verification and {unchecked} could not be checked (listed as unchecked_rows)"
-    );
+    if result["schema"] == "qbit.prism.audit-bodies-verify.v2" {
+        if let Some(refusal) = audit_bodies::verify_refusal(&result) {
+            bail!(refusal);
+        }
+    }
     if result["schema"] == "qbit.prism.audit-bodies-convert.v2" {
         if let Some(refusal) = audit_bodies::convert_refusal(&result) {
             bail!(refusal);

@@ -29,9 +29,11 @@
 //! leaves every row either as it was or converted and verified, never torn,
 //! and a rerun skips what is done because it classifies each row by its own
 //! bytes: the conversion is its own progress record. A raw row whose bytes
-//! do not match its digest stops `compress` without being touched; a damaged
-//! envelope is listed and skipped by `decompress`, which converts every other
-//! row and then fails. Seal and import write only rows whose bytes are NULL
+//! do not match its digest stops `compress` without being touched, unless
+//! `--skip-damaged` lists it and goes on; a damaged envelope is listed and
+//! skipped by `decompress`. Either then converts every other row and fails.
+//! An error that is not a failed check of the value (no memory for a decode,
+//! a failed encoder) stops either direction at that row. Seal and import write only rows whose bytes are NULL
 //! and a conversion only rows whose bytes are not, so neither can overwrite
 //! the other. `decompress` then looks again, from the rows' headers alone, for
 //! rows written since it began that it did not handle, and converts the
@@ -378,9 +380,11 @@ pub fn check_canonical_body(canonical: &[u8], stored: &StoredMetadata) -> Result
 /// it against its row's digest, as JSON and against the row's metadata
 /// columns. With `envelopes_only`, raw rows are not checked; a row whose
 /// first bytes were not cheap to read is read whole to know which it is, so
-/// every stored value is classified and none is passed over unread. Changes
-/// nothing; `audit_bodies_progress` is called with each failure as it is
-/// found.
+/// every stored value is classified and none is passed over unread. A row
+/// whose check could not run (no memory or decoder for its decode) is
+/// counted as `unchecked`, apart from the damaged ones. Changes nothing;
+/// `audit_bodies_progress` is called with each failure and each unchecked
+/// row as it is found.
 pub async fn verify(
     ledger: &Ledger,
     envelopes_only: bool,
@@ -452,7 +456,7 @@ pub async fn verify(
                     let row = json!({
                         "block_hash": head.block_hash,
                         "representation": representation.name(),
-                        "unchecked": format!("{error:#}"),
+                        "reason": format!("{error:#}"),
                     });
                     audit_bodies_progress(&row);
                     if unchecked_rows.len() < LISTED {
@@ -872,8 +876,13 @@ async fn convert_row(
                     audit_body::canonical_from_stored(stored, &digest).map(drop)
                 })
                 .await?
-                .with_context(|| {
-                    format!("block {block_hash}'s envelope did not read back; rolled back")
+                .map_err(|error| {
+                    let what = if error.is::<audit_body::DecoderResources>() {
+                        "could not be checked as read back (no memory or decoder for its decode)"
+                    } else {
+                        "did not read back"
+                    };
+                    error.context(format!("block {block_hash}'s envelope {what}; rolled back"))
                 })?;
                 new_stored
             }
@@ -1374,14 +1383,19 @@ pub fn convert_refusal(summary: &Value) -> Option<String> {
         };
         return Some(if decompress {
             format!(
-                "the run left {} busy row(s) and {} damaged envelope(s) unconverted (listed above), and counted {} row(s) written during the run that it did not read, which may be raw{ended}. A rerun converts busy rows and reads the counted ones; a damaged envelope stays, answering 500, until it is repaired or restored. Then confirm with audit-bodies status --exact",
+                "the run left {} busy row(s) and {} damaged envelope(s) unconverted (listed above), and counted {} row(s) written during the run that it did not read, which may be raw{ended}. A rerun converts busy rows and reads the counted ones; a damaged envelope stays, answering 500, until it is repaired or restored (one a later release wrote, with a version or codec this release does not read, is listed as damaged too: run that release's decompress). Then confirm with audit-bodies status --exact",
                 count("busy"),
                 count("damaged"),
                 count("written_behind")
             )
         } else {
+            let rerun = if count("damaged") > 0 {
+                "A rerun with --skip-damaged converts busy rows (a plain rerun stops at the first row that fails its digest)"
+            } else {
+                "A rerun converts busy rows"
+            };
             format!(
-                "the run left {} busy row(s) and {} raw row(s) that failed their digest unconverted (listed above){ended}. A rerun converts busy rows; a row that fails its digest stays raw, answering 500, until it is repaired",
+                "the run left {} busy row(s) and {} raw row(s) that failed their digest unconverted (listed above){ended}. {rerun}; a row that fails its digest stays raw, answering 500, until it is repaired",
                 count("busy"),
                 count("damaged")
             )
@@ -1397,6 +1411,25 @@ pub fn convert_refusal(summary: &Value) -> Option<String> {
         "stopped" => Some("the run was stopped before it finished; rerun it to continue".to_owned()),
         other => Some(format!("the run ended {other}; rerun it")),
     }
+}
+
+/// Why a `verify` summary must fail the command, if it must: any damaged row,
+/// and any row whose check could not run, named only when there is one.
+pub fn verify_refusal(summary: &Value) -> Option<String> {
+    let failed = summary["failed"].as_u64().unwrap_or(0);
+    let unchecked = summary["unchecked"].as_u64().unwrap_or(0);
+    let mut parts = Vec::new();
+    if failed > 0 {
+        parts.push(format!(
+            "{failed} stored audit bodies failed verification (listed as failures)"
+        ));
+    }
+    if unchecked > 0 {
+        parts.push(format!(
+            "{unchecked} could not be checked (listed as unchecked_rows)"
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" and "))
 }
 
 /// The most bytes `compress` can write for `rows` bodies of `bytes` in all:
@@ -1861,6 +1894,43 @@ mod tests {
     }
 
     #[test]
+    fn a_compress_left_with_damaged_rows_says_to_rerun_with_the_flag() {
+        let summary = |busy: u64, damaged: u64| {
+            json!({"to": "zstd", "outcome": "incomplete",
+                "remaining": {"busy": busy, "damaged": damaged, "written_behind": 0}})
+        };
+        let refusal = convert_refusal(&summary(1, 1)).unwrap();
+        assert!(refusal.contains("A rerun with --skip-damaged"), "{refusal}");
+        let refusal = convert_refusal(&summary(1, 0)).unwrap();
+        assert!(
+            refusal.contains("A rerun converts busy rows") && !refusal.contains("--skip-damaged"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
+    fn verify_fails_on_a_damaged_or_an_unchecked_row_and_names_only_those() {
+        let summary =
+            |failed: u64, unchecked: u64| json!({"failed": failed, "unchecked": unchecked});
+        assert_eq!(verify_refusal(&summary(0, 0)), None);
+        let refusal = verify_refusal(&summary(2, 0)).unwrap();
+        assert!(
+            refusal.contains("2 stored audit bodies failed") && !refusal.contains("unchecked"),
+            "{refusal}"
+        );
+        let refusal = verify_refusal(&summary(0, 3)).unwrap();
+        assert!(
+            refusal.contains("3 could not be checked") && !refusal.contains("failed"),
+            "{refusal}"
+        );
+        let refusal = verify_refusal(&summary(2, 3)).unwrap();
+        assert!(
+            refusal.contains("2 stored") && refusal.contains("3 could not"),
+            "{refusal}"
+        );
+    }
+
+    #[test]
     fn the_compress_bound_covers_any_split_of_the_bodies() {
         for lens in [
             vec![1u64],
@@ -1906,6 +1976,24 @@ mod tests {
         // Listed and passed over, as the direction and flag allow.
         assert!(matches!(
             refused_row(error, AuditBodyCodec::Raw, false, "b", &digest),
+            Ok(Converted::Damaged(_))
+        ));
+        // compress: a raw row that fails its digest stops the run, unless
+        // `skip_damaged` lists it.
+        let mut corrupt = canonical.clone();
+        corrupt[5] ^= 1;
+        let error = target_value(corrupt.clone(), &digest, AuditBodyCodec::Zstd).unwrap_err();
+        let message = match refused_row(error, AuditBodyCodec::Zstd, false, "b", &digest) {
+            Err(error) => format!("{error:#}"),
+            Ok(_) => panic!("compress passed over a damaged row without the flag"),
+        };
+        assert!(
+            message.contains("failed its check against its digest"),
+            "{message}"
+        );
+        let error = target_value(corrupt, &digest, AuditBodyCodec::Zstd).unwrap_err();
+        assert!(matches!(
+            refused_row(error, AuditBodyCodec::Zstd, true, "b", &digest),
             Ok(Converted::Damaged(_))
         ));
         // A decoder that could not get its memory is no damaged value, and

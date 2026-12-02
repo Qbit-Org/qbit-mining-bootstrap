@@ -477,6 +477,7 @@ async fn raw_rows_envelopes_and_unsealed_rows_serve_identically_side_by_side() -
         let verified = audit_bodies::verify(ledger, false, |_| {}).await?;
         ensure!(
             verified["failed"] == 0
+                && verified["unchecked"] == 0
                 && verified["verified"]["raw"]["rows"] == 1
                 && verified["verified"]["envelope"]["rows"] == 2,
             "{verified}"
@@ -616,7 +617,7 @@ async fn imported_envelopes_serve_without_their_files() -> Result<()> {
         }
         ensure!(import(ledger, std::path::Path::new("/nonexistent"), audit_body::AuditBodyCodec::Zstd).await? == 0);
         let verified = audit_bodies::verify(ledger, true, |_| {}).await?;
-        ensure!(verified["failed"] == 0 && verified["verified"]["envelope"]["rows"] == 1, "{verified}");
+        ensure!(verified["failed"] == 0 && verified["unchecked"] == 0 && verified["verified"]["envelope"]["rows"] == 1, "{verified}");
         Ok(())
     }
     .await;
@@ -943,7 +944,9 @@ async fn a_copy_of_a_converted_database_serves_without_any_audit_files() -> Resu
             }
             let verified = audit_bodies::verify(&ledger, false, |_| {}).await?;
             ensure!(
-                verified["failed"] == 0 && verified["verified"]["envelope"]["rows"] == 3,
+                verified["failed"] == 0
+                    && verified["unchecked"] == 0
+                    && verified["verified"]["envelope"]["rows"] == 3,
                 "{verified}"
             );
             audit_completeness(&ledger.pool).await?.require_complete()
@@ -1211,7 +1214,7 @@ async fn an_envelope_postgresql_compresses_is_classified_by_its_own_bytes() -> R
         );
         let verified = audit_bodies::verify(ledger, true, |_| {}).await?;
         ensure!(
-            verified["failed"] == 0
+            verified["failed"] == 0 && verified["unchecked"] == 0
                 && verified["verified"]["envelope"]["rows"] == 1
                 && verified["raw_not_checked"] == 1,
             "{verified}"
@@ -1247,7 +1250,7 @@ async fn verify_finds_metadata_that_disagrees_with_an_envelope_body() -> Result<
         let landed = land_block(ledger, 93).await?;
         archive::seal_with(ledger, P0, audit_body::AuditBodyCodec::Zstd).await?;
         let verified = audit_bodies::verify(ledger, false, |_| {}).await?;
-        ensure!(verified["failed"] == 0, "{verified}");
+        ensure!(verified["failed"] == 0 && verified["unchecked"] == 0, "{verified}");
         sqlx::query("UPDATE qbit_pool_audit_bundles SET found_block_coinbase_value_sats=found_block_coinbase_value_sats+1 WHERE block_hash=$1")
             .bind(&landed.block_hash)
             .execute(&ledger.pool)
@@ -1382,7 +1385,7 @@ async fn decompress_converts_an_envelope_written_behind_its_cursor() -> Result<(
 
 /// Review finding 3: a batch limit counts the new values as stored, in both
 /// directions, and the dry run of `decompress` gives the decoded size of
-/// every envelope as the bound on what it writes.
+/// every envelope as its estimate of what it writes.
 #[tokio::test]
 async fn batch_limits_count_new_stored_bytes_and_the_plan_estimates_a_rollback() -> Result<()> {
     let Some(fixture) = Fixture::open().await? else {
