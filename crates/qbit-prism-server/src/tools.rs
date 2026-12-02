@@ -302,10 +302,16 @@ struct AuditBodiesConvertArgs {
           value_parser = throttle_flag(crate::ledger::audit_bodies::ConvertOptions::check_duty_cycle))]
     duty_cycle: f64,
     /// Pause before a row while a standby, a replication slot or the WAL
-    /// archive is this many bytes or more behind, or cannot be read. 0 never
+    /// archive is more than this many bytes behind, or cannot be read. 0 never
     /// reads them: only while you watch replication and archiving yourself.
     #[arg(long, default_value_t = crate::ledger::audit_bodies::ConvertOptions::DEFAULT_MAX_WAL_BACKLOG_BYTES)]
     max_wal_backlog_bytes: u64,
+    /// compress only: list, count and leave a raw row whose bytes do not match
+    /// its digest, convert the rest, and still fail at the end, instead of
+    /// stopping at it. Such a row already answers 500 on every release.
+    /// decompress always does this with a damaged envelope.
+    #[arg(long)]
+    skip_damaged: bool,
 }
 
 #[derive(Subcommand)]
@@ -1328,12 +1334,14 @@ async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
         }
         _ => None,
     };
-    let stop = match conversion {
-        Some((_, true)) => Some(stop_on_signals()?),
-        _ => None,
-    };
+    // Every audit-bodies command handles SIGINT and SIGTERM: as a container's
+    // PID 1 it would otherwise ignore a SIGTERM. A conversion stops before its
+    // next row; anything else changes nothing and is abandoned at once.
+    let stop = stop_on_signals()?;
+    let confirmed = matches!(conversion, Some((_, true)));
+    let mut stopping = stop.clone();
     let ledger = crate::ledger::Ledger::connect_operator(&config.database_url, false).await?;
-    let result = async {
+    let work = async {
         match command {
             AuditBodiesCommand::Status { exact } => audit_bodies::status(&ledger, exact).await,
             AuditBodiesCommand::Verify { envelopes_only } => {
@@ -1364,22 +1372,47 @@ async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&plan)?);
                     bail!("nothing was changed; rerun audit-bodies {name} with --confirm");
                 }
+                ensure!(
+                    !(args.skip_damaged && to == AuditBodyCodec::Raw),
+                    "--skip-damaged is for compress; decompress always lists and skips a damaged envelope"
+                );
                 let options = audit_bodies::ConvertOptions {
                     to,
                     max_rows: args.max_rows,
                     max_new_stored_bytes: args.max_new_stored_bytes,
                     duty_cycle: args.duty_cycle,
                     max_wal_backlog_bytes: args.max_wal_backlog_bytes,
-                    stop,
+                    stop: Some(stop),
+                    skip_damaged: args.skip_damaged,
                 };
-                audit_bodies::convert(&ledger, &options, |line| {
+                let converted = audit_bodies::convert(&ledger, &options, |line| {
                     eprintln!("audit-bodies {name}: {line}")
                 })
-                .await
+                .await;
+                // A run that ended in an error still says what it did.
+                if let Err(error) = &converted {
+                    if let Some(failed) = error.downcast_ref::<audit_bodies::ConvertFailed>() {
+                        println!("{}", serde_json::to_string_pretty(&failed.summary)?);
+                    }
+                }
+                converted
             }
         }
-    }
-    .await;
+    };
+    let result = if confirmed {
+        work.await
+    } else {
+        tokio::select! {
+            result = work => result,
+            _ = async {
+                while !*stopping.borrow() {
+                    if stopping.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => Err(anyhow::anyhow!("stopped by a signal; nothing was changed")),
+        }
+    };
     ledger.pool.close().await;
     let result = result?;
     println!("{}", serde_json::to_string_pretty(&result)?);

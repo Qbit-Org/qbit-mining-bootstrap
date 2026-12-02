@@ -251,11 +251,33 @@ fn the_window_spans_the_body() {
 #[test]
 fn encode_refuses_empty_and_oversized_bodies() {
     assert!(encode(&[]).is_err());
-    // Refused by its length before a byte of it is read: the zeroed pages are
-    // never touched, so the test costs no memory.
-    let oversized = vec![0u8; usize::try_from(MAX_DECODED_LEN).unwrap() + 1];
-    let message = format!("{:#}", encode(&oversized).unwrap_err());
+    // The check `encode` makes first, on lengths alone: nothing that large
+    // is allocated.
+    assert_eq!(checked_body_len(1).unwrap(), 1);
+    let largest = usize::try_from(MAX_DECODED_LEN).unwrap();
+    assert_eq!(checked_body_len(largest).unwrap(), MAX_DECODED_LEN);
+    assert!(checked_body_len(0).is_err());
+    let message = format!("{:#}", checked_body_len(largest + 1).unwrap_err());
     assert!(message.contains("more than the 1073741824"), "{message}");
+}
+
+#[test]
+fn an_envelope_never_exceeds_its_bound() {
+    use rand::RngCore;
+    let mut rng = rand::thread_rng();
+    for len in [1usize, 47, 1000, 128 << 10, (128 << 10) + 1, 700_000] {
+        // Random bytes: incompressible, so the envelope is at its largest.
+        let mut body = vec![0u8; len];
+        rng.fill_bytes(&mut body);
+        let envelope = encode(&body).unwrap();
+        assert!(
+            envelope.len() as u64 <= envelope_bound(len as u64),
+            "{len}: {} > {}",
+            envelope.len(),
+            envelope_bound(len as u64)
+        );
+        assert!(envelope.len() > len, "{len}: an incompressible body grows");
+    }
 }
 
 #[test]

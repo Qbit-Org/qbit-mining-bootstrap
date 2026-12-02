@@ -259,7 +259,10 @@ pub async fn decode_canonical_audit_body(
         let bytes = super::audit_body::canonical_from_stored(bytes, &expected)?;
         let value: Value = serde_json::from_slice(&bytes)?;
         // Canonical bytes are always a flat bundle. The shared parser would
-        // also resolve an envelope, including files relative to this process.
+        // also resolve an audit body reference (a body-ref or v2 bundle that
+        // points at other files), including files relative to this process.
+        // That kind of envelope is unrelated to the storage envelope
+        // `canonical_from_stored` decoded above.
         ensure!(
             !matches!(
                 value["schema"].as_str(),
