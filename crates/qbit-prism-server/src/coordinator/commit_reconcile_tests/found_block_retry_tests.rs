@@ -1294,3 +1294,31 @@ async fn found_block_retry_share_append_whose_commit_is_refused_is_logged_and_co
     .await;
     settle(outcome, fixture.close().await)
 }
+
+/// The control for `submit-check`: the observed tip has moved past the
+/// proof's parent, so its block could no longer extend the chain. Refused by
+/// the submit checks for a revoked chain state, it counts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn found_block_retry_submission_past_its_tip_refused_by_its_submit_checks_counts_nothing(
+) -> Result<()> {
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |_| {}).await?;
+    let outcome = async {
+        let proof = fixture.block_bearing_proof().await?;
+        move_the_observed_tip(&fixture).await;
+        fixture.coordinator.invalidate_readiness().await;
+        let (submitted, log) = fixture.submit(proof);
+        let block_answer = answer(submitted).await?;
+        ensure!(
+            reason(&block_answer).as_deref() == Some("backend-rpc-unavailable"),
+            "a block-bearing proof past its tip was answered {:?}",
+            reason(&block_answer)
+        );
+        ensure_nothing_counted(&fixture, &log)
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}

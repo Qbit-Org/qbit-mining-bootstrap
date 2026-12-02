@@ -318,10 +318,15 @@ fn found_block_refused(error: &anyhow::Error) -> bool {
 
 /// #932: the share, or its header, is already recorded, and so is the found
 /// block it carries: what the answer answers `duplicate-share`
-/// (`submit_share_checked`). Such an end leaves no block unrecorded.
+/// (`submit_share_checked`); or the enqueue met the outbox row this block
+/// hash already has, with other content (an identity conflict). Such an end
+/// leaves no block unrecorded.
 fn found_block_duplicate(error: &anyhow::Error) -> bool {
     let error = format!("{error:#}");
-    error.contains("duplicate-share") || error.contains("duplicate share_id")
+    error.contains("duplicate-share")
+        || error.contains("duplicate share_id")
+        || error.contains("candidate identity conflict")
+        || error.contains("deferred share identity conflict")
 }
 
 /// How many times in all a found block's append runs, the first attempt
@@ -893,6 +898,15 @@ impl Coordinator {
         protocol_error("stale-job", "stale job")
     }
 
+    /// #932: whether `parent` may still be the tip a found block extends:
+    /// it is the observed tip, or a publication holds the tip's lock right
+    /// now, and the block is counted rather than missed. Never waits.
+    fn parent_may_be_tip(&self, parent: &str) -> bool {
+        self.observed_tip
+            .try_read()
+            .map_or(true, |tip| tip.as_deref() == Some(parent))
+    }
+
     /// The retry of the found block built from `source`, whose share
     /// `share_id` was admitted at `start`; `path` labels its logs.
     fn found_block_retry(
@@ -940,7 +954,8 @@ impl Coordinator {
             if matches!(
                 error.reason_id.as_deref(),
                 Some(DATABASE_UNAVAILABLE | "backend-rpc-unavailable")
-            ) {
+            ) && self.parent_may_be_tip(&job.wire.previousblockhash)
+            {
                 PendingFoundBlock::refused(
                     pending.as_ref(),
                     FoundBlockStop::SubmitCheck,
@@ -987,9 +1002,17 @@ impl Coordinator {
         let context = &job.context;
         self.ensure_job_fee_current(context.prepared.fee)
             .await
-            .map_err(|_| {
+            .map_err(|error| {
                 self.metrics
                     .record_stale_job_rejection(StaleJobCause::FeeFloor);
+                // #932: a block on the tip refused here is never offered.
+                if self.parent_may_be_tip(&job.wire.previousblockhash) {
+                    PendingFoundBlock::refused(
+                        pending,
+                        FoundBlockStop::Refused,
+                        format_args!("the job's CTV fee fails the relay floor: {error:#}"),
+                    );
+                }
                 protocol_error("stale-job", "job CTV fee is below the current relay floor")
             })?;
         let tip_observation::SubmitAdmission {
@@ -998,8 +1021,9 @@ impl Coordinator {
             lease,
         } = self.submit_admission().await?;
         // #892: a proof on a parent that is no longer the tip carries no
-        // block this chain can take.
-        if selected.hash != job.wire.previousblockhash {
+        // block this chain can take, and one admitted on a share lease (the
+        // published tip diverged) is never a candidate.
+        if selected.hash != job.wire.previousblockhash || selected.share_lease {
             PendingFoundBlock::disarm(pending);
         }
         if lease.is_none()
@@ -1028,11 +1052,13 @@ impl Coordinator {
                 .map_err(|error| {
                     // #932: a block on the current tip refused here is never
                     // recorded; logged with the read's own error.
-                    PendingFoundBlock::refused(
-                        pending,
-                        FoundBlockStop::SubmitCheck,
-                        format_args!("the payout revision could not be read: {error:#}"),
-                    );
+                    if self.parent_may_be_tip(&job.wire.previousblockhash) {
+                        PendingFoundBlock::refused(
+                            pending,
+                            FoundBlockStop::SubmitCheck,
+                            format_args!("the payout revision could not be read: {error:#}"),
+                        );
+                    }
                     protocol_error(DATABASE_UNAVAILABLE, "current payout state is unavailable")
                 })?
         };
@@ -1043,6 +1069,10 @@ impl Coordinator {
         // other a stale one.
         let observed_tip_is_parent =
             self.observed_tip.read().await.as_deref() == Some(job.wire.previousblockhash.as_str());
+        // #892: nor is a block whose parent the observed tip moved past.
+        if !observed_tip_is_parent {
+            PendingFoundBlock::disarm(pending);
+        }
         // #478 block capture: a block-bearing proof whose parent is still the
         // active tip is offered to the node even when its payout revision was
         // superseded by a same-parent settlement bump. The block is valid on

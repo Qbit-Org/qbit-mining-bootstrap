@@ -3350,12 +3350,16 @@ without `attempts` or `path`:
   be read (the ledger pool timed out, the connection failed, or the database
   is no serving primary), readiness had aged out or was revoked, or the tip
   authority could not be proven. Its retry never starts.
-- `refused`, with capture off (`PRISM_CAPTURE_OVERPAY_CEILING_BPS=0`): a
-  block on the current tip whose payout revision moved, or that was found on
-  block-only work, is refused `stale-job` by the submit check, as before #478.
+- `refused`: the submit check refuses a block on the current tip
+  `stale-job` because its job's CTV fee fails the current relay floor, or,
+  with capture off (`PRISM_CAPTURE_OVERPAY_CEILING_BPS=0`), because its
+  payout revision moved or it was found on block-only work, as before #478.
 
 A candidate that could not be built at all ends `rebuild-failed` the same way.
-A block-bearing proof on a parent that is no longer the tip is none of these.
+A block-bearing proof whose parent is no longer the observed tip, or that was
+admitted on a share lease (the published tip diverged), is none of these. One
+dropped before its submit checks have compared it with the tip still counts
+`aborted`: the guard errs toward a count.
 A block whose outcome is unknown (its COMMIT may have been sent) is followed,
 not counted, and a block recorded and then orphaned or refused by the node is
 none of these.
