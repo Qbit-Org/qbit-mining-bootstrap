@@ -245,6 +245,7 @@ fn conversion(to: audit_body::AuditBodyCodec) -> audit_bodies::ConvertOptions {
         max_wal_backlog_bytes: 0,
         stop: None,
         skip_damaged: false,
+        reply_bounds: audit_bodies::ReplyBounds::default(),
     }
 }
 
@@ -1942,6 +1943,98 @@ async fn a_batch_that_reaches_its_limit_on_the_last_row_is_complete() -> Result<
         ensure!(
             audit_bodies::convert_refusal(&summary).is_none(),
             "an empty decompress batch failed: {summary}"
+        );
+        Ok(())
+    }
+    .await;
+    fixture.close(result).await
+}
+
+/// A database reply that does not come within its bound (here a page of
+/// row headers held behind another session's lock, with the bounds
+/// shortened) ends the run `failed` with its summary and a "no reply" error,
+/// instead of waiting forever as it would on a host that vanished; the
+/// abandoned connection is never used again, and the rows are as they were.
+#[tokio::test]
+async fn a_conversion_that_gets_no_reply_in_time_ends_with_its_summary() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let ledger = &fixture.ledger;
+        for nonce in 221..224 {
+            land_block(ledger, nonce).await?;
+        }
+        archive::seal(ledger, P0).await?;
+        let mut admin = PgConnection::connect(&fixture.database.url).await?;
+        let mut holder = admin.begin().await?;
+        sqlx::query("LOCK TABLE qbit_pool_audit_bundles IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *holder)
+            .await?;
+        let mut options = conversion(audit_body::AuditBodyCodec::Zstd);
+        let bound = std::time::Duration::from_secs(2);
+        options.reply_bounds = audit_bodies::ReplyBounds {
+            small: bound,
+            exact_page: bound,
+            body: bound,
+        };
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            audit_bodies::convert(ledger, &options, |_| {}),
+        )
+        .await
+        .context("the conversion did not give its wait up")?;
+        let error = ended.expect_err("a conversion with no reply reported success");
+        let failed = error
+            .downcast_ref::<audit_bodies::ConvertFailed>()
+            .context("the error carried no summary")?;
+        let summary = &failed.summary;
+        ensure!(
+            summary["outcome"] == "failed" && summary["converted"] == 0,
+            "{summary}"
+        );
+        let message = summary["error"].as_str().unwrap_or_default();
+        ensure!(
+            message.contains(
+                "no reply from the database within 2 s while reading a page of row headers"
+            ) && message.contains("the connection may be gone"),
+            "{message}"
+        );
+        ensure!(
+            audit_bodies::convert_refusal(summary)
+                .is_some_and(|refusal| refusal.contains("no reply")),
+            "{summary}"
+        );
+        holder.rollback().await?;
+
+        // The abandoned session ends once it finds its client gone, and
+        // with it the conversion lock; then a run finds every row as it was.
+        let lock = audit_bodies::AUDIT_BODIES_LOCK;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let held: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND granted \
+                 AND classid::bigint=$1 AND objid::bigint=$2 AND objsubid=1 \
+                 AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))",
+            )
+            .bind(lock >> 32)
+            .bind(lock & 0xffff_ffff)
+            .fetch_one(&mut admin)
+            .await?;
+            if !held {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "the abandoned session still holds the conversion lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        admin.close().await?;
+        let (summary, _) = convert(ledger, &conversion(audit_body::AuditBodyCodec::Zstd)).await?;
+        ensure!(
+            summary["outcome"] == "complete" && summary["converted"] == 3,
+            "{summary}"
         );
         Ok(())
     }
