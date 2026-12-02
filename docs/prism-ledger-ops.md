@@ -2791,7 +2791,10 @@ shares have been archived is served from stored canonical bytes instead: before
 a partition leaves the ledger every audit whose snapshot intersects it is
 sealed, the artifact rebuilt from the still-online shares and checked against
 its advertised `audit_bundle_sha256`, and the bytes kept in
-`canonical_audit_bytes`, exactly as an imported legacy audit keeps them.
+`canonical_audit_bytes`, exactly as an imported legacy audit keeps them: raw,
+or as a zstd envelope of them that every reader decodes and checks against the
+same digest (#913; `PRISM_AUDIT_BODY_CODEC`, `audit-bodies compress`, and the
+procedure in [prism-audit-body-compression.md](prism-audit-body-compression.md)).
 Readers prefer stored bytes over reconstruction whatever the row's shape, so
 the artifact route, the audit bundle route and the operator tools keep serving
 the block under its published digest. The snapshot metadata row stays: it

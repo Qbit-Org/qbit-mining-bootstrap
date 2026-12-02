@@ -1255,8 +1255,12 @@ async fn share_archive(command: ShareArchiveCommand) -> Result<()> {
     use crate::ledger::archive;
 
     let config = config::DatabaseConfig::from_env()?;
-    // Read before connecting, so a misspelt codec is refused before any work.
-    let seal_codec = crate::ledger::audit_body::AuditBodyCodec::from_env()?;
+    // Only seal writes bodies. Read before connecting, so a misspelt codec
+    // is refused before any work.
+    let seal_codec = match &command {
+        ShareArchiveCommand::Seal { .. } => crate::ledger::audit_body::AuditBodyCodec::from_env()?,
+        _ => crate::ledger::audit_body::AuditBodyCodec::Raw,
+    };
     let ledger = crate::ledger::Ledger::connect_operator(&config.database_url, false).await?;
     let result = async {
         match command {

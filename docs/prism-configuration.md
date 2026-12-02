@@ -98,6 +98,17 @@ For audit import, `--root` overrides `PRISM_AUDIT_DIR`. Without `--root`,
 An empty value is treated as unset. When neither is set, the ledger importer
 resolves stored body URIs as before.
 
+`PRISM_AUDIT_BODY_CODEC` decides how `import-audits` and `share-archive seal`
+store an audit's canonical bytes in `canonical_audit_bytes`: `raw` (the
+default, unset or empty) stores the bytes as every earlier release did, and
+`zstd` stores a zstd envelope of them (#913), which every release from this
+one reads and an earlier one refuses with a 500 for that artifact. Any other
+value stops the command before it connects. Set `zstd` only once every
+frontend, public API and tool host that reads the database runs a release that
+reads envelopes. No server process reads it; the existing rows are converted
+by `audit-bodies compress` and back by `audit-bodies decompress`
+([prism-audit-body-compression.md](prism-audit-body-compression.md)).
+
 ## Operator listener and health refresh
 
 `PRISM_OPERATOR_BEARER_TOKEN` optionally protects the operator listener on

@@ -1,0 +1,389 @@
+# Compressed canonical audit bodies
+
+Design record and operator procedure for #913. `qbit_pool_audit_bundles.canonical_audit_bytes`
+holds an audit's exact canonical bytes: every imported legacy audit, and
+every native audit `share-archive seal` stores before its shares leave the
+ledger. On a production database the imported corpus alone measured 86.9 GiB
+in the column (PostgreSQL's own LZ4), against 51.4 GiB for the same bodies as
+gzip files. Every byte stored there is stored twice on a host that keeps a
+primary and a replica, and sealing the first share partition writes the full
+bodies of every native audit that intersects it.
+
+This change lets the column hold either the canonical bytes as before (raw)
+or a zstd envelope of them, makes every reader read both, lets the two
+writers write envelopes when asked, and adds the operator commands to measure,
+convert, verify and convert back the rows already stored.
+
+## The stored value
+
+`canonical_audit_bytes` keeps its meaning: NULL is "not stored", and a stored
+value is either
+
+- **raw**: the canonical bytes, a JSON object, as every release before this one
+  wrote them; or
+- **an envelope**: a 48-byte header and one zstd frame of the canonical bytes.
+
+| offset | bytes | field |
+| ---: | ---: | --- |
+| 0 | 4 | magic `00 51 41 42` (`"\0QAB"`) |
+| 4 | 1 | version, `1` |
+| 5 | 1 | codec, `1` = zstd |
+| 6 | 2 | reserved, `00 00` |
+| 8 | 8 | decoded length, unsigned big-endian, 1 to 1 GiB |
+| 16 | 32 | SHA-256 of the decoded bytes |
+| 48 | rest | exactly one zstd frame that records its content size |
+
+A JSON text cannot begin with a NUL byte, so the first four bytes tell the
+representations apart without any other marker, and the row needs no new
+column. The artifact's identity is unchanged: `audit_bundle_sha256` is the
+SHA-256 of the decoded bytes, `/public/v1/artifacts/<sha256>` serves the
+decoded bytes, and its `ETag`, `Content-Type` and cache headers do not
+change.
+
+Why one column and no marker columns:
+
+- NULL keeps meaning "not stored", so `share-archive plan`, `seal`, the
+  detach and drop checks, `import-audits`, `self-check`, the audit completeness
+  counts and the import admission gate need no change and treat an envelope as
+  stored.
+- A marker column on `qbit_pool_audit_bundles` would be carried by the 3.1
+  dual-writer peer sync of a release that does not know it: that sync carries
+  every column of the table but `canonical_audit_bytes`, and it stops while the
+  two databases' carried columns differ. A new column would stop the sync of
+  every older node during a rolling upgrade and carry the marker without the
+  bytes it describes.
+- PostgreSQL can tell the representations apart cheaply without one (below).
+
+The header carries the decoded digest so a reader refuses an envelope written
+for another body before decompressing anything, and so SQL can read what an
+envelope claims (the recovery evidence export does).
+
+### Telling the representations apart in SQL
+
+`pg_column_size` and `octet_length` both come from a value's header without
+reading it, and a value PostgreSQL stores compressed is smaller than its
+length. An envelope is high-entropy, so PostgreSQL's LZ4 or pglz does not
+keep a compressed copy of one (every envelope of the prototype below has
+`pg_column_compression` NULL, also after `VACUUM FULL`).
+For a value stored uncompressed, `substring(canonical_audit_bytes FROM 1 FOR 4)`
+reads one TOAST chunk; for a compressed one it fetches the whole value. So
+`audit-bodies status` and the recovery evidence read the first bytes only of
+values stored uncompressed and count a compressed value as raw; `compress`
+reads a compressed value whole anyway and classifies the bytes it read;
+`decompress`, which has to find every envelope before a rollback, reads the
+first bytes of every value; `status --exact` does too.
+
+PostgreSQL is left to decide the column's storage. `ALTER COLUMN ... SET
+STORAGE EXTERNAL` would stop it compressing raw rows too, which keep being
+written while `PRISM_AUDIT_BODY_CODEC=raw`. Its attempt on an envelope costs a
+fast LZ4 pass over a few megabytes at write time, then it keeps the value as
+it is.
+
+## Validation and the memory bound
+
+One decoder, `crates/qbit-prism-server/src/ledger/audit_body.rs`, serves every
+reader and checks, before any allocation proportional to the body:
+
+- the magic, the version (another version is refused by name: "written by a
+  release this one does not read"), the codec and the reserved bytes;
+- a declared length from 1 byte to 1 GiB, PostgreSQL's limit on one value, so
+  an envelope never decodes to more than a raw row could hold;
+- the header digest against the row's `audit_bundle_sha256`;
+- exactly one zstd frame spanning the rest of the value, recording a content
+  size equal to the declared length (trailing bytes, a second frame and a frame
+  without its size are refused).
+
+The frame is then decoded in one pass into a buffer of exactly the declared
+length. zstd never grows that buffer, and in one-pass mode allocates no window
+of its own whatever window the frame declares (a test decodes a frame that
+declares a 2 GiB window). A frame that would produce more bytes fails as it
+reaches the end. The result is returned only after its SHA-256 matches the
+header and the row. A read therefore holds at most the stored value and its
+declared length, both bounded, and the artifact route's existing
+`PRISM_PUBLIC_AUDIT_REBUILD_CONCURRENCY` and `PRISM_PUBLIC_AUDIT_ARTIFACT_MAX_IN_FLIGHT`
+limits are unchanged. A raw value keeps its own check and message ("stored
+canonical audit bytes have a digest mismatch").
+
+Every writer encodes, then decodes the envelope again with the same decoder
+and requires the original bytes back before anything is written.
+
+## Codec
+
+zstd at level 9 with long-distance matching and a window that spans the body
+(the smallest power of two at or above its length, at most 2^30). A body holds
+its share window twice, as `shares` and as `reward_manifest.shares`, about half
+a body apart, with one random 64-hex hash per share in both. gzip's 32 KiB
+window and zstd's default window of a few MiB see each hash twice; a window
+that spans the body sees the second copy as a back reference.
+
+Measured on production-shaped native bodies built by the repository's own
+audit builder (a few dozen miners, one random hash per share, vardiff
+difficulties, per-job ids and timestamps), on one core of a development host.
+gzip -1 on these bodies gives 6.6x (a production native body: 6.3x), and
+PostgreSQL's LZ4 4.7x to 5.0x (the production legacy corpus: 5.9x to 7.2x by
+month), so they compress somewhat worse than the production corpus does:
+
+| body | gzip -9 | zstd 9 | zstd 9, spanning window | zstd 19, spanning window | PostgreSQL LZ4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16 MB, 14,000 shares | 8.8x | 12.0x | **17.1x** | 19.8x | 5.0x |
+| 51 MB, 44,000 shares | 8.1x | 11.4x | **17.2x** | 20.1x | 4.8x |
+| 303 MB, 260,000 shares | 6.9x | 11.3x | **16.1x** | 20.6x | 4.3x |
+
+| 303 MB body | gzip -9 | zstd 9, spanning window | zstd 19, spanning window |
+| --- | ---: | ---: | ---: |
+| compress | 3.1 s | 1.7 s | 105 s |
+| decompress | 0.32 s | 0.13 s | 0.13 s |
+| compressor memory beyond input and output | < 1 MB | 75 MB | 337 MB |
+| decompressor memory beyond output | 0.4 MB | 0.4 MB | 0.4 MB |
+
+zstd at level 9 with the spanning window is about half the size of gzip -9
+(the issue's rule asked for at least 20% smaller) and twice as fast both ways;
+SHA-256 of the decoded bytes (0.13 s at 303 MB) costs as much as the
+decompression. Levels 16 to 19 gain another 10% to 20% at a twentieth of the
+speed, which would make sealing a partition take hours; the level is not part
+of the format and can change in a later release without touching readers.
+The decoder does not depend on the level or the window.
+
+The dependency is the `zstd` crate (0.14, BSD-3-Clause, default features off,
+so no pre-1.0 frame decoders and no dictionary builder), which builds the
+bundled libzstd (1.6.0) with the C compiler the build already needs for
+`ring`; `cargo deny` accepts its licences.
+
+## Readers and writers
+
+Every producer and consumer of `canonical_audit_bytes` in this repository:
+
+| Site | Role | With envelopes |
+| --- | --- | --- |
+| `audit_canonical_bytes_admitted` (`ledger/audit.rs`): `/public/v1/artifacts/<sha256>`, `share-archive seal`'s rebuild check | reader | decodes through `canonical_from_stored` on the blocking thread that holds the admission permit |
+| `decode_canonical_audit_body` (`ledger/audit.rs`): the audit bundle routes (`/audit/blocks/<hash>/bundle`, the public bundle and by-commitment routes), `Ledger::audit_bundle` (`backfill-ctv`) | reader | the same |
+| `api/queries/audit_bundle.sql`, `audit_bundle_by_commitment.sql`, `read_schema_ready.sql`, the settlement-artifacts link check (`api/public.rs`) | presence only | unchanged: `IS NOT NULL` |
+| `share-archive plan`, `seal`'s selection, `intersecting_audits`, the detach and drop checks (`ledger/archive.rs`) | presence only | unchanged: an envelope is sealed |
+| `share-archive seal` | writer | stores `PRISM_AUDIT_BODY_CODEC`; the JSON result adds `stored_bytes` and `codec` |
+| `import-audits` (`ledger/migration.rs`) | writer | stores `PRISM_AUDIT_BODY_CODEC`; selection unchanged (`IS NULL`) |
+| `audit_completeness`, `self-check`, `scripts/prism_legacy_import_admission_gate.sh` | presence only | unchanged |
+| dual-writer peer sync (`ledger/peer_sync.rs`, `ledger/table_inventory.rs`) | excluded | unchanged: the column is local to each database, so each node converts its own rows |
+| `scripts/prism-recovery-evidence.sql` | evidence | an envelope row exports the digest its header claims, the SHA-256 of the envelope and its stored metadata; a raw row's line is unchanged |
+| `audit-bodies status`, `verify`, `compress`, `decompress`, `benchmark` | operator | new |
+| `tests/jsonb_ceiling_gate.rs` | report only | reports `octet_length`, the envelope's own length for an envelope |
+
+## Rollout, gating and rollback
+
+A release without this change reads an envelope as raw bytes, finds their
+digest wrong and answers 500 for that artifact (the bundle route the same;
+its `backfill-ctv` fails on the row, and its evidence export shows the row's
+bytes not matching their digest). It never serves
+other bytes, and every other route and every write path works as before: its
+`seal` and `import-audits` write only rows whose bytes are NULL, so they never
+touch an envelope. No schema migration and no capability are added, so any
+3.1 release still starts against a database that holds envelopes.
+
+1. **Deploy readers everywhere.** Every frontend, every `public-api` (the
+   public replica's readers included) and every host that runs operator tools
+   against the database runs this release or a later one. Writes stay raw:
+   `PRISM_AUDIT_BODY_CODEC` is unset.
+2. **Measure.** On a restored copy, run `audit-bodies status` and
+   `audit-bodies benchmark` (below), and decide the disk plan.
+3. **Enable compressed writes** for `share-archive seal` and `import-audits`
+   by running them with `PRISM_AUDIT_BODY_CODEC=zstd`. The setting is read by
+   those two commands only; frontends never write the column.
+4. **Convert the existing rows** with `audit-bodies compress --confirm`, on each
+   node's primary.
+5. **Reclaim** space as below.
+
+The database cannot tell which release each reader runs: heartbeats carry no
+release, and the public replica's readers write nothing. `compress` without
+`--confirm` prints the instances heartbeating into the database and the
+precondition, changes nothing and fails; checking the releases is the
+operator's step.
+
+**Rollback.** Once any envelope exists, the floor for a rollback that keeps
+every artifact readable is the first release with this change. To go below
+it, run `audit-bodies decompress --confirm` first, which writes the raw bytes
+back (the same WAL and disk as the conversion, in reverse: the raw rows are
+compressed by PostgreSQL again), then roll back. A rollback without it keeps
+the pool running, with 500 for every converted artifact until a reader
+release returns.
+
+**Mixed versions during the rollout.** Older and newer readers serve every raw
+row identically, and only newer readers serve envelopes, so the order above
+never has an older reader see an envelope. Sealing raw and sealing envelopes
+can alternate: each row says what it holds.
+
+## Converting existing rows
+
+`audit-bodies compress` (and `decompress`, its inverse) walks the table by
+`block_hash`, one row per transaction, on one connection of its own:
+
+1. Read the row's bytes, `audit_bundle_sha256` and `xmin`.
+2. A row already in the target representation is skipped: the rows are their
+   own progress record, so a rerun resumes wherever the last one stopped.
+3. Check the bytes against `audit_bundle_sha256`. A raw row that fails its own
+   digest **stops the run** and is not touched: it is a corruption to
+   investigate, not one to preserve in another form.
+4. Encode, then decode with the readers' decoder and require the original
+   bytes back.
+5. In one short transaction: `UPDATE ... SET canonical_audit_bytes=<new> WHERE
+   block_hash=$1 AND xmin=<read version> AND audit_bundle_sha256=<digest>`,
+   waiting at most 5 s for the row lock; read the stored value back in the
+   same transaction and check it again (an envelope is decoded; raw bytes are
+   digested by the server); `COMMIT`.
+6. A row that changed after it was read, or that another session holds, is
+   read again, three times at most, then left for the next run and listed as
+   `busy`.
+
+A crash, `SIGINT`/`SIGTERM` (honoured before the next row), a refused check or
+a lost connection leaves every row either as it was or converted and verified,
+never torn. `seal` and `import-audits` write only rows whose bytes are NULL
+and a conversion only rows whose bytes are not, so they cannot overwrite each
+other; a session advisory lock admits one conversion per database at a time.
+
+Throttles, all optional:
+
+- `--duty-cycle F` (default 0.5): after a row that took t, rest
+  t × (1 − F) / F.
+- `--max-wal-backlog-bytes N` (default 1 GiB): before each row, pause while
+  any connected standby's replay position, any replication slot's retained WAL
+  or the WAL waiting to be archived (`pg_ls_archive_statusdir`) is N bytes or
+  more behind the primary. A reading this role may not take (a standby whose
+  position is hidden, or no access to the archive status) pauses the run and
+  says so: it is unknown, never zero. Grant the role `pg_monitor`, or pass 0 to
+  skip the reading while you watch replication and archiving yourself. A
+  cascaded standby (such as a public replica fed by the local replica) is not
+  visible from the primary; watch its lag directly.
+- `--max-rows N`, `--max-stored-bytes N`: stop after a bounded batch, for
+  example to vacuum and check free disk between batches.
+
+## Disk, WAL and getting space back
+
+A conversion rewrites each value in place. PostgreSQL appends the new TOAST
+chunks wherever it has free space and marks the old ones dead; nothing is
+returned to the filesystem by the conversion itself. A plain `VACUUM` (or
+autovacuum, which the dead chunks trigger) makes the old space reusable inside
+the table, and later writes, the conversion's own included, fill it. Only a
+rewrite of the table (`VACUUM FULL`, or `pg_repack`) returns space to the
+filesystem.
+
+Prototype on this repository's synthetic corpus (37 native-shaped bodies, 1.05
+GiB decoded, 16 MB to 303 MB each; PostgreSQL 16, one primary, no standby):
+
+| | before | after `compress` | after `VACUUM` | after `VACUUM FULL` |
+| --- | ---: | ---: | ---: | ---: |
+| stored values (`pg_column_size`) | 236.4 MB (LZ4) | 65.6 MB | 65.6 MB | 65.6 MB |
+| TOAST relation | 242.6 MB | 309.9 MB | 309.9 MB, 241.6 MB of it free | 67.4 MB |
+| WAL written | | 319.7 MB | < 0.1 MB | 70.4 MB |
+
+`compress` took 10.5 s (about 100 MB of decoded body a second, one core,
+largest body 303 MB, peak memory 1.2 GB) and `decompress` 4.2 s with 322 MB of
+WAL. The WAL of the conversion is about the old stored size plus the new one:
+with full-page writes, the first change to each old TOAST page after a
+checkpoint (marking its chunks dead) logs the whole page.
+
+For a production database, with S the stored bytes of the rows to convert
+(`status`'s `raw.stored_bytes`) and E their size as envelopes (the projection
+of `benchmark`):
+
+- **Table growth at the peak, per copy:** at most E, the new envelopes
+  appended before any dead space is reused; less once autovacuum has run, or
+  if the conversion runs in batches with a `VACUUM` between them. Every
+  physical copy grows the same: a host with a primary and a replica on one
+  volume needs 2E free there.
+- **WAL:** about S + E, all of it shipped to every standby and to the archive.
+  What stays on disk at once is bounded by `max_wal_size`, the replication and
+  archive backlog the throttle allows, and any slot that retains more.
+- **Reclaim without extra space (the default):** `VACUUM` after the
+  conversion. The filesystem gets nothing back; the S − E freed inside the
+  table absorbs future seals and imports.
+- **Reclaim to the filesystem:** `VACUUM FULL qbit_pool_audit_bundles` needs E
+  of free space for the new copy plus E of WAL, on every physical copy, and
+  holds an `ACCESS EXCLUSIVE` lock for the whole rewrite, which blocks every
+  landing and every artifact read: only with every frontend stopped.
+  `pg_repack`, where installed, rewrites online with the same space.
+
+On the measured production corpus (S = 86.9 GiB in LZ4), the synthetic ratios
+above predict E of roughly 23 to 26 GiB (3.4x to 3.8x smaller than LZ4,
+about half the gzip sidecars' 51.4 GiB): about 2 × 25 GiB of free space for
+the in-place conversion on a host with a primary and a replica, and about 110
+GiB of WAL. That is a projection from synthetic bodies; the benchmark on a
+restored copy replaces it.
+
+## Operator procedure
+
+All commands run as the operator against the primary, with the frontends
+running, and print JSON. `PRISM_DATABASE_URL` selects the database.
+
+```sh
+# Counts, decoded and stored bytes per representation, and the table's sizes.
+# Cheap: reads one TOAST chunk per uncompressed value. --exact reads every value.
+qbit-prism-server audit-bodies status
+
+# On a restored copy: zstd and gzip -9 on sampled bodies (the median and the
+# largest always among them), against what the table holds, with the read cost
+# of each and a projection for the corpus. Memory: about four times the
+# largest sampled body.
+qbit-prism-server audit-bodies benchmark --sample 16
+
+# What a conversion would do, and the instances heartbeating into the
+# database. Changes nothing, and fails.
+qbit-prism-server audit-bodies compress
+
+# Convert, in batches if disk is tight. Resumable: rerun the same command.
+qbit-prism-server audit-bodies compress --confirm --max-stored-bytes 8000000000
+psql "$PRISM_DATABASE_URL" -c 'VACUUM (VERBOSE, TRUNCATE false) qbit_pool_audit_bundles'
+qbit-prism-server audit-bodies compress --confirm
+
+# Decode every envelope and check it against its digest (small to read);
+# without --envelopes-only, every stored body.
+qbit-prism-server audit-bodies verify --envelopes-only
+
+# New seals and imports as envelopes.
+PRISM_AUDIT_BODY_CODEC=zstd qbit-prism-server share-archive seal <partition>
+PRISM_AUDIT_BODY_CODEC=zstd qbit-prism-server import-audits
+
+# Before a rollback to a release without envelope readers.
+qbit-prism-server audit-bodies decompress --confirm
+```
+
+`VACUUM (TRUNCATE false)` avoids the brief `ACCESS EXCLUSIVE` lock a vacuum
+takes to cut empty pages off the end of the table, whose replay on a hot
+standby can cancel the queries reading it.
+
+A standalone database restore (a `pg_dump`, a physical backup or a copy of a
+converted database) carries the envelopes byte for byte and serves every
+artifact without the audit directory; the legacy gzip sidecars are never
+touched. The recovery-evidence export of a converted database matches that
+of its restore; between a database before and after a conversion only the
+`audits` evidence of the converted rows differs, and `verify` checks those.
+
+## Tests
+
+`crates/qbit-prism-server/src/ledger/audit_body/tests.rs` (no database): the
+round trip, every truncation of header and stream, unknown version, codec and
+reserved bytes, declared lengths out of range or unrecorded by the frame,
+trailing bytes and a second frame, an envelope for another body, a frame
+declaring a 2 GiB window, and property tests that no damage to an envelope
+decodes to other bytes.
+
+`crates/qbit-prism-server/tests/audit_body_compression.rs` (PostgreSQL):
+raw, converted, sealed-as-envelope and unsealed native rows side by side
+through the artifact route (bytes, `ETag`, 304), the bundle route and both
+ledger readers, with `plan`, `status` and `verify`; `import-audits` writing raw
+and envelope rows served after their files are gone; a conversion stopped,
+bounded, failed by an injected write error and rerun, refused while another
+holds the lock, and converted back byte for byte; a row rewritten by another
+session during a conversion; a raw row failing its digest; corrupt, truncated,
+oversized and future envelopes refused by every reader; a physical copy of a
+converted database served without audit files; and the recovery evidence
+across a conversion, a damaged envelope and a decompress.
+
+## Not measured here
+
+- Production sizes: the payload, table and TOAST sizes before and after, the
+  filesystem space recovered, the peak temporary disk, the WAL and the replica
+  lag of a conversion on a production-sized restore with a standby. The
+  benchmark and the commands above produce those numbers on a restore.
+- The codec matrix on the historical corpus itself (legacy `v1` and `v1.1`
+  bodies), which may differ from the synthetic native bodies measured here.
+- Artifact latency, CPU and memory on the public replica under real traffic,
+  for the median and the largest bodies. `benchmark` reports each sampled
+  body's fetch, decode and digest times on the host it runs on.

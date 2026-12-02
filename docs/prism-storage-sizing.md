@@ -13,8 +13,8 @@ shared local filesystem.
 | Proof identity (`qbit_prism_share_hashes`) | Permanent immutable PostgreSQL rows, one per share, about 150 B each. Not partitioned and never removed: it is the global `share_id` authority the append path consults first |
 | Blocks, payouts, carry-forward, maturity/reorg state | Permanent PostgreSQL accounting history |
 | Native audit share snapshots | Permanent range/count/anchor/digest metadata referencing immutable shares |
-| Native audit bodies | Non-share JSON plus snapshot reference in PostgreSQL: the logical bundle minus its top-level `shares` and minus `reward_manifest.shares`, both rebuilt on read. Rows landed before 3.x.x #267 still hold `reward_manifest.shares` and stay readable as they are. Before the shares a body depends on are archived, the body is sealed: its full canonical artifact is stored in `canonical_audit_bytes` and served from there instead of being rebuilt, which costs the artifact size back per archived block, about 22 MB at a 20,000-share window and about 111 MB at 100,000 (`audit_body_byte_len` in the table below), TOAST-compressed in the column |
-| Imported legacy audits | Digest-checked canonical bytes (bytea) plus non-share metadata in PostgreSQL; an inline body survives only on inline-only rows; original backup retained |
+| Native audit bodies | Non-share JSON plus snapshot reference in PostgreSQL: the logical bundle minus its top-level `shares` and minus `reward_manifest.shares`, both rebuilt on read. Rows landed before 3.x.x #267 still hold `reward_manifest.shares` and stay readable as they are. Before the shares a body depends on are archived, the body is sealed: its full canonical artifact is stored in `canonical_audit_bytes` and served from there instead of being rebuilt, which costs the artifact size back per archived block, about 22 MB at a 20,000-share window and about 111 MB at 100,000 (`audit_body_byte_len` in the table below), TOAST-compressed in the column, or about a sixteenth of it as a zstd envelope with `PRISM_AUDIT_BODY_CODEC=zstd` ([prism-audit-body-compression.md](prism-audit-body-compression.md)) |
+| Imported legacy audits | Digest-checked canonical bytes (bytea), raw or as a zstd envelope of them, plus non-share metadata in PostgreSQL; an inline body survives only on inline-only rows; original backup retained |
 | CTV manifests, transactions, outcomes | Durable PostgreSQL recovery and audit state |
 | CPFP funding reservations and signed child packages | Durable recovery records; retain until reconciled |
 | Pending block candidates and deferred credit | Durable until resolved; retained identity/status afterward |
@@ -99,7 +99,9 @@ request, no contention); budget CPU and the public read deadline for it.
 
 `/public/v1/artifacts/<sha256>` holds a whole window in memory per read,
 whichever shape the row has: an unsealed native block is rebuilt from its share
-range, and a sealed one has its stored canonical bytes digested and parsed.
+range, and a sealed one has its stored canonical bytes digested and parsed,
+after decoding them when they are a zstd envelope, which holds the envelope and
+the decoded body at once, both bounded by the envelope's checked length.
 Since #267's admission half, both run under
 `PRISM_PUBLIC_AUDIT_REBUILD_CONCURRENCY` (default 1), which is independent of
 `PRISM_POSTGRES_READ_CONCURRENCY`: raising the read concurrency admits more

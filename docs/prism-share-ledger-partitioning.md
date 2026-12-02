@@ -49,7 +49,10 @@ D6 discussion).** Before a partition is detached, every audit row whose
 snapshot intersects it is *sealed*: the canonical artifact is rebuilt from
 the still-online shares, its digest checked against the advertised
 `audit_bundle_sha256`, and the bytes stored in `canonical_audit_bytes`,
-exactly as imported legacy audits are stored since #325. Readers prefer
+exactly as imported legacy audits are stored since #325: raw, or with
+`PRISM_AUDIT_BODY_CODEC=zstd` as a zstd envelope that decodes to them (#913,
+[prism-audit-body-compression.md](prism-audit-body-compression.md)). Either
+counts as sealed. Readers prefer
 stored bytes over reconstruction whatever the row's shape, so the artifact
 route, the audit bundle route and the operator tools keep serving the
 block with its advertised digest after its shares are gone. The price is
@@ -284,7 +287,7 @@ the primary, with the frontends running:
 | Command | Effect |
 | --- | --- |
 | `plan --network-difficulty D [--retention-days N] [--window-multiple M] [--check-duplicates]` | every partition with its bounds, row count, age, and each of the five conditions above with its blocker named; nothing is changed |
-| `seal <partition>` | stores canonical bytes for every audit row whose snapshot intersects the partition and has none, verifying each against its advertised digest; records `sealed_at` when none is left |
+| `seal <partition>` | stores canonical bytes for every audit row whose snapshot intersects the partition and has none, verifying each against its advertised digest, raw or, with `PRISM_AUDIT_BODY_CODEC=zstd`, as an envelope decoded again before it is written; records `sealed_at` when none is left |
 | `archive <partition> --dir <root> [--force]` | writes `<root>/qbit_share_ledger/<partition>/<manifest-sha256>/rows.ndjson.gz` and `manifest.json`, records the URI, digests and row count; refused while the share sequence has not passed the partition, since appends could still land in it, and refused out of order, so the chain of manifests stays contiguous, and refused over a predecessor whose archive is not verified, so every link is to a certified manifest; `--force` writes an archive again, clearing its verification and that of every later archive, which must then be written and verified again in order, each over its verified predecessor, and is refused once a later archived partition has left the ledger |
 | `verify <partition> --dir <root>` | re-reads the archive, checks both digests and that the manifest chains, without a gap, to the nearest archived partition, whose own archive has to be verified, and, while the partition is attached, streams the live rows again and compares; records `archive_verified_at` only for that full comparison, and only once the share sequence has passed the partition, so a verify after the detach reports but never counts as the proof the detach required |
 | `detach <partition> --network-difficulty D [--retention-days N] [--window-multiple M] [--check-duplicates]` | requires every plan condition, sealed, archived and verified, and counts the live rows against the archive again; `DETACH PARTITION ... CONCURRENTLY`, or FINALIZE for an attempt interrupted after PostgreSQL marked the partition detach-pending, held to every condition again because the mark does not tell a `share-archive detach` from a statement run by hand; the table stays as a standalone relation |

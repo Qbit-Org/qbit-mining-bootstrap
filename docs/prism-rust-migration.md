@@ -909,7 +909,10 @@ bundle hash, then stores the logical body in PostgreSQL. Original files and
 published hashes are retained. Canonical gzip sidecars are verified against
 their uncompressed hash and stored byte-for-byte in the database. Content-addressed
 HTTP responses preserve these exact bytes. This makes history available on every frontend
-without a shared filesystem.
+without a shared filesystem. With `PRISM_AUDIT_BODY_CODEC=zstd` (#913) the bytes
+are stored as a zstd envelope that decodes to exactly them, checked before the
+write; set it only once every reader runs a release that reads envelopes
+([prism-audit-body-compression.md](prism-audit-body-compression.md)).
 
 `--root` resolves relative body paths and restricts imports to that directory;
 it does **not** rewrite an absolute URI to a different root. Mount old absolute
