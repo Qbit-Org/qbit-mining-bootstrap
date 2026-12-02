@@ -973,7 +973,7 @@ check_pool_fee_config() {
 }
 
 # #894: .env.example set PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL=0
-# up to 3.1.1, so an .env copied from it keeps off the budget 3.1.2 turns on
+# from 3.0.0 to 3.1.1, so an .env copied from it keeps off the budget 3.1.2 turns on
 # by default. 0 stays supported, so this warns and never refuses. The server
 # reads 0, 00 and +0 as zero, and an empty value as its default, 32.
 warn_prism_authorize_budget_disabled() {
@@ -982,7 +982,8 @@ warn_prism_authorize_budget_disabled() {
     return 0
   fi
   if [[ "${PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL:-}" =~ ^[+]?0+$ ]]; then
-    printf 'doctor: warning: PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL=0 turns off the per-session mining.authorize budget (default 32 since 3.1.2; .env.example up to 3.1.1 set 0). Delete the line or set 32, or keep 0 if this is deliberate.\n' >&2
+    printf 'doctor: warning: PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL=%s turns off the per-session mining.authorize budget (default 32 since 3.1.2; .env.example from 3.0.0 to 3.1.1 set 0). Remove it from the env file or the environment, or set 32; keep it if this is deliberate.\n' \
+      "${PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL}" >&2
   fi
 }
 

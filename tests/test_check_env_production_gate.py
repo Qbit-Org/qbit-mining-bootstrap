@@ -19,7 +19,7 @@ FAKE_PUBLIC_VALIDATION = ('if [ "$1" = compose ]; then\n'
                           '  echo "PRISM public database configuration valid; authentication is checked by readiness"\n'
                           'fi\n')
 AUTHORIZE_BUDGET = "PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL"
-AUTHORIZE_BUDGET_WARNING = f"doctor: warning: {AUTHORIZE_BUDGET}=0 turns off"
+AUTHORIZE_BUDGET_WARNING = f"doctor: warning: {AUTHORIZE_BUDGET}="
 
 
 class CheckEnvProductionGateTests(unittest.TestCase):
@@ -1619,7 +1619,7 @@ class CheckEnvProductionGateTests(unittest.TestCase):
             with self.subTest(value=value):
                 result = self.authorize_budget_check(value)
 
-                self.assertIn(AUTHORIZE_BUDGET_WARNING, result.stderr)
+                self.assertIn(f"{AUTHORIZE_BUDGET_WARNING}{value} turns off", result.stderr)
                 self.assertIn("default 32", result.stderr)
                 # The gates passed: only the fake Docker daemon stops it.
                 self.assertIn("docker daemon is not reachable", result.stderr)
@@ -1657,6 +1657,23 @@ class CheckEnvProductionGateTests(unittest.TestCase):
 
                 self.assertEqual(AUTHORIZE_BUDGET_WARNING in result.stderr, warned, result.stderr)
                 self.assertIn("docker daemon is not reachable", result.stderr)
+
+    def test_a_repository_env_copied_from_3_1_1_warns(self) -> None:
+        # The #894 case itself: no DEPLOY_ENV_FILE, and the repository's own
+        # .env, read after .env.example, keeps 3.1.1's 0.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root, script = self.isolated_check_env_root(Path(temp_dir))
+            entrypoint = root / "docker" / "qbit" / "qbit-entrypoint.sh"
+            entrypoint.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT_DIR / "docker" / "qbit" / "qbit-entrypoint.sh", entrypoint)
+            env = self.production_prism_env(root)
+            for value, warned in (("0", True), ("32", False)):
+                with self.subTest(value=value):
+                    (root / ".env").write_text(f"{AUTHORIZE_BUDGET}={value}\n", encoding="utf-8")
+                    result = self.run_check_env(script=script, cwd=root, **env)
+
+                    self.assertEqual(AUTHORIZE_BUDGET_WARNING in result.stderr, warned, result.stderr)
+                    self.assertIn("docker daemon is not reachable", result.stderr)
 
     def test_the_authorize_budget_warning_is_production_prism_only(self) -> None:
         lab = self.run_check_env(MINING_LANES="prism", **{AUTHORIZE_BUDGET: "0"})
