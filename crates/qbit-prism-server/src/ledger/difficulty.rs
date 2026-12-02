@@ -82,6 +82,28 @@ const HINT_MARGIN_DIVISOR: u32 = 10;
 /// PostgreSQL's largest `statement_timeout`, in milliseconds (an `int`).
 const MAX_STATEMENT_TIMEOUT_MS: u64 = i32::MAX as u64;
 
+/// The shortest `idle_in_transaction_session_timeout` a hint's transaction
+/// sets (#930): a bound configured down to a millisecond would otherwise
+/// end a session at one slow but healthy round trip.
+const MIN_HINT_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The `idle_in_transaction_session_timeout` a hint's transaction sets for
+/// itself (#930): the write's `bound`, at least [`MIN_HINT_IDLE_TIMEOUT`],
+/// in whole milliseconds rounded up (so never under the bound), at most
+/// PostgreSQL's largest (an `int`, as for `statement_timeout`), and never 0,
+/// which would disable it.
+fn hint_idle_in_transaction_timeout(bound: Duration) -> Duration {
+    let millis = bound
+        .max(MIN_HINT_IDLE_TIMEOUT)
+        .as_nanos()
+        .div_ceil(1_000_000);
+    Duration::from_millis(
+        u64::try_from(millis)
+            .unwrap_or(u64::MAX)
+            .min(MAX_STATEMENT_TIMEOUT_MS),
+    )
+}
+
 /// One difficulty-hint write's deadline (#872): the writer bounds the write
 /// by it (`timeout_at`), and every statement the write sends before its
 /// `COMMIT` runs under a server-side `statement_timeout` taken from what is
@@ -89,13 +111,18 @@ const MAX_STATEMENT_TIMEOUT_MS: u64 = i32::MAX as u64;
 /// the write. A statement dropped by the writer's bound would otherwise run
 /// on until it ended or reached the connection's own timeout (15 s by
 /// default), holding its connection and its locks. No server-side timer
-/// bounds the `COMMIT` (see [`begin_statement`]). On the writer's clock
-/// (`tokio::time`), the clock its own bound runs on.
+/// bounds the `COMMIT` (see [`begin_statement`]). Between statements, while
+/// the transaction waits for the writer's next one, PostgreSQL ends the
+/// session once one wait outlasts the bound, and at least a second (#930).
+/// On the writer's clock (`tokio::time`), the clock its own bound runs on.
 #[derive(Clone, Copy, Debug)]
 pub struct HintDeadline {
     at: tokio::time::Instant,
     /// A tenth of the bound ([`HINT_MARGIN_DIVISOR`]).
     margin: Duration,
+    /// The transaction's `idle_in_transaction_session_timeout`
+    /// ([`hint_idle_in_transaction_timeout`]).
+    idle: Duration,
 }
 
 /// How a statement sent now in a hint's transaction is bounded.
@@ -123,6 +150,7 @@ impl HintDeadline {
         Self {
             at,
             margin: (at - now) / HINT_MARGIN_DIVISOR,
+            idle: hint_idle_in_transaction_timeout(at - now),
         }
     }
 
@@ -200,9 +228,32 @@ pub fn hint_timed_out(error: &anyhow::Error) -> bool {
 }
 
 /// The statement that opens a hint's transaction, in the one round trip a
-/// `BEGIN` takes, with its first statement timeout and its commit level.
-/// `timeout` comes from [`HintDeadline::statement_timeout`], so it is at
-/// least 1 ms and never reads 0.
+/// `BEGIN` takes, with its first statement timeout, its idle bound and its
+/// commit level. `timeout` comes from [`HintDeadline::statement_timeout`],
+/// so it is at least 1 ms and never reads 0; `idle` from
+/// [`hint_idle_in_transaction_timeout`], at least a second.
+///
+/// `idle_in_transaction_session_timeout = idle` (#930): PostgreSQL ends the
+/// session, rolling the transaction back and releasing its locks, once the
+/// transaction has waited longer than `idle` for the writer's next
+/// statement. Nothing else does when the connection stalls (its frontend's
+/// host lost or paused, a network path dropping packets, a hung process):
+/// the writer's bound drops the write, but its `ROLLBACK` never arrives, and
+/// an evidence hint, whose probes read the share ledger, would hold `ACCESS
+/// SHARE` on `qbit_share_ledger` and every partition, which `share-archive
+/// detach` waits for, until TCP keepalive ended the session, about 2 h 11
+/// min at stock settings, or never for a hung process on a live host. The
+/// server restarts the timer at every reply it sends, so it fires only when
+/// one wait outlasts `idle`; that is at least the write's bound, by when the
+/// writer has given up on the write (`timed_out`), so it never ends a write
+/// that could still succeed. Ended so, the server logs SQLSTATE 25P03, and
+/// the pool's release ping finds the connection closed (SQLx warns,
+/// `error occurred while testing the connection on-release`) and opens
+/// another. It is `LOCAL` for the reason the ops guide rejects a
+/// session-wide one (#482): a share append on the same pool idles between
+/// its statements. A transaction an error aborted has already released its
+/// locks, and its `LOCAL` settings with them, so the timer does not cover
+/// that state, which holds nothing.
 ///
 /// `synchronous_commit = local`: PostgreSQL turns the statement timer off
 /// before it commits, so no `statement_timeout` ends a commit's wait for a
@@ -217,10 +268,11 @@ pub fn hint_timed_out(error: &anyhow::Error) -> bool {
 /// can lose the last hint rows, which only moves a reconnecting miner's
 /// resume difficulty; with the approved asynchronous standby
 /// (`synchronous_standby_names` empty) `local` waits exactly as `on` does.
-fn begin_statement(timeout: Duration) -> String {
+fn begin_statement(timeout: Duration, idle: Duration) -> String {
     format!(
-        "BEGIN; SET LOCAL statement_timeout = {}; SET LOCAL synchronous_commit = local",
-        timeout.as_millis()
+        "BEGIN; SET LOCAL statement_timeout = {}; SET LOCAL idle_in_transaction_session_timeout = {}; SET LOCAL synchronous_commit = local",
+        timeout.as_millis(),
+        idle.as_millis()
     )
 }
 
@@ -302,7 +354,9 @@ impl<'c> HintTransaction<'c> {
     async fn open_hint(connection: &'c mut CustomBegin, deadline: HintDeadline) -> Result<Self> {
         let sent = tokio::time::Instant::now();
         let armed = deadline.statement_timeout(sent).ok_or(HintBoundSpent)?;
-        let tx = connection.custom_begin(begin_statement(armed)).await?;
+        let tx = connection
+            .custom_begin(begin_statement(armed, deadline.idle))
+            .await?;
         Ok(Self {
             tx,
             deadline,
@@ -424,7 +478,12 @@ impl Ledger {
     /// transaction on one connection, every statement of which PostgreSQL
     /// ends by `deadline` (#872), bar the `COMMIT`, which no server-side
     /// timer bounds: it waits for the local WAL flush only (see
-    /// [`begin_statement`]), and the writer's own bound is its outer limit. `share_id` is the accepted share that
+    /// [`begin_statement`]), and the writer's own bound is its outer limit.
+    /// A transaction left waiting for its next statement, the writer's
+    /// connection stalled, PostgreSQL ends with its session once the wait
+    /// outlasts the bound and at least a second (#930, [`begin_statement`]),
+    /// so a stalled hint holds its locks for seconds, not until the session
+    /// ends. `share_id` is the accepted share that
     /// proves `difficulty` (its acceptance time is the evidence, and a share
     /// the ledger does not hold records nothing); `None` lowers a higher
     /// row. The read-back is the retained hint younger than `ttl_seconds`,
@@ -435,8 +494,12 @@ impl Ledger {
     /// left of the deadline less a tenth of the bound (see [`HintDeadline`]):
     /// the first is set in the `BEGIN`'s own round trip, and another only
     /// when a statement sent under the one in force could end later than
-    /// the deadline less half that margin. A statement with less than a millisecond left is not sent
-    /// ([`HintBoundSpent`]); one the server cancelled at its timeout is
+    /// the deadline less half that margin. A statement is not sent
+    /// ([`HintBoundSpent`]) unless it would end under the timeout in force
+    /// by the deadline less half the margin, or a new timeout of at least a
+    /// millisecond is left for it once the margin and that setting's round
+    /// trip (the last one measured) are taken off what is left (for the
+    /// first statement, the margin alone); one the server cancelled at its timeout is
     /// marked so ([`hint_timed_out`]). Either way the transaction rolls
     /// back, and every setting ends with it. `COMMIT` is not sent with less
     /// than the margin and a millisecond left either. The transaction writes

@@ -639,10 +639,10 @@ impl DifficultyHints {
                 // connection; or the server's cancel, which SQLx takes for a
                 // broken connection and closes it (with a warning). A closed
                 // pool closes it at once. Either way the transaction ends on
-                // the server, unless the connection itself has stalled: the
-                // `ROLLBACK` then cannot be sent, and the transaction stays
-                // open with its locks until the session ends, as any
-                // transaction on a stalled connection does. Dropped during
+                // the server. If the connection itself has stalled, the
+                // `ROLLBACK` cannot be sent, and PostgreSQL ends the session
+                // once the transaction has waited the bound, and at least a
+                // second, for its next statement (#930). Dropped during
                 // the `COMMIT`, the write may have
                 // committed: `timed_out`, an unknown outcome, and the next
                 // hint applies on top of either (the ledger keeps the newer

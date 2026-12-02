@@ -3412,8 +3412,11 @@ native mechanisms that stand in for it; the last two record how
   only when a statement sent under the one in force could end later than the
   deadline less half the tenth, to what will be left, less the tenth, once
   that setting's own round trip (the last one measured) is over (at most
-  twice per statement). A statement with less than a millisecond left is not sent,
-  nor a `COMMIT` with less than the tenth and a millisecond left. PostgreSQL turns the
+  twice per statement). A statement is not sent unless it would end under
+  the timeout in force by the deadline less half the tenth, or a new timeout
+  of at least a millisecond is left for it once the tenth and that setting's
+  round trip are taken off what is left (for the first statement, the tenth
+  alone); nor is a `COMMIT` with less than the tenth and a millisecond left. PostgreSQL turns the
   statement timer off before it commits, so the transaction also sets
   `synchronous_commit = local` for itself: a hint's `COMMIT` waits for the
   local WAL flush only, never a standby (see the
@@ -3435,8 +3438,32 @@ native mechanisms that stand in for it; the last two record how
   and the local flush. While database round trips stay within that
   tenth (50 ms at 500 ms), no statement before `COMMIT`
   holds it past the bound; a local flush that stalls holds it, and its
-  connection, until the flush ends, and a connection that stalls mid-transaction holds it until
-  the session ends, as before. Another
+  connection, until the flush ends. A connection that stalls mid-transaction
+  (a lost or paused frontend host, a network path that drops packets, a hung
+  frontend process) no longer holds it until the session ends (#930): the
+  transaction also sets `idle_in_transaction_session_timeout` for itself, to
+  the bound and at least a second (1 s at the default 500 ms), and
+  PostgreSQL ends the session, rolling the hint back and releasing its
+  locks, once the transaction has waited that long for the frontend's next
+  statement. That reaches beyond the hint row: an evidence hint's probes
+  read the share ledger, so its transaction holds `ACCESS SHARE` on
+  `qbit_share_ledger` and every partition, which `share-archive detach`
+  waits for (see
+  [If `share-archive detach` waits](#if-share-archive-detach-waits)). A
+  3.1.2 frontend's hint transaction stays open in that case until TCP
+  keepalive ends the session: about 2 h 11 min at stock settings, or never
+  for a hung process on a host that still answers. The server restarts the
+  timer at every reply it sends, so it never ends a hint its writer still
+  waits for: one wait that long has already outlasted the writer's bound,
+  and the hint is counted `timed_out`. PostgreSQL logs a session ended so as
+  `terminating connection due to idle-in-transaction timeout` (SQLSTATE
+  25P03, in the language of its `lc_messages`), and the frontend logs SQLx's
+  `error occurred while testing the connection on-release` warning as the
+  pool replaces the connection. Like the statement timeout, the setting
+  replaces a lower one of the role or database inside the hint's
+  transaction, and nowhere else. A transaction an error aborted has already
+  released its locks, and its `LOCAL` settings with them, so it is not
+  covered and holds nothing. Another
   frontend's hint for the same worker waits for it under its own bound, and
   the pruner skips locked rows. A hint ended so counts as
   `timed_out` in `qbit_prism_stratum_difficulty_hints_total`, told from an
@@ -3556,8 +3583,8 @@ only documented.
   completion only once the whole batch is in: a cancel after the `BEGIN`
   reply but before the end of the batch retires the connection as well. The
   test proves it by also holding only the batch's closing `ReadyForQuery`.
-- The difficulty-hint write (#872) opens its transaction with
-  `BEGIN; SET LOCAL statement_timeout = N; SET LOCAL synchronous_commit = local`
+- The difficulty-hint write (#872, #930) opens its transaction with
+  `BEGIN; SET LOCAL statement_timeout = N; SET LOCAL idle_in_transaction_session_timeout = Y; SET LOCAL synchronous_commit = local`
   as one simple query, through `connect::CustomBegin`. It borrows the
   connection as the append's guard does and retires it the same way once the
   statement has been handed to SQLx, unless the reply was read whole. A
@@ -3591,7 +3618,12 @@ costs `BEGIN`, `SET LOCAL`, one call and `COMMIT` and a ping since #802
 with the `ORDER_LOCK` hold time unchanged. `idle_in_transaction_session_timeout`
 was rejected too: it reaps an idle leftover only after its timeout, does
 nothing under load, where the leftover is reused within milliseconds, and
-would end legitimate transactions that idle between statements.
+would end legitimate transactions that idle between statements. The
+difficulty hint sets one for its own transaction only (#930), which none of
+these reasons touches: it is `LOCAL`, it bounds a stalled connection rather
+than reaping leftovers, and it is at least the hint's whole bound, which no
+wait between the hint's statements reaches while its writer still waits for
+it.
 
 **Residual.** Partition maintenance (`partitions::ensure_with_metrics`, which
 the share append's missing-partition retry also calls) and the rollup sweep
@@ -4478,6 +4510,94 @@ FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
 WHERE i.inhparent = 'qbit_share_ledger'::regclass
 ORDER BY c.relname;
 ```
+
+### If `share-archive detach` waits
+
+`DETACH PARTITION ... CONCURRENTLY` waits, with no timeout, for every
+transaction that held a lock on `qbit_share_ledger` when it marked the
+partition detach-pending, and `share-archive detach` holds the archive's
+lifecycle lock while it waits, so every other `share-archive` command waits
+behind it. Each node of an HA pair writes its own database: run the queries
+below on the database the command runs against.
+
+A transaction whose frontend has stopped sending (its host lost, paused or
+hung, or a network path dropping packets) stays open on the server until
+PostgreSQL ends its session. With stock settings that takes about 2 h 11 min
+for a host that no longer answers (`tcp_keepalives_idle` 0 is the kernel's
+7200 s, then nine probes 75 s apart), and never happens for a frontend
+process that is hung on a host that still answers.
+
+A 3.1.2 frontend's difficulty hint can be such a holder, in a mixed pair or
+after a rollback. A 3.1.3 frontend's hint transaction holds its locks for
+seconds at most: PostgreSQL ends it once it has waited the hint's bound, and
+at least a second, for its next statement (#930). Other ledger transactions caught the same way, such as a
+share append, still last until their session ends.
+
+```sql
+-- The waiting detach and the sessions it waits for.
+SELECT pid, now() - query_start AS waiting, wait_event_type, wait_event,
+       pg_blocking_pids(pid) AS blocked_by, left(query, 100) AS query
+FROM pg_stat_activity
+WHERE query LIKE 'ALTER TABLE qbit_share_ledger DETACH PARTITION%';
+
+-- Transactions idle far longer than any frontend transaction should be.
+SELECT pid, usename, application_name, client_addr, state,
+       now() - xact_start AS in_transaction, now() - state_change AS idle,
+       backend_xid, left(query, 120) AS last_statement
+FROM pg_stat_activity
+WHERE state IN ('idle in transaction', 'idle in transaction (aborted)')
+  AND now() - state_change > interval '30 seconds'
+ORDER BY xact_start;
+
+-- Which of them lock the share ledger or its partitions.
+SELECT l.pid, c.relname, l.mode
+FROM pg_locks l
+JOIN pg_class c ON c.oid = l.relation
+JOIN pg_stat_activity a ON a.pid = l.pid
+WHERE l.granted AND c.relname LIKE 'qbit_share_ledger%'
+  AND a.state LIKE 'idle in transaction%'
+ORDER BY l.pid, c.relname;
+```
+
+A difficulty hint's `last_statement` is one of its probes
+(`SELECT floor(extract(epoch FROM accepted_at)*1000)::bigint FROM qbit_share_ledger ...`),
+its write guard (`SELECT c.fatal_error,...`), its write
+(`INSERT INTO qbit_worker_difficulty...` or
+`UPDATE qbit_worker_difficulty...`), its read-back
+(`SELECT difficulty::text AS difficulty,...`), or its timeout setting
+(`SELECT set_config('statement_timeout',$1,true)`). A hint never runs
+longer than its bound (500 ms by default), so one idle for 30 s has lost
+its frontend. End it with `SELECT pg_terminate_backend(<pid>);`: that rolls
+back one resume hint, and resume hints never determine credit.
+
+Leave the detach running: it finishes by itself once its last holder is
+gone. If it was interrupted, the partition stays detach-pending, and
+`share-archive detach <partition>` finalizes it.
+
+Any other holder is outside this procedure. In particular, a session whose
+last statement calls `qbit_prism_append_share` holds `ORDER_LOCK`, which
+blocks every share append on that database: identify its frontend from
+`client_addr` and escalate.
+
+Optionally, as an operator action, server-side keepalives for the
+frontends' ledger role make PostgreSQL end the session of a host that stops
+answering within about a minute, for any transaction and either frontend
+version (not for a hung process on a host that still answers):
+
+```sql
+ALTER ROLE <frontend role> SET tcp_keepalives_idle = 30;
+ALTER ROLE <frontend role> SET tcp_keepalives_interval = 10;
+ALTER ROLE <frontend role> SET tcp_keepalives_count = 3;
+```
+
+Read the production settings first: `SHOW tcp_keepalives_idle`,
+`SHOW tcp_keepalives_interval`, `SHOW tcp_keepalives_count` and
+`SHOW tcp_user_timeout` from a frontend's session, the kernel's
+`net.ipv4.tcp_keepalive_*` where PostgreSQL runs, and the idle timeout of
+any proxy between the frontends and PostgreSQL. Shorter values may already
+be in place, and the values above are an example, not a tested setting. They
+apply to sessions opened afterwards: check with the same `SHOW` from a new
+frontend session.
 
 ### What to keep outside PostgreSQL
 
