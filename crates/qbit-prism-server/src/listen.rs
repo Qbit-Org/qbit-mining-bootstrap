@@ -246,6 +246,30 @@ fn accept_error(error: &io::Error) -> (&'static str, AcceptFailure) {
     }
 }
 
+/// What an `accept()` failure a Stratum listener rides out counts as in
+/// `qbit_prism_stratum_accept_failures_total` (#933): what was short, by the
+/// errno [`accept_error`] names (off Linux, by the error kinds std names).
+fn accept_failure_kind(error: &io::Error) -> crate::metrics::AcceptFailureKind {
+    use crate::metrics::AcceptFailureKind as Kind;
+    #[cfg(target_os = "linux")]
+    {
+        match error.raw_os_error() {
+            Some(libc::EMFILE | libc::ENFILE) => Kind::Descriptors,
+            Some(libc::ENOBUFS | libc::ENOMEM) => Kind::KernelMemory,
+            Some(libc::ECONNABORTED | libc::EINTR) => Kind::Aborted,
+            _ => Kind::Other,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match error.kind() {
+            io::ErrorKind::OutOfMemory => Kind::KernelMemory,
+            io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted => Kind::Aborted,
+            _ => Kind::Other,
+        }
+    }
+}
+
 /// A Stratum listener's accepts. An error `accept_error` rides out is
 /// logged and the next accept waits [`ACCEPT_RETRY_PAUSE`], unless it may be
 /// tried at once. At most one line per `ACCEPT_FAILURE_REPORT_INTERVAL`
@@ -253,10 +277,13 @@ fn accept_error(error: &io::Error) -> (&'static str, AcceptFailure) {
 /// a warned run, a line saying it is accepting again; otherwise at the first
 /// accept once the interval has passed. Each line's `failed_accepts` counts
 /// the failures since the previous line, its own included, so the lines add
-/// up to every failure. Only an error that ends the listener is returned.
+/// up to every failure. Every failure ridden out is also counted, by kind,
+/// in `qbit_prism_stratum_accept_failures_total` (#933), when no line reports
+/// it too. Only an error that ends the listener is returned, uncounted.
 #[derive(Debug)]
 pub(crate) struct Acceptor {
     listener: String,
+    metrics: std::sync::Arc<crate::metrics::Metrics>,
     /// The pause after the last failure ridden out: no accept before it.
     resume_at: Option<Instant>,
     /// When the last line about failed accepts was logged.
@@ -275,10 +302,15 @@ struct FailedRun {
 }
 
 impl Acceptor {
-    /// The accepts of the Stratum listener named `listener`, for its log.
-    pub(crate) fn new(listener: impl Into<String>) -> Self {
+    /// The accepts of the Stratum listener named `listener`, for its log,
+    /// counting their failures in `metrics`.
+    pub(crate) fn new(
+        listener: impl Into<String>,
+        metrics: std::sync::Arc<crate::metrics::Metrics>,
+    ) -> Self {
         Self {
             listener: listener.into(),
+            metrics,
             resume_at: None,
             reported_at: None,
             unreported: 0,
@@ -346,6 +378,9 @@ impl Acceptor {
             AcceptFailure::Retry => Duration::ZERO,
             AcceptFailure::Pause => ACCEPT_RETRY_PAUSE,
         };
+        // Every failure, before the log's rate limit decides on a line.
+        self.metrics
+            .record_stratum_accept_failure(accept_failure_kind(&error));
         let now = Instant::now();
         if !pause.is_zero() {
             self.resume_at = Some(now + pause);
@@ -485,7 +520,7 @@ mod tests {
         let listener = bind_listener(("127.0.0.1", 0), 16).await.unwrap();
         let address = listener.local_addr().unwrap();
         let _first = TcpStream::connect(address).await.unwrap();
-        let mut acceptor = Acceptor::new("test");
+        let mut acceptor = Acceptor::new("test", Default::default());
         let failed_at = Instant::now();
         acceptor
             .failed(io::Error::from_raw_os_error(libc::EMFILE))
@@ -520,13 +555,48 @@ mod tests {
     /// withdrawn mid-run starts its next socket with no pause and no run.
     #[test]
     fn a_closed_listener_ends_the_run_of_failures() {
-        let mut acceptor = Acceptor::new("test");
+        let mut acceptor = Acceptor::new("test", Default::default());
         acceptor
             .failed(io::Error::from_raw_os_error(libc::EMFILE))
             .unwrap();
         assert!(acceptor.run.as_ref().is_some_and(|run| run.warned));
         acceptor.closed();
         assert!(acceptor.run.is_none() && acceptor.resume_at.is_none());
+    }
+
+    /// #933: every failure ridden out is counted by kind, not only the ones
+    /// a log line reports (one line within the interval here), and an error
+    /// that ends the listener is not counted.
+    #[test]
+    fn every_failed_accept_is_counted_by_kind_and_a_fatal_one_is_not() {
+        let metrics = std::sync::Arc::new(crate::metrics::Metrics::default());
+        let mut acceptor = Acceptor::new("test", metrics.clone());
+        let fail =
+            |acceptor: &mut Acceptor, errno| acceptor.failed(io::Error::from_raw_os_error(errno));
+        for _ in 0..5 {
+            fail(&mut acceptor, libc::EMFILE).unwrap();
+        }
+        assert_eq!(acceptor.unreported, 4, "a second line within the interval");
+        for errno in [libc::ENOBUFS, libc::ECONNABORTED, libc::EXDEV] {
+            fail(&mut acceptor, errno).unwrap();
+        }
+        acceptor
+            .failed(io::Error::other("not an OS error"))
+            .unwrap();
+        fail(&mut acceptor, libc::EBADF).unwrap_err();
+        let body = metrics.render();
+        let counted = |kind: &str| -> f64 {
+            let key = format!("qbit_prism_stratum_accept_failures_total{{kind=\"{kind}\"}} ");
+            body.lines()
+                .find_map(|line| line.strip_prefix(&key))
+                .unwrap_or_else(|| panic!("no {key}sample"))
+                .parse()
+                .unwrap()
+        };
+        assert_eq!(
+            ["descriptors", "kernel_memory", "aborted", "other"].map(counted),
+            [5., 1., 1., 2.]
+        );
     }
 
     #[tokio::test]

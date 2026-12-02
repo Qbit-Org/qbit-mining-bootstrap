@@ -109,6 +109,21 @@ labels!(ConnectionRefusalReason {
     MalformedFrameBudget => "malformed_frame_budget", UnknownJobBudget => "unknown_job_budget",
     AuthorizeBudget => "authorize_budget", PayoutValidationBusy => "payout_validation_busy"
 });
+// #933: a Stratum listener's `accept()` failure it rode out, by what was
+// short: descriptors (`EMFILE`, `ENFILE`), kernel memory (`ENOBUFS`,
+// `ENOMEM`), a connection the kernel had already dequeued or a signal
+// (`ECONNABORTED`, `EINTR`), or anything else. Never a listener or a peer.
+labels!(AcceptFailureKind {
+    Descriptors => "descriptors", KernelMemory => "kernel_memory", Aborted => "aborted",
+    Other => "other"
+});
+// #933: a `mining.authorize` whose payout address validation did not
+// complete: the node call failed, the node's answer was unusable, or the
+// session's deadline passed first. Never a username or an address.
+labels!(AuthorizeFailureReason {
+    NodeUnavailable => "node_unavailable", NodeAnswerInvalid => "node_answer_invalid",
+    SessionDeadline => "session_deadline"
+});
 // #856: what became of a vardiff resume hint a Stratum session handed to its
 // listener's difficulty-hint writer.
 labels!(DifficultyHintOutcome {

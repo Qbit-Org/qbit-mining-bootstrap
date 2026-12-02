@@ -1637,6 +1637,11 @@ async fn request<B: MiningBackend>(
                 )
                 .await
                 .map_err(|waiting_on| {
+                    // Counted here only: a validation the backend ended
+                    // itself is counted where it ended (#933).
+                    metrics.record_stratum_authorize_failure(
+                        crate::metrics::AuthorizeFailureReason::SessionDeadline,
+                    );
                     StratumError::timed_out("payout address validation timed out", waiting_on)
                 })??;
                 let same_username = session
@@ -2264,7 +2269,7 @@ pub async fn run_listener<B: MiningBackend>(
     metrics.set_stratum_connection_limit(config.connection_limit.capacity());
     metrics.revision_work_sessions_tracked();
     let mut connections = JoinSet::new();
-    let mut acceptor = crate::listen::Acceptor::new(config.listener_name.clone());
+    let mut acceptor = crate::listen::Acceptor::new(config.listener_name.clone(), metrics.clone());
     let hints = DifficultyHints::new();
     let sessions = Sessions {
         config: config.clone(),
@@ -2361,7 +2366,7 @@ async fn gated_listener<B: MiningBackend>(
     metrics.publish_stratum_listener_accepting(&config.listener_name, false);
     let mut connections = JoinSet::new();
     // Kept across gate cycles, so its warnings stay rate-limited.
-    let mut acceptor = crate::listen::Acceptor::new(config.listener_name.clone());
+    let mut acceptor = crate::listen::Acceptor::new(config.listener_name.clone(), metrics.clone());
     // The sessions' stop signal, raised on shutdown and on a withdrawal that
     // closes them. A session reads it between requests, so it finishes the
     // one in hand before it closes.

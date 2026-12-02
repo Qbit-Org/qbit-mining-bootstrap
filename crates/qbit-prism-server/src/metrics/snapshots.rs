@@ -12,6 +12,9 @@ pub struct ProcessMetrics {
     /// `None` when the descriptor directory could not be read, which leaves
     /// the resident set published and the descriptor gauge unknown.
     pub open_fds: Option<u64>,
+    /// The soft descriptor limit (#933), `None` when procfs did not give it
+    /// as a number, which leaves the gauge unknown.
+    pub max_fds: Option<u64>,
 }
 #[derive(Default)]
 pub struct DatabaseMetrics {
@@ -207,6 +210,11 @@ impl Collection<'_> {
                         vec![],
                         snapshot.open_fds.map_or(-1., |fds| fds as f64),
                     );
+                    registry.set(
+                        Family::MaxFds,
+                        vec![],
+                        snapshot.max_fds.map_or(-1., |fds| fds as f64),
+                    );
                 }
             },
         );
@@ -302,7 +310,7 @@ pub(super) fn invalidate(registry: &mut Registry, collector: Collector) {
             Family::CandidateLandingFailedAge,
             Family::PartitionLead,
         ],
-        Collector::Process => &[Family::Rss, Family::OpenFds],
+        Collector::Process => &[Family::Rss, Family::OpenFds, Family::MaxFds],
     };
     for family in families {
         registry.set(*family, vec![], -1.);
@@ -366,6 +374,7 @@ mod tests {
         metrics.publish_process(Some(ProcessMetrics {
             resident_bytes: 0,
             open_fds: Some(0),
+            max_fds: Some(1024),
         }));
         let at = Instant::now() - COLLECTOR_STALE_AFTER - Duration::from_secs(1);
         metrics

@@ -1,6 +1,8 @@
 //! These use the existing protocol fixture and real TCP response writes.
 use super::*;
-use qbit_prism_server::metrics::{ConnectionRefusalReason, Metrics, RejectReason, StaleJobCause};
+use qbit_prism_server::metrics::{
+    AuthorizeFailureReason, ConnectionRefusalReason, Metrics, RejectReason, StaleJobCause,
+};
 use std::collections::BTreeSet;
 
 #[derive(Default)]
@@ -626,6 +628,66 @@ async fn username_limit_refusal_counts_once_while_reauthorization_and_success_do
         &metrics.render(),
         &["miner.one", "miner.two", "127.0.0.1", &address.to_string()],
     );
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+}
+
+/// #933: an authorization the backend has not answered by the session's
+/// deadline counts once under `session_deadline` and is answered exactly as
+/// before #933; a refusal the backend answers itself in time is not counted
+/// here, where the session's deadline passes.
+#[tokio::test]
+async fn a_session_deadline_during_authorize_counts_session_deadline_only() {
+    let metrics = Arc::new(Metrics::default());
+    let (address, backend, _refresh, shutdown, task) = start_with_metrics(
+        StratumConfig {
+            initial_job_timeout_seconds: 0.2,
+            ..Default::default()
+        },
+        metrics.clone(),
+    )
+    .await;
+    let failures = || {
+        AuthorizeFailureReason::ALL
+            .iter()
+            .map(|reason| {
+                sample(
+                    &metrics,
+                    &format!(
+                        "qbit_prism_stratum_authorize_failures_total{{reason=\"{}\"}}",
+                        reason.as_str()
+                    ),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    // A session with a job outlives a deadline that passes without one.
+    let mut client = Client::connect(address).await;
+    client.login("miner.one").await;
+    assert_eq!(failures(), [0., 0., 0.]);
+    let gate = Arc::new(Gate::default());
+    *backend.authorize_gate.lock().unwrap() = Some(gate.clone());
+    client
+        .send(json!({"id":3,"method":"mining.authorize","params":["miner.slow","x"]}))
+        .await;
+    assert_eq!(
+        client.response(3).await,
+        json!({"id":3,"result":null,"error":[
+            20,
+            "payout address validation timed out",
+            {"reason_id":"backend-rpc-unavailable"}
+        ]})
+    );
+    assert_eq!(failures(), [0., 0., 1.]);
+    client
+        .send(json!({"id":4,"method":"mining.authorize","params":["rig","x"]}))
+        .await;
+    assert_eq!(
+        client.response(4).await["error"],
+        json!([20, "invalid payout", {"reason_id":"unauthorized-worker"}])
+    );
+    assert_eq!(failures(), [0., 0., 1.]);
+    assert_eq!(refusals(&metrics), [0., 0., 0., 0., 0., 0., 0.]);
     shutdown.send(true).unwrap();
     task.await.unwrap();
 }

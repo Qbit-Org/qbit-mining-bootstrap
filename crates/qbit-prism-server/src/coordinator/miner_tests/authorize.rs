@@ -1,9 +1,13 @@
 //! #823: authorization costs one node validation per payout address, however
 //! many worker suffixes or concurrent sessions name it, and never more than
 //! the frontend's validation slots at once; a session waits for them within
-//! one bound. #933: a session refused by that bound is counted and logged.
+//! one bound. #933: a session refused by that bound is counted and logged,
+//! and so is one whose validation the node could not complete.
 use super::*;
-use crate::metrics::ConnectionRefusalReason;
+use crate::metrics::{
+    AuthorizeFailureReason, ConnectionRefusalReason, AUTHORIZE_FAILURE_LINE,
+    AUTHORIZE_FAILURE_REPORT_INTERVAL,
+};
 use payout_identity::{
     BusyFlush, BusyLine, BusyReport, BUSY_LINE, BUSY_REPORT_INTERVAL, MAX_CONCURRENT_VALIDATIONS,
 };
@@ -533,4 +537,183 @@ fn the_busy_report_logs_at_most_once_per_interval_and_drops_no_refusal() {
     assert_eq!(report.refused(at(30_001)), BusyLine::Pending);
     assert_eq!(report.flush(at(30_001)), BusyFlush::Until(at(40_000)));
     assert_eq!(report.flush(at(40_000)), BusyFlush::Line(1));
+}
+
+/// `qbit_prism_stratum_authorize_failures_total`, every reason in
+/// `AuthorizeFailureReason::ALL`'s order, as rendered.
+fn authorize_failures(f: &Fixture) -> Vec<f64> {
+    let body = f.coordinator.metrics.render();
+    AuthorizeFailureReason::ALL
+        .iter()
+        .map(|reason| {
+            let key = format!(
+                "qbit_prism_stratum_authorize_failures_total{{reason=\"{}\"}} ",
+                reason.as_str()
+            );
+            body.lines()
+                .find_map(|line| line.strip_prefix(&key))
+                .unwrap_or_else(|| panic!("no {key}sample"))
+                .trim()
+                .parse()
+                .unwrap()
+        })
+        .collect()
+}
+
+/// The answer a session writes for `error`, as `[code, message, reason_id]`.
+fn answered(error: StratumError) -> Value {
+    error.response(json!(7))["error"].clone()
+}
+
+/// #933: a `validateaddress` call that fails, with an error reply or with no
+/// reply before the client's timeout, counts once under `node_unavailable`
+/// and is answered exactly as before #933; it is neither a busy refusal nor
+/// remembered, so the next attempt asks the node again.
+#[tokio::test]
+async fn a_node_that_cannot_validate_is_counted_once_and_answered_as_before() {
+    let f = Fixture::new(Duration::from_secs(10)).await;
+    assert_eq!(authorize_failures(&f), [0., 0., 0.]);
+    let unavailable = json!([
+        20,
+        "payout address validation unavailable",
+        {"reason_id":"backend-rpc-unavailable"}
+    ]);
+    f.node.lock().unwrap().fail = Some("validateaddress".into());
+    let error = f.coordinator.authorize("qbdown.rig").await.unwrap_err();
+    assert_eq!(answered(error), unavailable);
+    assert_eq!(authorize_failures(&f), [1., 0., 0.]);
+    assert_eq!(validations(&f), 1);
+
+    // No reply: the gate holds the node's answer past the client's 5 s.
+    f.node.lock().unwrap().fail = None;
+    let gate = Arc::new(Gate::default());
+    f.node.lock().unwrap().gate = Some(("validateaddress".into(), gate.clone()));
+    tokio::time::pause();
+    let error = f.coordinator.authorize("qbdown.rig").await.unwrap_err();
+    tokio::time::resume();
+    assert_eq!(answered(error), unavailable);
+    assert_eq!(authorize_failures(&f), [2., 0., 0.]);
+    assert_eq!(validations(&f), 2);
+    assert_eq!(refusals(&f), only_busy(0.));
+    // Its slot was returned with the failure.
+    assert_eq!(
+        f.coordinator.identities.free_slots(),
+        MAX_CONCURRENT_VALIDATIONS
+    );
+}
+
+/// #933: a node answer the frontend cannot use counts once under
+/// `node_answer_invalid`, never `node_unavailable`, and is answered exactly
+/// as before #933, the fallback's validation included: a refused address
+/// whose fallback's answer is unusable counts once.
+#[tokio::test]
+async fn an_unusable_node_answer_is_counted_as_node_answer_invalid() {
+    let f = Fixture::build(
+        Duration::from_secs(10),
+        |config| config.username_fallback = Some("qbfallback".into()),
+        None,
+    )
+    .await;
+    let answer = |message: &str| json!([20, message, {"reason_id":"backend-rpc-unavailable"}]);
+    for (count, validation, message) in [
+        (1., json!({}), "invalid address validation response"),
+        (
+            2.,
+            json!({"isvalid":true}),
+            "address validation has no payout script",
+        ),
+        (
+            3.,
+            json!({"isvalid":true,"scriptPubKey":"zz"}),
+            "address validation has an invalid payout script",
+        ),
+        (
+            4.,
+            json!({"isvalid":true,"scriptPubKey":"6a"}),
+            "address validation has an unrecognized payout script",
+        ),
+    ] {
+        f.node.lock().unwrap().validation = Some(validation);
+        let error = f.coordinator.authorize("qbodd.rig").await.unwrap_err();
+        assert_eq!(answered(error), answer(message));
+        assert_eq!(authorize_failures(&f), [0., count, 0.]);
+    }
+    f.node.lock().unwrap().refused = vec!["qbrefused".into()];
+    let error = f.coordinator.authorize("qbrefused.rig").await.unwrap_err();
+    assert_eq!(
+        answered(error),
+        answer("address validation has an unrecognized payout script")
+    );
+    assert_eq!(authorize_failures(&f), [0., 5., 0.]);
+    assert_eq!(validations(&f), 6, "the refused address, then its fallback");
+    assert_eq!(refusals(&f), only_busy(0.));
+}
+
+/// The failed-authorization lines reported, in order: each line's `failed`,
+/// `node_unavailable`, `node_answer_invalid` and `session_deadline` fields.
+fn failure_lines(log: &SharedLog) -> Vec<[u64; 4]> {
+    log.text()
+        .lines()
+        .filter(|line| line.contains(AUTHORIZE_FAILURE_LINE))
+        .map(|line| {
+            assert!(line.contains(" WARN "), "{line}");
+            [
+                "failed",
+                "node_unavailable",
+                "node_answer_invalid",
+                "session_deadline",
+            ]
+            .map(|name| {
+                line.split_whitespace()
+                    .find_map(|field| field.strip_prefix(&format!("{name}=")))
+                    .unwrap_or_else(|| panic!("no {name}: {line}"))
+                    .parse()
+                    .unwrap()
+            })
+        })
+        .collect()
+}
+
+/// #933: with the node down every authorization fails, so the WARN reports
+/// them at most once per interval: a line at the first, then the rest, by
+/// reason, once the interval has passed with no later failure needed. The
+/// lines add up to the counter and name no username or address.
+#[tokio::test]
+async fn failed_authorizations_in_a_burst_log_a_bounded_number_of_lines_that_add_up() {
+    assert_eq!(AUTHORIZE_FAILURE_REPORT_INTERVAL, Duration::from_secs(10));
+    let f = Fixture::new(Duration::from_secs(10)).await;
+    let log = SharedLog::default();
+    let dispatch = log.dispatch();
+    let fail = |index: usize| {
+        let coordinator = f.coordinator.clone();
+        tokio::spawn(
+            async move { coordinator.authorize(&format!("qbburst{index}.rig")).await }
+                .with_subscriber(dispatch.clone()),
+        )
+    };
+    f.node.lock().unwrap().fail = Some("validateaddress".into());
+    for index in 0..20 {
+        fail(index).await.unwrap().unwrap_err();
+    }
+    f.node.lock().unwrap().fail = None;
+    f.node.lock().unwrap().validation = Some(json!({"isvalid":true}));
+    for index in 20..25 {
+        fail(index).await.unwrap().unwrap_err();
+    }
+    assert_eq!(authorize_failures(&f), [20., 5., 0.]);
+    assert_eq!(
+        failure_lines(&log),
+        [[1, 1, 0, 0]],
+        "the first is logged at once"
+    );
+
+    // Nothing else happens; the interval passes.
+    tokio::time::pause();
+    tokio::time::sleep(AUTHORIZE_FAILURE_REPORT_INTERVAL).await;
+    tokio::time::resume();
+    assert_eq!(failure_lines(&log), [[1, 1, 0, 0], [24, 19, 5, 0]]);
+    assert!(
+        !log.text().contains("qbburst"),
+        "a failed-authorization line named a payout address"
+    );
 }

@@ -89,6 +89,7 @@ families! {
     CollectorAge: Gauge, "collector_age_seconds", "Monotonic age of the last successful collector observation, or -1 before success.";
     Rss: Gauge, "process_resident_memory_bytes", "Process resident memory bytes from procfs, or -1 when unknown.";
     OpenFds: Gauge, "process_open_fds", "Process open file descriptors counted in procfs, the collector's own read included, or -1 when unknown.";
+    MaxFds: Gauge, "process_max_fds", "Process soft limit on open file descriptors (RLIMIT_NOFILE) read from procfs, or -1 when unknown.";
     RuntimeLag: Gauge, "runtime_lag_seconds", "Latest observed runtime sampler wake lateness, or -1 before the first observation.";
     PollLag: Gauge, "runtime_poll_lag_seconds", "Maximum active poll duration or completed poll duration retained for 60 to 61 seconds, by task.";
     ProgressAge: Gauge, "runtime_progress_age_seconds", "Oldest active operation time since progress; zero when idle.";
@@ -98,6 +99,8 @@ families! {
     SnapshotAge: Gauge, "metrics_snapshot_age_seconds", "Monotonic age of the metrics snapshot, or -1 before the first publication.";
     LateConfirmed: Counter, "late_confirmed_shares_total", "Shares accepted after the share commit deadline once their in-flight ledger commit was confirmed.";
     ConnectionRefusals: Counter, "stratum_connection_refusals_total", "Stratum connections or authorizations refused by an admission limit or bound, or sessions disconnected by a per-session budget, by closed reason.";
+    AcceptFailures: Counter, "stratum_accept_failures_total", "Failed accept() calls the Stratum listeners rode out (#933), by what was short; an error that stops a listener is not counted.";
+    AuthorizeFailures: Counter, "stratum_authorize_failures_total", "mining.authorize requests answered backend-rpc-unavailable because their payout address validation did not complete (#933), by reason.";
     ConnectionLimit: Gauge, "stratum_connection_limit", "Configured global Stratum connection limit, not currently available permits; -1 before a listener starts.";
     StaleJobRejections: Counter, "stale_job_rejections_total", "Stale-job share rejections by the internal decision that refused them.";
     CandidatesOrphaned: Counter, "block_candidates_orphaned_total", "Offered block candidates this instance settled as proven orphans since process start.";
@@ -233,6 +236,7 @@ impl Family {
                 | Self::PartitionLead
                 | Self::Rss
                 | Self::OpenFds
+                | Self::MaxFds
                 | Self::CollectorAvailable
                 | Self::CollectorSuccess
                 | Self::CollectorAge

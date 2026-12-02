@@ -10,6 +10,7 @@ pub mod runtime;
 mod snapshots;
 
 pub(crate) use events::time_pool_acquire;
+pub use events::{AUTHORIZE_FAILURE_LINE, AUTHORIZE_FAILURE_REPORT_INTERVAL};
 pub use labels::*;
 pub use registry::{descriptors, Descriptor, Kind, BUCKETS};
 use registry::{Family, Registry};
@@ -80,6 +81,9 @@ pub struct Metrics {
     /// Payout-revision listeners whose LISTEN holds (#816), updated under
     /// `inner`'s lock.
     revision_listeners: std::sync::atomic::AtomicUsize,
+    /// The log's account of failed authorizations (#933), shared with the
+    /// task that flushes it.
+    authorize_failures: Arc<Mutex<events::AuthorizeFailureReport>>,
 }
 
 type AcceptedShares = Box<dyn Fn() -> u64 + Send + Sync>;
@@ -143,6 +147,7 @@ impl Metrics {
             Family::PartitionLead,
             Family::Rss,
             Family::OpenFds,
+            Family::MaxFds,
             Family::ConnectionLimit,
             Family::CarryForwardDebt,
             Family::NodePeers,
@@ -184,6 +189,17 @@ impl Metrics {
         for reason in ConnectionRefusalReason::ALL {
             registry.register(
                 Family::ConnectionRefusals,
+                label("reason", reason.as_str()),
+                0.,
+            );
+        }
+        // #933: every kind and reason from zero, as the refusals are.
+        for kind in AcceptFailureKind::ALL {
+            registry.register(Family::AcceptFailures, label("kind", kind.as_str()), 0.);
+        }
+        for reason in AuthorizeFailureReason::ALL {
+            registry.register(
+                Family::AuthorizeFailures,
                 label("reason", reason.as_str()),
                 0.,
             );
@@ -312,6 +328,7 @@ impl Metrics {
             landing_acks: landing_acks::LandingAcks::default(),
             accepted_shares: std::sync::OnceLock::new(),
             revision_listeners: std::sync::atomic::AtomicUsize::new(0),
+            authorize_failures: Arc::default(),
         }
     }
     /// Render `qbit_prism_accepted_shares_total` from `read` at every scrape

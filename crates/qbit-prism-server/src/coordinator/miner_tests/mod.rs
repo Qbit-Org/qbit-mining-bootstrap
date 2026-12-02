@@ -397,6 +397,9 @@ pub(crate) struct Node {
     pub gate: Option<(String, Arc<Gate>)>,
     /// Addresses `validateaddress` answers `isvalid: false` for.
     pub refused: Vec<String>,
+    /// What `validateaddress` answers for every other address, in place of
+    /// a valid P2MR program (#933: an unusable answer).
+    pub validation: Option<Value>,
 }
 
 async fn reply(State(node): State<Arc<StdMutex<Node>>>, Json(request): Json<Value>) -> Json<Value> {
@@ -432,6 +435,8 @@ async fn reply(State(node): State<Arc<StdMutex<Node>>>, Json(request): Json<Valu
                 let address = request["params"][0].as_str().unwrap();
                 if node.refused.iter().any(|refused| refused == address) {
                     json!({"isvalid":false})
+                } else if let Some(validation) = &node.validation {
+                    validation.clone()
                 } else {
                     json!({"isvalid":true,"scriptPubKey":format!("5220{}", hash(0xcd))})
                 }
@@ -509,6 +514,7 @@ impl Fixture {
             fail: None,
             gate: None,
             refused: vec![],
+            validation: None,
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
