@@ -526,6 +526,16 @@ pub fn standby_backlog(standbys: &[StandbyPosition]) -> std::result::Result<u64,
     Ok(u64::try_from(behind).unwrap_or(0))
 }
 
+/// A `pg_stat_replication` row as [`wal_backlog`] reads it: the name, the
+/// state, and the bytes behind at replay, flush and write.
+type StandbyRow = (
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+);
+
 /// Whether an error means this role may not read something, which leaves the
 /// backlog unknown, as opposed to anything else, such as a lost connection,
 /// which ends the run.
@@ -540,13 +550,7 @@ fn privilege_refusal(error: &sqlx::Error) -> bool {
 /// backend was terminated or the primary restarted, must end the run.
 pub async fn wal_backlog(connection: &mut PgConnection) -> Result<WalBacklog> {
     let reading = async {
-        let standbys: Vec<(
-            String,
-            Option<String>,
-            Option<i64>,
-            Option<i64>,
-            Option<i64>,
-        )> = sqlx::query_as(
+        let standbys: Vec<StandbyRow> = sqlx::query_as(
             "SELECT COALESCE(application_name,''),state,\
                  pg_wal_lsn_diff(pg_current_wal_lsn(),replay_lsn)::bigint,\
                  pg_wal_lsn_diff(pg_current_wal_lsn(),flush_lsn)::bigint,\
@@ -1175,7 +1179,7 @@ pub async fn plan(ledger: &Ledger, to: AuditBodyCodec) -> Result<Value> {
         "status": status,
         "new_value_bytes_upper_bound": new_bytes_upper_bound,
         "new_space": match to {
-            AuditBodyCodec::Zstd => "at most new_value_bytes_upper_bound per physical copy and typically a fifteenth of it (audit-bodies benchmark projects it); the old values' space becomes reusable after VACUUM",
+            AuditBodyCodec::Zstd => "at most new_value_bytes_upper_bound per physical copy, about a sixteenth of it on synthetic bodies (audit-bodies benchmark projects it for this corpus); the old values' space becomes reusable after VACUUM",
             AuditBodyCodec::Raw => "PostgreSQL compresses the raw values as it writes them, so expect about the stored size they had before compress, per physical copy (twice on a volume holding a primary and its replica), never more than new_value_bytes_upper_bound; the envelopes' space becomes reusable after VACUUM, which is too small to absorb it",
         },
     }))

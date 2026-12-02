@@ -124,7 +124,7 @@ a body apart, with one random 64-hex hash per share in both. gzip's 32 KiB
 window and zstd's default window of a few MiB see each hash twice; a window
 that spans the body sees the second copy as a back reference.
 
-Measured on production-shaped native bodies built by the repository's own
+Measured on synthetic native bodies built by the repository's own
 audit builder (a few dozen miners, one random hash per share, vardiff
 difficulties, per-job ids and timestamps), on one core of a development host.
 On these bodies gzip -9 is 1.6 to 1.8 times smaller than PostgreSQL's LZ4; on
