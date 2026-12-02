@@ -902,19 +902,34 @@ async fn stalled(db: &Database) -> Result<i32> {
     Ok(pids[0])
 }
 
-/// Every relation backend `pid` holds a granted lock on, with the mode.
-async fn locked_relations(db: &Database, pid: i32) -> Result<Vec<(String, String)>> {
-    Ok(sqlx::query_as(
-        "SELECT c.relname::text,l.mode FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE l.pid=$1 AND l.granted ORDER BY 1,2",
-    )
-    .bind(pid)
-    .fetch_all(&db.admin)
-    .await?)
+/// Stalled backend `pid` as the share-archive runbook reads it, in one
+/// query: its last statement, each relation lock it holds as `<relation>
+/// <mode>` (an empty name where `pg_class` names none), and how many
+/// advisory locks it holds.
+struct StalledState {
+    last: String,
+    locks: Vec<String>,
+    advisory: i64,
 }
 
-/// What the share-archive runbook (docs/prism-ledger-ops.md, "If
-/// `share-archive detach` waits") tells a stalled hint by: every relation it
-/// locks has a name starting with one of these.
+async fn stalled_state(db: &Database, pid: i32) -> Result<StalledState> {
+    let (last, locks, advisory) = sqlx::query_as(
+        "SELECT a.query,array(SELECT coalesce(c.relname::text,'')||' '||l.mode FROM pg_locks l LEFT JOIN pg_class c ON c.oid=l.relation WHERE l.pid=a.pid AND l.granted AND l.locktype='relation' ORDER BY 1),(SELECT count(*) FROM pg_locks l WHERE l.pid=a.pid AND l.locktype='advisory') FROM pg_stat_activity a WHERE a.pid=$1",
+    )
+    .bind(pid)
+    .fetch_optional(&db.admin)
+    .await?
+    .context("the stalled hint's session ended before it was read")?;
+    Ok(StalledState {
+        last,
+        locks,
+        advisory,
+    })
+}
+
+/// The share-archive runbook (docs/prism-ledger-ops.md, "If
+/// `share-archive detach` waits") tells a stalled hint by every relation it
+/// locks having a name that starts with one of these, ...
 const HINT_RELATIONS: [&str; 5] = [
     "qbit_share_ledger",
     "qbit_prism_share_partitions",
@@ -923,16 +938,79 @@ const HINT_RELATIONS: [&str; 5] = [
     "qbit_worker_difficulty",
 ];
 
-fn only_hint_relations(locked: &[(String, String)]) -> Result<()> {
-    let other: Vec<_> = locked
+/// ... by its last statement starting with one of these, which only a hint
+/// runs (not the write guard or the `set_config` re-arm, which other ledger
+/// transactions run too), ...
+const HINT_LAST_STATEMENTS: [&str; 4] = [
+    "SELECT floor(extract(epoch FROM accepted_at)*1000)::bigint FROM qbit_share_ledger",
+    "INSERT INTO qbit_worker_difficulty",
+    "UPDATE qbit_worker_difficulty",
+    "SELECT difficulty::text AS difficulty,",
+];
+
+/// ... and by its holding no advisory lock, as settlement, landing and the
+/// share append hold `ORDER_LOCK` and `SETTLEMENT_LOCK`. Whether a stalled
+/// hint's `state` meets these three; that the detach waits for it, the
+/// runbook's other condition, the detach test checks itself. The rules are
+/// restated here, not the runbook's queries run, which list only sessions
+/// idle for 30 s.
+fn the_runbook_tells_a_hint(state: &StalledState) -> Result<()> {
+    let other: Vec<_> = state
+        .locks
         .iter()
-        .filter(|(relation, _)| !HINT_RELATIONS.iter().any(|name| relation.starts_with(name)))
+        .filter(|lock| {
+            let relation = lock.split(' ').next().unwrap_or_default();
+            !HINT_RELATIONS.iter().any(|name| relation.starts_with(name))
+        })
         .collect();
     ensure!(
         other.is_empty(),
         "the runbook would not tell this hint by its locks: {other:?}"
     );
+    ensure!(
+        HINT_LAST_STATEMENTS
+            .iter()
+            .any(|statement| state.last.starts_with(statement)),
+        "the runbook would not tell this hint by its last statement: {}",
+        state.last
+    );
+    ensure!(
+        state.advisory == 0,
+        "the stalled hint holds {} advisory locks",
+        state.advisory
+    );
     Ok(())
+}
+
+// The runbook's hint-only statements are this module's: every statement a
+// hint can stall after, bar the write guard and the re-arm (which other
+// ledger transactions run too and the runbook escalates), starts with one of
+// them, so a change to a hint statement that would leave the runbook stale
+// fails here.
+#[test]
+fn the_runbook_tells_a_hint_by_statements_only_a_hint_runs() {
+    for sql in [
+        ACCEPTED_AT_RECENT_SQL,
+        ACCEPTED_AT_SQL,
+        RECORD_SQL,
+        LOWER_SQL,
+        READ_SQL,
+    ] {
+        assert!(
+            HINT_LAST_STATEMENTS
+                .iter()
+                .any(|statement| sql.starts_with(statement)),
+            "{sql}"
+        );
+    }
+    for shared in [GUARD_SQL.as_str(), REARM_SQL] {
+        assert!(
+            !HINT_LAST_STATEMENTS
+                .iter()
+                .any(|statement| shared.starts_with(statement)),
+            "{shared}"
+        );
+    }
 }
 
 // #930: a hint whose writer stops sending mid-transaction holds what its
@@ -967,14 +1045,15 @@ async fn postgres_a_stalled_hint_transaction_is_ended_by_the_server_and_lets_a_d
             let idle_since = Instant::now();
             ensure!(found.is_none(), "{found:?}");
             let pid = stalled(db).await?;
-            let locked = locked_relations(db, pid).await?;
+            let state = stalled_state(db, pid).await?;
             for relation in ["qbit_share_ledger", partition] {
                 ensure!(
-                    locked.contains(&(relation.to_owned(), "AccessShareLock".to_owned())),
-                    "no ACCESS SHARE on {relation}: {locked:?}"
+                    state.locks.contains(&format!("{relation} AccessShareLock")),
+                    "no ACCESS SHARE on {relation}: {:?}",
+                    state.locks
                 );
             }
-            only_hint_relations(&locked)?;
+            the_runbook_tells_a_hint(&state)?;
             let ddl = format!("ALTER TABLE {schema}.qbit_share_ledger DETACH PARTITION {schema}.{partition} CONCURRENTLY");
             let detach = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
                 let admin = db.admin.clone();
@@ -1046,7 +1125,7 @@ async fn postgres_a_stalled_hint_releases_its_row_to_the_next_hint() -> Result<(
             .await?;
             let idle_since = Instant::now();
             let pid = stalled(db).await?;
-            only_hint_relations(&locked_relations(db, pid).await?)?;
+            the_runbook_tells_a_hint(&stalled_state(db, pid).await?)?;
             let next = db
                 .ledger
                 .write_worker_difficulty_hint(

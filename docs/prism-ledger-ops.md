@@ -4543,59 +4543,98 @@ default 500 ms bound), for its next statement: PostgreSQL then ends it
 (#930). Other ledger transactions caught the same way, such as a share
 append, still last until their session ends.
 
+Run the queries as a role with `pg_read_all_stats` (or a superuser): for
+another role's sessions PostgreSQL hides the state, the times and the
+statement, so these queries leave them out, and an empty result proves
+nothing. Ending a session also needs `pg_signal_backend` or the same role.
+Without them, escalate.
+
 ```sql
--- The waiting detach and the sessions it waits for.
+-- The waiting detach and the transactions it waits for now.
 SELECT pid, now() - query_start AS waiting, wait_event_type, wait_event,
        pg_blocking_pids(pid) AS blocked_by, left(query, 100) AS query
 FROM pg_stat_activity
-WHERE query LIKE 'ALTER TABLE qbit_share_ledger DETACH PARTITION%';
+WHERE datname = current_database()
+  AND query LIKE 'ALTER TABLE qbit_share_ledger DETACH PARTITION%';
 
--- Transactions idle far longer than any frontend transaction should be.
-SELECT pid, usename, application_name, client_addr, state,
+-- Transactions on this database idle far longer than any frontend
+-- transaction should be.
+SELECT pid, usename, application_name, client_addr, state, xact_start,
        now() - xact_start AS in_transaction, now() - state_change AS idle,
        backend_xid, left(query, 120) AS last_statement
 FROM pg_stat_activity
-WHERE state IN ('idle in transaction', 'idle in transaction (aborted)')
+WHERE datname = current_database()
+  AND state IN ('idle in transaction', 'idle in transaction (aborted)')
   AND now() - state_change > interval '30 seconds'
 ORDER BY xact_start;
 
--- Every relation each of them locks.
-SELECT l.pid, c.relname, l.mode
+-- Every relation and advisory lock each of them holds. ORDER_LOCK is the
+-- advisory lock classid 1347570003, objid 1291845634; SETTLEMENT_LOCK is
+-- classid 1347570003, objid 1291845635.
+SELECT l.pid, l.locktype, c.relname, l.classid, l.objid, l.mode
 FROM pg_locks l
-JOIN pg_class c ON c.oid = l.relation
+LEFT JOIN pg_class c ON c.oid = l.relation
 JOIN pg_stat_activity a ON a.pid = l.pid
-WHERE l.granted AND a.state LIKE 'idle in transaction%'
+WHERE l.granted AND l.locktype IN ('relation', 'advisory')
+  AND a.datname = current_database()
+  AND a.state LIKE 'idle in transaction%'
   AND now() - a.state_change > interval '30 seconds'
-ORDER BY l.pid, c.relname;
+ORDER BY l.pid, l.locktype, c.relname;
 ```
 
-A session is a stalled difficulty hint only if both hold:
+While the detach waits on `virtualxid`, it waits for the transactions that
+held a lock on `qbit_share_ledger` one at a time, and `blocked_by` names only
+the one it waits for now: the next one shows once that one is gone. While it
+waits for its lock on the partition, or runs `FINALIZE`, `blocked_by` can
+name several: check each in turn. A transaction in `blocked_by` is a stalled
+difficulty hint only if all of these hold:
 
+- the second query lists it (it has been idle in transaction for 30 s);
+- it holds no advisory lock. A hint takes none, while the ledger's
+  settlement, landing and share-append transactions hold `ORDER_LOCK` or
+  `SETTLEMENT_LOCK` as advisory locks and run the same write guard;
 - every relation it locks is `qbit_share_ledger` or one of its partitions,
   `qbit_prism_share_partitions`, `qbit_prism_cluster`,
   `qbit_ledger_writer_lease`, `qbit_worker_difficulty`, or an index of
-  one of them (each name starts with one of these);
-- its `last_statement` is one of the hint's: a share probe
+  one of them (each name starts with one of these; a relation lock with no
+  name is not a hint's);
+- its `last_statement` is one only a hint runs: a share probe
   (`SELECT floor(extract(epoch FROM accepted_at)*1000)::bigint FROM qbit_share_ledger ...`),
   its write (`INSERT INTO qbit_worker_difficulty...` or
-  `UPDATE qbit_worker_difficulty...`), its read-back
-  (`SELECT difficulty::text AS difficulty,...`), or one that other ledger
-  transactions also run: the write guard (`SELECT c.fatal_error,...`) or
-  `SELECT set_config('statement_timeout',$1,true)`.
+  `UPDATE qbit_worker_difficulty...`), or its read-back
+  (`SELECT difficulty::text AS difficulty,...`). A hint also runs the
+  write guard (`SELECT c.fatal_error,...`) and
+  `SELECT set_config('statement_timeout',$1,true)`, but other ledger
+  transactions run them too: a session whose last statement is one of
+  those two is not told apart here, so escalate it.
 
 A hint's statements follow one another within a round trip, so one idle for
-30 s has lost its frontend. End it with `SELECT pg_terminate_backend(<pid>);`:
-that rolls back one resume hint, and resume hints never determine credit.
+30 s has lost its frontend. End it, guarded so that only that same
+transaction is ended (its `xact_start` exactly as the second query printed
+it):
 
-Leave the detach running: it finishes by itself once its last holder is
-gone. If it was interrupted, the partition stays detach-pending, and running
-the same `share-archive detach <partition> --network-difficulty D` again,
-with the same retention options, finalizes it.
+```sql
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+WHERE pid = <pid> AND state = 'idle in transaction'
+  AND xact_start = '<xact_start>';
+```
 
-Any other holder is outside this procedure. In particular, a session whose
-last statement calls `qbit_prism_append_share` holds `ORDER_LOCK`, which
-blocks every share append on that database: identify its frontend from
-`client_addr` and escalate.
+`t` means it was ended, which rolls back one resume hint, and resume hints
+never determine credit. No row means nothing was ended: the session moved
+on, or the value did not match. Then run all three queries again, and
+repeat for each transaction `blocked_by` names until the detach finishes,
+or until it names one that is not a stalled hint.
+
+Leave the detach running throughout: it finishes by itself once its last
+holder is gone. If it was interrupted, the partition stays detach-pending,
+its rows hidden from the parent, and running the same
+`share-archive detach <partition> --network-difficulty D` again, with the
+same retention options, finalizes it.
+
+Any other holder is outside this procedure: identify its frontend from
+`client_addr` and escalate. In particular, a session holding `ORDER_LOCK`
+blocks every share append on that database, and one holding
+`SETTLEMENT_LOCK` blocks every other ledger transaction that takes it.
 
 Optionally, as an operator action, server-side TCP settings for the
 frontends' ledger role make PostgreSQL end the session of a host that stops
