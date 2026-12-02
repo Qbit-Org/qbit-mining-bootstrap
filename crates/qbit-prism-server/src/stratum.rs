@@ -1774,6 +1774,12 @@ async fn request<B: MiningBackend>(
                             } else {
                                 u32::MAX
                             };
+                            // #882: compared as jobs use it, within the
+                            // server's mask.
+                            let new_mask = session
+                                .miner_version_mask
+                                .map(|old| old & config.version_rolling_mask)
+                                != Some(miner_mask & config.version_rolling_mask);
                             session.miner_version_mask = Some(miner_mask);
                             let server_mask = session
                                 .jobs
@@ -1788,8 +1794,12 @@ async fn request<B: MiningBackend>(
                                 "version-rolling.mask".into(),
                                 json!(format!("{mask:08x}")),
                             );
-                            session.retry_job =
-                                session.worker.is_some() && session.extranonce1.is_some();
+                            // #882: only a new mask needs a new job; a rebuild
+                            // owed for anything else stays owed.
+                            if new_mask && session.worker.is_some() && session.extranonce1.is_some()
+                            {
+                                session.retry_job = true;
+                            }
                         } else {
                             response.insert(extension.into(), json!(false));
                         }
@@ -1809,9 +1819,18 @@ async fn request<B: MiningBackend>(
                     })
                     .filter(|n| n.is_finite() && *n > 0.0);
                 if let Some(suggestion) = suggestion {
+                    let before = session.difficulty;
                     session.suggested = Some(suggestion);
                     session.apply_requests(config);
-                    session.retry_job = session.worker.is_some() && session.extranonce1.is_some();
+                    // #882: a repeat still resets vardiff, as before, but only
+                    // a new difficulty needs a new job. A rebuild owed for
+                    // anything else stays owed.
+                    if session.difficulty != before
+                        && session.worker.is_some()
+                        && session.extranonce1.is_some()
+                    {
+                        session.retry_job = true;
+                    }
                 }
                 result(writer, id.clone(), json!(true), config).await?;
             }
@@ -2628,6 +2647,8 @@ pub async fn probe_first_difficulty(
 mod difficulty_hint_tests;
 #[cfg(test)]
 mod stale_grace_tests;
+#[cfg(test)]
+mod work_request_rebuild_tests;
 
 /// The landing tracker counts the sessions `serve_connection` authorizes
 /// (#758): without them its mature checkpoint would retire a stall's waits.
