@@ -33,15 +33,21 @@ static SERIAL: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(tokio::sync::Mut
 /// A short `lock_timeout` keeps the failure cases fast while staying far above
 /// the cancellation deadline they are distinguished from.
 const LOCK_TIMEOUT_MS: u64 = 200;
+/// Neither the default nor the lock timeout, and no test here reaches it.
+const STATEMENT_TIMEOUT_MS: u64 = 12_345;
 
-/// The lock timeout is read by `Ledger::connect*` from the environment, which
-/// is process-wide; this test binary is its own process, and both gated tests
-/// want the same value. Forcing it before anything else reads the environment
+/// The two timeouts are read by `Ledger::connect*` from the environment, which
+/// is process-wide; this test binary is its own process, and its gated tests
+/// want the same values. Forcing it before anything else reads the environment
 /// keeps the one write ordered ahead of every read in the binary.
 static LOCK_TIMEOUT: LazyLock<()> = LazyLock::new(|| {
     std::env::set_var(
         "PRISM_DATABASE_LOCK_TIMEOUT_MS",
         LOCK_TIMEOUT_MS.to_string(),
+    );
+    std::env::set_var(
+        "PRISM_DATABASE_STATEMENT_TIMEOUT_MS",
+        STATEMENT_TIMEOUT_MS.to_string(),
     );
 });
 
@@ -232,6 +238,45 @@ async fn recorded_by_outcome(database: &Database, pools: &mut Vec<PgPool>) -> Re
     assert!(ledger.configure(fingerprint, &signer_keys()).await.is_err());
     assert_eq!(delta(&before, &metrics.render(), POOL_FAILURE), 1.);
     Ok(())
+}
+
+/// #881: the timeouts check-config validates are the ones a ledger session
+/// runs with, each in its own setting.
+#[tokio::test]
+async fn a_nondefault_session_timeout_reaches_the_ledger_sessions() -> Result<()> {
+    LazyLock::force(&LOCK_TIMEOUT);
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    let _serial = SERIAL.lock().await;
+    let database = Database::open(&raw).await?;
+    let mut pools = Vec::new();
+    let result = async {
+        let ledger = Ledger::connect(
+            &database.url,
+            "session-timeouts".into(),
+            POOL_CONNECTIONS,
+            true,
+        )
+        .await?;
+        pools.push(ledger.pool.clone());
+        let settings: (String, String) = sqlx::query_as(
+            "SELECT current_setting('statement_timeout'),current_setting('lock_timeout')",
+        )
+        .fetch_one(&ledger.pool)
+        .await?;
+        assert_eq!(
+            settings,
+            (
+                format!("{STATEMENT_TIMEOUT_MS}ms"),
+                format!("{LOCK_TIMEOUT_MS}ms")
+            )
+        );
+        Ok(())
+    }
+    .await;
+    let cleanup = database.close(pools).await;
+    result.and(cleanup)
 }
 
 #[tokio::test]

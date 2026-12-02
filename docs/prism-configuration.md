@@ -4,7 +4,14 @@ Run `qbit-prism-server check-config` before starting a frontend. The command
 validates configuration without connecting to PostgreSQL or the node. It
 checks the mining, public API, and background rollup settings together.
 Malformed API numbers and booleans fail validation instead of selecting a
-fallback value.
+fallback value. It loads the same start-up list as `run` (#881), so it also
+refuses the database session timeouts, the readiness endpoint and grace, and,
+for a single writer, `PRISM_DUAL_WRITER_DOWNGRADE`. With
+`PRISM_CTV_BROADCASTER_ENABLED` on, held by `PRISM_BLOCK_SUBMIT_ENABLED=0` or
+not, it refuses a bad `PRISM_CTV_SPEND_SCAN_BLOCKS`,
+`PRISM_CTV_BROADCASTER_LIMIT` or fee, and so does `run`; with it off nothing
+reads them. It reads `PRISM_READINESS_TOKEN_FILE` when the readiness port is
+set, so run it with the frontend's mounts.
 
 Every environment name beginning with `PRISM_` that the native process does
 not support is listed in one diagnostic, including names whose values are
@@ -21,8 +28,8 @@ process parses its configuration or contacts the node, so a 2.x.x environment
 is reported instead of a downstream startup failure. Unset the reported names
 in the unit or Compose environment, or move them to the tool that reads them;
 a name that belongs to no tool should be removed. `check-config` remains the
-preflight, because it reports every invalid setting it covers without
-starting a frontend; the public reader's own database settings are checked
+preflight, because it judges the settings it covers without starting a
+frontend; it stops at the first invalid one, so rerun it after each fix; the public reader's own database settings are checked
 separately by `check-public-database-config`.
 
 The supported names live in

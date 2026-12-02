@@ -516,12 +516,8 @@ async fn run(command: Command, transition: Option<(Config, Config)>) -> Result<(
         Command::CheckConfig => {
             config::check_environment()?;
             let config = Config::from_env()?;
-            config.ensure_pool_fee_settles_dust()?;
-            crate::rollups::settings_from_env()?;
-            crate::partitions::settings_from_env()?;
-            crate::memory::landing_trim_from_env()?;
-            crate::stratum::StratumConfig::from_env()?.highdiff_config()?;
-            crate::api::ApiConfig::from_env()?;
+            // #881: the list `run` loads, so the two cannot drift apart.
+            crate::server::StartupSettings::from_env(&config)?;
             crate::api::public_service::ServiceConfig::from_env()?;
             // #291: the kill switch leads the report, where a rehearsal
             // cannot miss it.
@@ -767,6 +763,9 @@ async fn run(command: Command, transition: Option<(Config, Config)>) -> Result<(
             let config = Config::from_env()?;
             // #291: refused before the node or the database is reached.
             config.require_block_submission("broadcast-ctv refuses to run")?;
+            // #881: likewise, and whatever PRISM_CTV_BROADCASTER_ENABLED says,
+            // since it runs a pass whatever that says.
+            crate::broadcaster::validate_pass_settings()?;
             let coordinator = Coordinator::new_tool(
                 config,
                 std::sync::Arc::new(crate::metrics::Metrics::default()),
