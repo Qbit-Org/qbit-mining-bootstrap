@@ -915,22 +915,165 @@ async fn intersecting_audits(
     Ok((row.try_get("intersecting")?, row.try_get("unsealed")?))
 }
 
+/// How many block hashes the refusal names for one case of
+/// [`DeferredPin`] before it gives the rest as a count.
+const NAMED_BLOCKS: usize = 5;
+
+/// Why a deferred share whose `share_id` the partition holds keeps the
+/// partition online: the share can still be credited again, or nothing here
+/// shows that it cannot.
+///
+/// A deferred share is in the ledger only once it has been credited, and it
+/// is credited again whenever its block is confirmed again: by the reorg
+/// reconciler when an immature block returns to the active chain
+/// (`ledger/blocks.rs`, `reconcile_blocks_in`), and by every finish of its
+/// candidate as submitted (`finish_candidate_counted_at_revision`), which
+/// needs only a live claim on an unfinished outbox row, whatever the block's
+/// maturity. A repeat credit is recognised as the exact replay it is only
+/// while the share's earlier row is online; once that row has left, the
+/// append refuses the share as an archived duplicate
+/// (`ledger/window.rs`, `append_probed`) and the confirmation's transaction
+/// fails, on every retry. So a deferred share stops pinning its partition
+/// only when neither path can reach it again: its block is `confirmed` and
+/// `mature`, which no writer of `qbit_pool_blocks` reverses (every chain
+/// state change requires an immature block, and a mature block that leaves
+/// the active chain sets the fatal state instead), and its candidate is
+/// terminal (`submitted`, `abandoned` or `orphaned`), which no transition
+/// reopens (every write of an unfinished state requires an unfinished row).
+/// Both only ever move one way, so a partition `plan` found clear of them
+/// stays clear until `detach` acts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferredPin {
+    /// The candidate is unfinished: its finish credits the share again.
+    CandidateUnfinished,
+    /// The block is on the active chain and not yet mature: a reorganisation
+    /// can take it out and bring it back, and the return credits the share.
+    Immature,
+    /// The block is immature and off the active chain: a reorganisation that
+    /// brings it back credits the share again. Nothing releases it today.
+    Inactive,
+    /// No `qbit_pool_blocks` row for the block on this node: whether a later
+    /// landing or adoption could credit the share is unknown.
+    NoBlock,
+    /// A candidate or block state this rule does not know: unknown.
+    Unrecognised,
+}
+
+impl DeferredPin {
+    /// In the order the refusal names them.
+    const ALL: [Self; 5] = [
+        Self::CandidateUnfinished,
+        Self::Immature,
+        Self::Inactive,
+        Self::NoBlock,
+        Self::Unrecognised,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::CandidateUnfinished => "candidate_unfinished",
+            Self::Immature => "immature",
+            Self::Inactive => "inactive",
+            Self::NoBlock => "no_block",
+            Self::Unrecognised => "unrecognised",
+        }
+    }
+
+    /// EP-OBSERVABILITY: a state this node cannot read is reported unknown,
+    /// never clear and never folded into a known blocker.
+    fn unknown(self) -> bool {
+        matches!(self, Self::NoBlock | Self::Unrecognised)
+    }
+
+    fn deferred_pin_detail(self, shares: i64, named: &str) -> String {
+        match self {
+            Self::CandidateUnfinished => format!(
+                "{shares} deferred share(s) belong to block candidates that are still unfinished ({named}): finishing a candidate credits its share again, which needs the share's row online, so let the outbox settle each one as submitted, abandoned or orphaned, or land a stuck one with candidates recover"
+            ),
+            Self::Immature => format!(
+                "{shares} deferred share(s) belong to blocks that are not yet mature ({named}): a reorganisation can still take such a block out and bring it back, which credits its share again, so wait until the reorg reconciler marks each one mature"
+            ),
+            Self::Inactive => format!(
+                "{shares} deferred share(s) belong to immature blocks that are off the active chain ({named}): a reorganisation that brings one back credits its share again, so each pins the partition until its block returns and matures; no command releases it"
+            ),
+            Self::NoBlock => format!(
+                "{shares} deferred share(s) belong to blocks with no qbit_pool_blocks row on this node ({named}): a later landing or adoption of such a block credits its share, so whether it can be credited again is unknown; find out why the block never landed here before this partition leaves"
+            ),
+            Self::Unrecognised => format!(
+                "{shares} deferred share(s) belong to a candidate or block in a state this rule does not recognise ({named}), so whether they can be credited again is unknown; investigate them before this partition leaves"
+            ),
+        }
+    }
+}
+
+/// What still refers to the rows of one partition: the fifth condition.
+#[derive(Debug, Default)]
+struct PendingReferences {
+    /// Unfinished outbox rows naming a `share_id` in the partition or
+    /// reading their payout window from it.
+    outbox: i64,
+    /// Deferred shares in the partition that keep it online, by case: the
+    /// count and the first [`NAMED_BLOCKS`] block hashes.
+    pinned: Vec<(DeferredPin, i64, Vec<String>)>,
+    /// Deferred shares in the partition that no longer pin it.
+    released: i64,
+}
+
+impl PendingReferences {
+    fn pending_references_condition(&self) -> Condition {
+        const NAME: &str = "pending_references";
+        let mut parts = Vec::new();
+        if self.outbox > 0 {
+            parts.push(format!(
+                "{} unfinished block candidate(s) name a share_id in this partition or read their payout window from it; let the outbox finish or reconcile it first",
+                self.outbox
+            ));
+        }
+        for (pin, shares, hashes) in &self.pinned {
+            let mut named = hashes.join(", ");
+            let more = shares - i64::try_from(hashes.len()).unwrap_or(i64::MAX);
+            if more > 0 {
+                named.push_str(&format!(" and {more} more"));
+            }
+            parts.push(pin.deferred_pin_detail(*shares, &named));
+        }
+        if parts.is_empty() {
+            let mut detail = "no unfinished block candidates name a share_id in this partition or read their payout window from it, and no deferred share in it can be credited again".to_owned();
+            if self.released > 0 {
+                detail.push_str(&format!(
+                    " ({} deferred share(s) in it belong to mature blocks whose candidates are settled)",
+                    self.released
+                ));
+            }
+            return Condition::clear(NAME, detail);
+        }
+        let detail = parts.join("; ");
+        if self.outbox > 0 || self.pinned.iter().any(|(pin, ..)| !pin.unknown()) {
+            Condition::blocked(NAME, detail)
+        } else {
+            Condition::unknown(NAME, detail)
+        }
+    }
+}
+
 /// Unfinished outbox rows and deferred shares that name a `share_id` the
-/// partition holds. Both probes go through the leaf's own `UNIQUE (share_id)`
-/// index, one descent per referencing row.
+/// partition holds, each deferred share classified by [`DeferredPin`]. Both
+/// probes go through the leaf's own `UNIQUE (share_id)` index, one descent
+/// per referencing row. The deferred shares, their candidates and their
+/// blocks' chain and maturity states are this node's own (the first two are
+/// local tables, and peer sync keeps the third's states local), so on a dual
+/// writer each node judges its partitions by its own rows.
 async fn pending_references(
     connection: &mut PgConnection,
     record: &PartitionRecord,
-) -> Result<(i64, i64)> {
-    let row = sqlx::query(&format!(
-        "SELECT (SELECT count(*)::bigint FROM qbit_block_candidate_outbox o \
+) -> Result<PendingReferences> {
+    let outbox: i64 = sqlx::query_scalar(&format!(
+        "SELECT count(*)::bigint FROM qbit_block_candidate_outbox o \
            WHERE o.state IN {states} \
              AND (EXISTS(SELECT 1 FROM {partition_name} p WHERE p.share_id=o.share_id) \
                OR (o.window_first_share_seq IS NOT NULL AND o.window_last_share_seq IS NOT NULL \
                  AND o.window_first_share_seq<$1 \
-                 AND o.window_last_share_seq>=COALESCE($2,o.window_first_share_seq)))) AS outbox,\
-         (SELECT count(*)::bigint FROM qbit_prism_deferred_shares d \
-           WHERE EXISTS(SELECT 1 FROM {partition_name} p WHERE p.share_id=d.share->>'share_id')) AS deferred",
+                 AND o.window_last_share_seq>=COALESCE($2,o.window_first_share_seq)))",
         partition_name = record.partition_name,
         states = crate::ledger::CandidateState::UNFINISHED_SQL,
     ))
@@ -938,7 +1081,64 @@ async fn pending_references(
     .bind(record.lower_seq)
     .fetch_one(&mut *connection)
     .await?;
-    Ok((row.try_get("outbox")?, row.try_get("deferred")?))
+    // Released only by the one combination that no path can credit again;
+    // every other combination, a missing row included, keeps the partition.
+    let rows = sqlx::query(&format!(
+        "SELECT pin,count(*)::bigint AS shares,\
+           (array_agg(label ORDER BY block_hash COLLATE \"C\"))[1:{NAMED_BLOCKS}] AS named \
+         FROM (SELECT d.block_hash,pinned.pin,\
+             CASE WHEN pinned.pin='unrecognised' THEN d.block_hash||' (candidate '||COALESCE(o.state,'missing')\
+               ||', block '||COALESCE(b.chain_state||' and '||b.maturity_state,'missing')||')' \
+             ELSE d.block_hash END AS label \
+           FROM qbit_prism_deferred_shares d \
+           LEFT JOIN qbit_block_candidate_outbox o ON o.block_hash=d.block_hash \
+           LEFT JOIN qbit_pool_blocks b ON b.block_hash=d.block_hash \
+           CROSS JOIN LATERAL (SELECT CASE \
+             WHEN o.state IN {unfinished} THEN 'candidate_unfinished' \
+             WHEN o.state IS NULL OR o.state NOT IN ('submitted','abandoned','orphaned') THEN 'unrecognised' \
+             WHEN b.block_hash IS NULL THEN 'no_block' \
+             WHEN b.chain_state='confirmed' AND b.maturity_state='mature' THEN 'released' \
+             WHEN b.chain_state IN ('prepared','confirmed') AND b.maturity_state='immature' THEN 'immature' \
+             WHEN b.chain_state='inactive' AND b.maturity_state='immature' THEN 'inactive' \
+             ELSE 'unrecognised' END AS pin) pinned \
+           WHERE EXISTS(SELECT 1 FROM {partition_name} p WHERE p.share_id=d.share->>'share_id')) deferred \
+         GROUP BY pin",
+        partition_name = record.partition_name,
+        unfinished = crate::ledger::CandidateState::UNFINISHED_SQL,
+    ))
+    .fetch_all(&mut *connection)
+    .await
+    .with_context(|| {
+        format!(
+            "reading the deferred shares {} holds and their blocks",
+            record.partition_name
+        )
+    })?;
+    let mut references = PendingReferences {
+        outbox,
+        ..PendingReferences::default()
+    };
+    let mut counted = std::collections::HashMap::new();
+    for row in rows {
+        let pin: String = row.try_get("pin")?;
+        let shares: i64 = row.try_get("shares")?;
+        if pin == "released" {
+            references.released = shares;
+        } else {
+            counted.insert(pin, (shares, row.try_get::<Vec<String>, _>("named")?));
+        }
+    }
+    for pin in DeferredPin::ALL {
+        if let Some((shares, named)) = counted.remove(pin.key()) {
+            references.pinned.push((pin, shares, named));
+        }
+    }
+    ensure!(
+        counted.is_empty(),
+        "unclassified deferred shares in {}: {counted:?}",
+        record.partition_name
+    );
+    Ok(references)
 }
 
 // ---------------------------------------------------------------------------
@@ -1430,20 +1630,11 @@ async fn partition_plan(
             )
         });
 
-        let (outbox, deferred) = pending_references(connection, &record).await?;
-        conditions.push(if outbox == 0 && deferred == 0 {
-            Condition::clear(
-                "pending_references",
-                "no unfinished block candidates name a share_id in this partition or read their payout window from it, and no deferred shares name a share_id in it",
-            )
-        } else {
-            Condition::blocked(
-                "pending_references",
-                format!(
-                    "{outbox} unfinished block candidate(s) name a share_id in this partition or read their payout window from it, and {deferred} deferred share(s) name a share_id in it; let the outbox finish or reconcile it first"
-                ),
-            )
-        });
+        conditions.push(
+            pending_references(connection, &record)
+                .await?
+                .pending_references_condition(),
+        );
     }
 
     let blockers: Vec<String> = conditions

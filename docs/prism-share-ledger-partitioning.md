@@ -39,7 +39,10 @@ rebuilt from the ledger at read time.
 4. a landed block's audit still depends on it: an audit row whose share
    snapshot intersects the partition and that has no stored
    `canonical_audit_bytes` (see the next point);
-5. an unfinished block candidate or deferred share references it.
+5. an unfinished block candidate references it, or it holds a deferred
+   share that can still be credited again: one whose candidate is
+   unfinished, or whose block is not both `confirmed` and `mature` on this
+   node (see [Deferred shares and the fifth rule](#deferred-shares-and-the-fifth-rule)).
 
 Everything above is a property of a whole partition, checked by
 `share-archive plan`, and a partition leaves only when all five clear.
@@ -314,6 +317,95 @@ that fails a condition is brought back first; the refusal prints the
 reads the parent too and cannot fold rows it does not see, so a partition
 whose rows are not yet folded must never be detached by hand: the watermark
 passes them while they are hidden and nothing can show it afterwards.
+
+## Deferred shares and the fifth rule
+
+A found block's solving share is sometimes *deferred* (below-target
+credit, and the capture of #657): it is written to
+`qbit_prism_deferred_shares` with the candidate and enters the ledger only
+when the block confirms. 3.1.2 settles what that row pins, and until when.
+
+**What holds today.** A deferred share is credited by every confirmation
+of its block: the finish of its candidate as submitted
+(`finish_candidate_counted_at_revision` in `ledger/blocks.rs`), which the
+post-offer settlement, its reconciliation retries and `candidates recover`
+run; and the reorg reconciler (`reconcile_blocks_in`) whenever the block
+returns to `confirmed`, which a frontend's chain refresh, `self-check` and
+`fatal-state clear` all run. A repeat credit is the exact replay of the
+first only while the share's row is online, where the append finds and
+compares it. Once that row has left the online ledger, the append refuses
+the share (`duplicate-share: header already credited globally, and its
+share is archived`, in `ledger/window.rs`) and the confirmation's
+transaction fails. It fails the same way on every retry, on 3.1.1 as on
+3.1.2: a finish of the candidate leaves the row in reconciliation for
+good, with an `ALERT` per attempt, and a reconciler pass that confirms the
+block again fails every time. Nothing is credited twice, but nothing
+settles either. No source file deletes a deferred-share row; the only
+`INSERT` is the candidate's. The table is local to each node, never copied
+by peer sync, and cleared only when a node is personalised again.
+
+**Why a mature block's deferred share cannot be credited again.** The
+reconciler credits only a block that is active and not `confirmed`, and a
+mature block is `confirmed` for good: every statement that changes a
+block's chain state, the 2.x SQL functions included, requires
+`maturity_state = 'immature'`, and a mature block that leaves the active
+chain sets the fatal state instead of being deactivated. That leaves the
+finish, which needs a live claim on an unfinished outbox row (`pending`,
+`offer_reserved`, `offered` or `reconciliation`), whatever the block's
+maturity: a candidate kept for reconciliation while the reconciler
+confirmed its block and the block matured is finished, and credited again,
+on its next retry. A terminal row (`submitted`, `abandoned`, `orphaned`)
+never reopens: every statement that writes an unfinished state requires an
+unfinished row (`reserve_offer` and `adopt_active_candidate` from
+`pending`, `record_offer` and both returns of an unsent reservation from
+`offer_reserved`, `reconcile_candidate` from an offer state, and migration
+011's quarantine from `pending`), and no operator command or documented
+statement changes a row's state.
+
+**The rule.** A deferred share whose `share_id` the partition holds stops
+pinning it only when its block is `confirmed` and `mature` on this node
+**and** its candidate is terminal. The first half closes the reconciler,
+the second the finish: the stuck finish above is the reason for it, and
+the outbox half of the condition does not cover it, because a candidate
+with a deferred share names no `share_id` and its share is credited after
+its window, often in a later partition. Every other combination keeps the
+partition, and the refusal names the blocks, five and then a count, by
+case: the candidate is unfinished; the block is not yet mature; the block
+is immature and off the active chain; the block has no pool-block row on
+this node, or a state the rule does not recognise (both `unknown`, never
+`clear`). The operations guide quotes each refusal. Both facts that
+release a share only move one way, so a `plan` that found a partition
+clear of deferred shares stays right until `detach` runs its DDL, and
+`detach` evaluates every condition again under the lifecycle lock before
+it. On a dual writer each node judges its partitions by its own deferred
+shares, outbox rows and chain view: the peer's credited share and its
+pool-block row reach the node by sync, its deferred row never does. A
+3.1.1 binary on a database where 3.1.2 retired such a partition credits
+nothing there (the same two paths, the same guards), and its own `plan`
+keeps refusing every partition that holds any deferred share, as before.
+
+**Open follow-ups.**
+
+- *A credited share whose block is inactive for good.* It stays pinned:
+  nothing on this node proves that the block will never return. The
+  recommended rule: release it once the active chain has buried the
+  block's height by the maturity depth (1000 blocks) under another block,
+  the depth beyond which the pool already treats a reorganisation as an
+  operator incident (a mature block it disconnects sets the fatal state).
+  That needs the reconciler to record the tip height at which it last
+  observed the block inactive, and the credit-path change below, so that a
+  deeper reorganisation stops in the fatal state rather than in a
+  reconciler that fails every pass.
+- *The credit path.* Whether a repeat credit whose earlier row is archived
+  should be a no-op. The share's identity is fixed (the deferred row's
+  digest, and its header mapped to the same `share_id` in
+  `qbit_prism_share_hashes`), so `credit_deferred_share` could recognise it
+  as already credited without the row, while the general append keeps
+  refusing an archived duplicate. Until then the rule above keeps every
+  share a confirmation can still reach online.
+- *Retiring deferred-share rows.* Rows of mature blocks with settled
+  candidates are inert and small (about one per 1,100 found blocks on a
+  production dual-writer pair), so they are kept; no runbook deletes them.
 
 ## Archive format v1
 

@@ -4376,7 +4376,47 @@ and a partition leaves only when all five clear.
 4. **A landed block's audit still depends on it**, that is, an audit row whose
    share snapshot intersects the partition and that has no stored
    `canonical_audit_bytes`. Sealing clears this condition.
-5. **An unfinished block candidate or a deferred share references it.**
+5. **An unfinished block candidate references it, or it holds a deferred share
+   that can still be credited again.** A candidate counts while it is
+   unfinished and names a `share_id` in the partition or reads its payout
+   window from it. A deferred share (a found block's solving share, credited
+   only when the block confirms) is credited again by every later
+   confirmation of its block, and that repeat credit needs the share's row
+   online: once the row is archived the confirmation fails on every retry
+   (see the design record's
+   [Deferred shares and the fifth rule](prism-share-ledger-partitioning.md#deferred-shares-and-the-fifth-rule)).
+   So since 3.1.2 a deferred share pins its partition until its block is
+   `confirmed` and `mature` on this node **and** its candidate is `submitted`,
+   `abandoned` or `orphaned`; a mature block's share no longer pins it once
+   its candidate has settled. Each node judges its own deferred shares: they
+   are never copied between the two nodes of a dual writer. `plan` names the
+   blocks behind each case, five and then `and <n> more`, and says what to
+   wait for:
+
+   - `<n> deferred share(s) belong to block candidates that are still unfinished (<blocks>): finishing a candidate credits its share again, which needs the share's row online, so let the outbox settle each one as submitted, abandoned or orphaned, or land a stuck one with candidates recover`
+   - `<n> deferred share(s) belong to blocks that are not yet mature (<blocks>): a reorganisation can still take such a block out and bring it back, which credits its share again, so wait until the reorg reconciler marks each one mature`
+   - `<n> deferred share(s) belong to immature blocks that are off the active chain (<blocks>): a reorganisation that brings one back credits its share again, so each pins the partition until its block returns and matures; no command releases it`
+   - `<n> deferred share(s) belong to blocks with no qbit_pool_blocks row on this node (<blocks>): a later landing or adoption of such a block credits its share, so whether it can be credited again is unknown; find out why the block never landed here before this partition leaves`
+   - `<n> deferred share(s) belong to a candidate or block in a state this rule does not recognise (<block> (candidate <state>, block <chain state> and <maturity state>), ...), so whether they can be credited again is unknown; investigate them before this partition leaves`
+
+   The first three are `blocked`; the last two are `unknown`, never `clear`.
+   The unfinished-candidate part keeps its wording, `<n> unfinished block
+   candidate(s) name a share_id in this partition or read their payout window
+   from it; let the outbox finish or reconcile it first`, and the parts are
+   joined with `; `. When the condition clears, it counts the deferred shares
+   it no longer pins on: `no unfinished block candidates name a share_id in
+   this partition or read their payout window from it, and no deferred share
+   in it can be credited again (<n> deferred share(s) in it belong to mature
+   blocks whose candidates are settled)`. `detach` refuses with the same
+   text, for example:
+
+   ```
+   refusing to detach qbit_share_ledger_p0: pending_references: 1 deferred share(s) belong to blocks that are not yet mature (<block hash>): a reorganisation can still take such a block out and bring it back, which credits its share again, so wait until the reorg reconciler marks each one mature. Clear each with share-archive plan and run it again; there is no override
+   ```
+
+   An immature block matures on its own once the active tip is 1000 blocks
+   above it. Never delete a row from `qbit_prism_deferred_shares` to clear
+   this condition: the row is what a later confirmation credits from.
 
 ### Sealing, per D6
 
