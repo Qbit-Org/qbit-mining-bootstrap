@@ -1593,8 +1593,12 @@ fn measure(canonical: &[u8], digest: &str) -> Result<Value> {
 /// `audit-bodies benchmark`: measure the zstd envelope and gzip -9 against
 /// what the table holds now, on `sample` stored bodies spread over the size
 /// range (the smallest, the median and the largest among them), and project
-/// the envelope's ratio onto every stored body. Changes nothing; one body in
-/// memory at a time, about three times its size at the peak.
+/// the envelope's ratio onto every stored body. Changes nothing. It holds one
+/// body at a time: the fetched value (while fetching, the database driver's
+/// copy of it too), a second, decoded copy during each round-trip check, and
+/// the compressor's tables while it encodes. Plan for about four times the
+/// largest sampled body, what `compress`, which holds the same copies,
+/// measured (1.2 GB for a 303 MB body); the summary reports `peak_rss_bytes`.
 pub async fn benchmark(ledger: &Ledger, sample: usize) -> Result<Value> {
     ensure!(
         (1..=256).contains(&sample),
