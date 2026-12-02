@@ -499,7 +499,7 @@ async fn convert_row(
             .await?
             .with_context(|| {
                 format!(
-                    "block {block_hash}'s stored canonical audit does not match its digest {}; it was not converted, and the run stops here",
+                    "block {block_hash}'s stored canonical audit failed its check against its digest {}; it was not converted, and the run stops here",
                     row.digest
                 )
             })?;
