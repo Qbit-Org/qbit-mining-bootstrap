@@ -4,8 +4,13 @@ use sqlx::pool::PoolConnection;
 use sqlx::PgConnection;
 
 mod acquire;
+mod liveness;
+#[cfg(test)]
+mod liveness_tests;
 
 const SESSION_ALLOCATION_ATTEMPTS: usize = 1024;
+/// How long a ledger checkout may wait for a connection.
+const ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Debug, thiserror::Error)]
 #[error("no free session extranonce found after 1024 allocation attempts; retry subscription")]
@@ -359,6 +364,7 @@ impl Ledger {
         registration: Registration,
         options: MigrateOptions,
     ) -> Result<Self> {
+        Self::install_tcp_liveness();
         ensure!(!instance_id.is_empty(), "instance ID must not be empty");
         let timeout_setting = |name: &str, default: u64| -> Result<String> {
             let millis = std::env::var(name)
@@ -377,7 +383,7 @@ impl Ledger {
         let probe_idle = acquire::probe_idle_setting()?;
         let pool = PgPoolOptions::new()
             .max_connections(max_connections.max(2))
-            .acquire_timeout(std::time::Duration::from_secs(15))
+            .acquire_timeout(ACQUIRE_TIMEOUT)
             // The liveness probe on checkout is gated on the idle gap instead
             // of running on every acquire; see `acquire::probe_before_acquire`.
             .test_before_acquire(false)
@@ -388,8 +394,14 @@ impl Ledger {
                 let statement_timeout = statement_timeout.clone();
                 let lock_timeout = lock_timeout.clone();
                 Box::pin(async move {
-                    sqlx::query("SELECT set_config('statement_timeout',$1,false),set_config('lock_timeout',$2,false),set_config('synchronous_commit',CASE WHEN current_setting('synchronous_commit')='remote_apply' THEN 'remote_apply' ELSE 'on' END,false)")
-                        .bind(statement_timeout).bind(lock_timeout).execute(&mut *connection).await?;
+                    sqlx::query("SELECT set_config('statement_timeout',$1,false),set_config('lock_timeout',$2,false),set_config('synchronous_commit',CASE WHEN current_setting('synchronous_commit')='remote_apply' THEN 'remote_apply' ELSE 'on' END,false),set_config($3,$4,false),set_config($5,$6,false),set_config($7,$8,false),set_config($9,$10,false)")
+                        .bind(statement_timeout).bind(lock_timeout)
+                        // #886: the server drops a session whose client went silent.
+                        .bind(liveness::SERVER_SETTINGS[0].0).bind(liveness::SERVER_SETTINGS[0].1)
+                        .bind(liveness::SERVER_SETTINGS[1].0).bind(liveness::SERVER_SETTINGS[1].1)
+                        .bind(liveness::SERVER_SETTINGS[2].0).bind(liveness::SERVER_SETTINGS[2].1)
+                        .bind(liveness::SERVER_SETTINGS[3].0).bind(liveness::SERVER_SETTINGS[3].1)
+                        .execute(&mut *connection).await?;
                     let durable:bool=sqlx::query_scalar("SELECT current_setting('fsync')='on' AND current_setting('full_page_writes')='on'").fetch_one(&mut *connection).await?;
                     if !durable {return Err(sqlx::Error::Protocol("PostgreSQL fsync and full_page_writes must be enabled for durable share acknowledgement".into()));}
                     Ok(())

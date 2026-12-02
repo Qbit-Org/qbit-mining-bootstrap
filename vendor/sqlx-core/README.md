@@ -1,4 +1,4 @@
-# sqlx-core 0.8.6 with launchbadge/sqlx#4251 (#771), #3861 (#713) and #4289, and verify-ca trusting only sslrootcert
+# sqlx-core 0.8.6 with launchbadge/sqlx#4251 (#771), #3861 (#713) and #4289, verify-ca trusting only sslrootcert, and TCP keepalive with a user timeout (#886)
 
 This is sqlx-core 0.8.6 as published on crates.io: the `.crate` whose
 SHA-256 is `ee6798b1838b6a0f69c007c133b8df5866302197e404e8b6ee8ed3e3a5e68dc6`,
@@ -6,7 +6,7 @@ built from upstream commit `bab1b022bd56a64f9a08b46b36b97c5cff19d77e`
 (`.cargo_vcs_info.json`). It is licensed MIT OR Apache-2.0; see
 `LICENSE-MIT` and `LICENSE-APACHE`.
 
-Three upstream fixes are applied, and one local change that is not
+Three upstream fixes are applied, and two local changes that are not
 upstream's; nothing else changes. #4251 and #3861 were first released in
 sqlx 0.9.0 and #4289 in 0.9.1; no 0.8.x release has any of them.
 
@@ -69,6 +69,25 @@ sqlx 0.9.0 and #4289 in 0.9.1; no 0.8.x release has any of them.
   unset, and refuses when that is missing; sqlx-postgres has no such
   default. verify-full, require, prefer and allow are unchanged: verify-full
   still adds `sslrootcert` to the public roots and checks the name.
+- **Local: TCP keepalive and a user timeout** (#886), in
+  `src/net/socket/mod.rs` and `src/net/mod.rs`, recorded as
+  `0005-tcp-keepalive-and-user-timeout.patch`. 0.8.6 sets only
+  `TCP_NODELAY` on a TCP connection, and sqlx-postgres has no keepalive or
+  user-timeout option, so a connection whose server vanished without a
+  reset (a host powered off, packets dropped) waits until the kernel gives
+  up on unacknowledged data (`tcp_retries2`, at least 924.6 s by default),
+  and one waiting for the reply to an acknowledged request waits without a
+  bound; the pool's release ping waits the same way and holds the pool
+  slot. `set_tcp_liveness` now sets one `TcpLiveness` for the process,
+  once, and every later `connect_tcp` on Tokio applies it right after
+  `TCP_NODELAY`, before any TLS upgrade: `SO_KEEPALIVE` with
+  `TCP_KEEPIDLE` everywhere, and on Linux and Android `TCP_KEEPINTVL`,
+  `TCP_KEEPCNT` and `TCP_USER_TIMEOUT`. A failure to set them fails the
+  connect. Until `set_tcp_liveness` is called nothing changes; PRISM calls
+  it (`Ledger::install_tcp_liveness`) before any command connects. It adds
+  `socket2`, already in the graph through Tokio with the same `all`
+  feature, to `Cargo.toml` and `Cargo.toml.orig`, and to sqlx-core's
+  dependencies in both lock files.
 
 Each change is a `diff -u` patch in `vendor/sqlx-core.patches/`, applied
 to upstream's files in name order. Each upstream diff applies as upstream
@@ -99,7 +118,9 @@ ISRG Root X1, as a certificate's issuer, as verify-full does. Against
 0.8.6's pool code, `crates/qbit-prism-server/tests/sqlx_pool_num_idle.rs`
 sees the pool count `usize::MAX` idle connections while a waiter takes one
 inside `release()`, and sees the maintenance task stop for good after a
-sweep that ran at that moment.
+sweep that ran at that moment. Without the TCP liveness change,
+`crates/qbit-prism-server/tests/sqlx_tcp_liveness.rs` reads the kernel's
+defaults (no keepalive, no user timeout) back from sqlx's own socket.
 
 #4289 also brings upstream's own test, a unit test inside sqlx-core. CI
 does not run that one: Cargo tests only workspace members, and this
@@ -135,7 +156,7 @@ repository, delete the
   the code and its patch. The control is review of every change under
   `vendor/sqlx-core.patches/`, which shows each change to the vendored code
   as a diff against upstream, and the regression tests above, which check
-  what the four changes do. Edits to `reviewed-advisories.toml` are not
+  what the five changes do. Edits to `reviewed-advisories.toml` are not
   checked, nor are this README's, except that it must record the `.crate`'s
   SHA-256 exactly once and name every patch, so that the change list keeps
   up with them. Locally, the script uses Cargo's cached copy of the
@@ -153,16 +174,24 @@ first check that release's verify-ca trust store in
 `src/net/tls/tls_rustls.rs`. The local change is not upstream's: if the
 release still adds the public roots under verify-ca, carry the change
 forward (for example in a vendored copy of that release) rather than drop
-it. Only when it is no longer needed, remove these together:
+it. Do the same with the TCP liveness change unless that release can set
+keepalive and a user timeout on its connections itself, and PRISM sets
+them that way. Only when neither is needed, remove these together:
 - this directory and `vendor/sqlx-core.patches/`;
 - both `[patch.crates-io]` entries;
 - the Dockerfile `COPY`;
 - the script, its tests, and its CI steps: the check, the `.crate`
-  download for the Python tests, and the advisory review.
+  download for the Python tests, and the advisory review;
+- `crates/qbit-prism-server/Cargo.toml`'s direct `sqlx-core = "=0.8.6"`
+  dependency (or move it with sqlx), and `Ledger::install_tcp_liveness`'s
+  call to `sqlx_core::net::set_tcp_liveness`
+  (`crates/qbit-prism-server/src/ledger/connect/liveness.rs`), replaced by
+  whatever sets keepalive and the user timeout instead.
 
 Keep both TLS regression test files, with their sqlx-core dev-dependency moved
 to the new version: `sqlx_tls_verify_ca.rs` fails if the local change is lost.
-`sqlx_pool_num_idle.rs` uses only sqlx's public pool API and can stay as it is.
+`sqlx_pool_num_idle.rs` uses only sqlx's public pool API and can stay as it is,
+and so can `sqlx_tcp_liveness.rs`, which reads the options from the kernel.
 
 ## Changing this copy
 

@@ -184,6 +184,65 @@ impl<S: Socket + ?Sized> Socket for Box<S> {
     }
 }
 
+/// TCP keepalive and user timeout for every TCP connection [`connect_tcp`]
+/// opens on Tokio once [`set_tcp_liveness`] has been called. Not upstream's:
+/// a local change of this copy.
+///
+/// Without these a connection whose peer vanished without a reset (a host
+/// powered off, packets dropped) is noticed only when the kernel gives up on
+/// unacknowledged data (`tcp_retries2`, at least 924.6 s by default) and,
+/// when nothing was left unacknowledged, never.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpLiveness {
+    /// Idle time before the first keepalive probe (`TCP_KEEPIDLE`).
+    pub idle: std::time::Duration,
+    /// Time between keepalive probes (`TCP_KEEPINTVL`; Linux and Android).
+    pub interval: std::time::Duration,
+    /// Unanswered probes before the connection is dropped (`TCP_KEEPCNT`;
+    /// Linux and Android, where a set user timeout decides instead).
+    pub count: u32,
+    /// How long sent data, keepalive probes included, may stay
+    /// unacknowledged before the connection is dropped (`TCP_USER_TIMEOUT`;
+    /// Linux and Android).
+    pub user_timeout: std::time::Duration,
+}
+
+static TCP_LIVENESS: std::sync::OnceLock<TcpLiveness> = std::sync::OnceLock::new();
+
+/// Set the process's [`TcpLiveness`] for every later [`connect_tcp`]. It is
+/// set once: setting the value in force again succeeds, and another value is
+/// refused with the one in force.
+pub fn set_tcp_liveness(liveness: TcpLiveness) -> Result<(), TcpLiveness> {
+    let current = *TCP_LIVENESS.get_or_init(|| liveness);
+    if current == liveness {
+        Ok(())
+    } else {
+        Err(current)
+    }
+}
+
+/// The process's [`TcpLiveness`], if [`set_tcp_liveness`] has set one.
+pub fn tcp_liveness() -> Option<TcpLiveness> {
+    TCP_LIVENESS.get().copied()
+}
+
+#[cfg(feature = "_rt-tokio")]
+fn apply_tcp_liveness(stream: &tokio::net::TcpStream) -> io::Result<()> {
+    let Some(liveness) = tcp_liveness() else {
+        return Ok(());
+    };
+    let socket = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new().with_time(liveness.idle);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let keepalive = keepalive
+        .with_interval(liveness.interval)
+        .with_retries(liveness.count);
+    socket.set_tcp_keepalive(&keepalive)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    socket.set_tcp_user_timeout(Some(liveness.user_timeout))?;
+    Ok(())
+}
+
 pub async fn connect_tcp<Ws: WithSocket>(
     host: &str,
     port: u16,
@@ -198,6 +257,7 @@ pub async fn connect_tcp<Ws: WithSocket>(
 
         let stream = TcpStream::connect((host, port)).await?;
         stream.set_nodelay(true)?;
+        apply_tcp_liveness(&stream)?;
 
         return Ok(with_socket.with_socket(stream).await);
     }

@@ -3661,12 +3661,14 @@ crash. Zero acknowledged-share loss on database-primary failure additionally
 requires synchronous standby flush and a promotion policy restricted to a
 standby containing acknowledged commits. An HA endpoint does not establish this
 by itself. Test primary failure and client reconnection using the actual
-replication, proxy, and storage configuration. The ledger's connections set no
-TCP keepalive or user timeout, so after an unclean primary loss whose fence
-leaves their established connections silent, restart both frontends once the
-writer endpoint has moved, as
+replication, proxy, and storage configuration. From 3.1.3 the ledger's
+connections set TCP keepalive and a 10 s TCP user timeout and ask the server for
+the same (#886), so after an unclean primary loss whose fence leaves their
+established connections silent, a frontend drops them within about 10 s and
+reconnects through the moved writer endpoint. Restart a frontend in the cases
 [the failover procedure's step 5](prism-ha-reference-architecture.md#promotion-fencing-and-the-stable-writer-endpoint)
-says.
+names: still failing a minute after the move, behind a proxy that keeps its
+connections open, or running 3.1.2 or earlier.
 
 ### Found blocks and the failover standby (#529)
 
