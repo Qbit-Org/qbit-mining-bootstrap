@@ -78,6 +78,11 @@ enum Command {
         #[command(subcommand)]
         command: ShareArchiveCommand,
     },
+    /// Report, verify, compress or decompress the stored canonical audit bodies.
+    AuditBodies {
+        #[command(subcommand)]
+        command: AuditBodiesCommand,
+    },
     /// Inspect unfinished block candidates, abandon a pending one, or recover accepted ones.
     Candidates {
         #[command(subcommand)]
@@ -239,6 +244,65 @@ impl RetentionArgs {
             check_duplicates: self.check_duplicates,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum AuditBodiesCommand {
+    /// Count the stored bodies by representation, with their decoded and
+    /// stored bytes and the table's sizes. Nothing is changed.
+    Status {
+        /// Also read the first bytes of every value PostgreSQL stores
+        /// compressed, which costs the whole value, instead of counting it
+        /// as raw.
+        #[arg(long)]
+        exact: bool,
+    },
+    /// Decode every stored body as the readers do and check it against its
+    /// row's digest. Nothing is changed; any failure fails the command.
+    Verify {
+        /// Only the envelopes, which are small to read: run after compress.
+        #[arg(long)]
+        envelopes_only: bool,
+    },
+    /// Rewrite raw bodies as zstd envelopes, one verified row per
+    /// transaction, resumable at any point. Only once every frontend,
+    /// public API and tool host reads envelopes.
+    Compress(AuditBodiesConvertArgs),
+    /// Rewrite envelopes back to raw bytes, one verified row per
+    /// transaction: before a rollback to a release that cannot read them.
+    Decompress(AuditBodiesConvertArgs),
+    /// Measure the zstd envelope and gzip -9 on stored bodies sampled over
+    /// the size range, against what the table holds now. Nothing is changed.
+    Benchmark {
+        /// How many bodies to sample, from 1 to 256; the median and the
+        /// largest are always among them.
+        #[arg(long, default_value_t = 8)]
+        sample: usize,
+    },
+}
+
+#[derive(Args)]
+struct AuditBodiesConvertArgs {
+    /// Do it. Without it, print what would be rewritten and the live
+    /// instances, change nothing and fail.
+    #[arg(long)]
+    confirm: bool,
+    /// Stop after this many rows.
+    #[arg(long)]
+    max_rows: Option<u64>,
+    /// Stop once the rows rewritten held this many stored bytes before.
+    #[arg(long)]
+    max_stored_bytes: Option<u64>,
+    /// The share of the time rows may take: after a row that took t, rest
+    /// t * (1 - duty cycle) / duty cycle. From 0.01 to 1.
+    #[arg(long, default_value_t = crate::ledger::audit_bodies::ConvertOptions::DEFAULT_DUTY_CYCLE,
+          value_parser = throttle_flag(crate::ledger::audit_bodies::ConvertOptions::check_duty_cycle))]
+    duty_cycle: f64,
+    /// Pause before a row while a standby, a replication slot or the WAL
+    /// archive is this many bytes or more behind, or cannot be read. 0 never
+    /// reads them: only while you watch replication and archiving yourself.
+    #[arg(long, default_value_t = crate::ledger::audit_bodies::ConvertOptions::DEFAULT_MAX_WAL_BACKLOG_BYTES)]
+    max_wal_backlog_bytes: u64,
 }
 
 #[derive(Subcommand)]
@@ -586,6 +650,7 @@ async fn run(command: Command, transition: Option<(Config, Config)>) -> Result<(
         Command::SubmissionHold { command } => submission_hold(command).await,
         Command::NodeIdentity { command } => node_identity(command).await,
         Command::ShareArchive { command } => share_archive(command).await,
+        Command::AuditBodies { command } => audit_bodies(command).await,
         Command::Candidates { command } => candidates(command).await,
         Command::CarryOwner { command } => carry_owner(command).await,
         Command::HeaderDifficulty { bits } => {
@@ -699,6 +764,7 @@ async fn run(command: Command, transition: Option<(Config, Config)>) -> Result<(
                     Duration::from_millis(100),
                 )?,
                 stop: Some(stop_on_signals()?),
+                body_codec: crate::ledger::audit_body::AuditBodyCodec::from_env()?,
             };
             let config = config::DatabaseConfig::from_env()?;
             let ledger_public_key = config::DatabaseConfig::ledger_public_key()?;
@@ -1189,13 +1255,17 @@ async fn share_archive(command: ShareArchiveCommand) -> Result<()> {
     use crate::ledger::archive;
 
     let config = config::DatabaseConfig::from_env()?;
+    // Read before connecting, so a misspelt codec is refused before any work.
+    let seal_codec = crate::ledger::audit_body::AuditBodyCodec::from_env()?;
     let ledger = crate::ledger::Ledger::connect_operator(&config.database_url, false).await?;
     let result = async {
         match command {
             ShareArchiveCommand::Plan { retention } => Ok(serde_json::to_value(
                 archive::plan(&ledger, &retention.options()).await?,
             )?),
-            ShareArchiveCommand::Seal { partition } => archive::seal(&ledger, &partition).await,
+            ShareArchiveCommand::Seal { partition } => {
+                archive::seal_with(&ledger, &partition, seal_codec).await
+            }
             ShareArchiveCommand::Archive {
                 partition,
                 dir,
@@ -1221,6 +1291,103 @@ async fn share_archive(command: ShareArchiveCommand) -> Result<()> {
     .await;
     ledger.pool.close().await;
     println!("{}", serde_json::to_string_pretty(&result?)?);
+    Ok(())
+}
+
+/// `audit-bodies` (#913): every command runs as the operator against the
+/// primary, with the frontends running, prints its result as JSON, and
+/// closes its pool whichever way it ends. `compress` and `decompress` write
+/// one line to stderr per row and per pause, and stop before the next row on
+/// SIGINT or SIGTERM.
+async fn audit_bodies(command: AuditBodiesCommand) -> Result<()> {
+    use crate::ledger::audit_bodies;
+    use crate::ledger::audit_body::AuditBodyCodec;
+
+    let config = config::DatabaseConfig::from_env()?;
+    let conversion = match &command {
+        AuditBodiesCommand::Compress(args) => Some((AuditBodyCodec::Zstd, args.confirm)),
+        AuditBodiesCommand::Decompress(args) => Some((AuditBodyCodec::Raw, args.confirm)),
+        _ => None,
+    };
+    // A dry run shows the instances heartbeating into this database: the
+    // database cannot tell which release each runs, so that is the
+    // operator's to check before --confirm. Read before connecting, so this
+    // command's own connection is not among them.
+    let instances = match conversion {
+        Some((_, false)) => {
+            let freshness =
+                crate::api::health_stale_after(crate::api::health_refresh_interval_from_env()?);
+            Some(live_instances(&config.database_url, freshness).await)
+        }
+        _ => None,
+    };
+    let stop = match conversion {
+        Some((_, true)) => Some(stop_on_signals()?),
+        _ => None,
+    };
+    let ledger = crate::ledger::Ledger::connect_operator(&config.database_url, false).await?;
+    let result = async {
+        match command {
+            AuditBodiesCommand::Status { exact } => audit_bodies::status(&ledger, exact).await,
+            AuditBodiesCommand::Verify { envelopes_only } => {
+                audit_bodies::verify(&ledger, envelopes_only, |failure| {
+                    eprintln!("audit-bodies verify: {failure}")
+                })
+                .await
+            }
+            AuditBodiesCommand::Benchmark { sample } => {
+                audit_bodies::benchmark(&ledger, sample).await
+            }
+            AuditBodiesCommand::Compress(args) | AuditBodiesCommand::Decompress(args) => {
+                let (to, _) = conversion.context("a conversion names its target")?;
+                let name = if to == AuditBodyCodec::Zstd {
+                    "compress"
+                } else {
+                    "decompress"
+                };
+                if !args.confirm {
+                    let status = audit_bodies::status(&ledger, false).await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "schema": "qbit.prism.audit-bodies-plan.v1",
+                            "command": name,
+                            "to": to.name(),
+                            "status": status,
+                            "live_instances": instances,
+                            "precondition": if to == AuditBodyCodec::Zstd {
+                                "every frontend, public API and tool host that reads this database or its replicas runs a release that reads envelopes; an older one answers 500 for every converted artifact"
+                            } else {
+                                "none: every release reads raw bodies"
+                            },
+                        }))?
+                    );
+                    bail!("nothing was changed; rerun audit-bodies {name} with --confirm");
+                }
+                let options = audit_bodies::ConvertOptions {
+                    to,
+                    max_rows: args.max_rows,
+                    max_stored_bytes: args.max_stored_bytes,
+                    duty_cycle: args.duty_cycle,
+                    max_wal_backlog_bytes: args.max_wal_backlog_bytes,
+                    stop,
+                };
+                audit_bodies::convert(&ledger, &options, |line| {
+                    eprintln!("audit-bodies {name}: {line}")
+                })
+                .await
+            }
+        }
+    }
+    .await;
+    ledger.pool.close().await;
+    let result = result?;
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    let failed = result["failed"].as_u64().unwrap_or(0);
+    ensure!(
+        failed == 0,
+        "{failed} stored audit bodies failed verification"
+    );
     Ok(())
 }
 

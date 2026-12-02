@@ -489,6 +489,7 @@ fn options(stop: Option<watch::Receiver<bool>>) -> ImportAuditsOptions {
         write_timeout: TEST_WRITE_TIMEOUT,
         lock_timeout: TEST_LOCK_TIMEOUT,
         stop,
+        ..ImportAuditsOptions::default()
     }
 }
 

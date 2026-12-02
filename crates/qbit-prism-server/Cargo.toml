@@ -48,6 +48,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+# Stored audit bodies (#913): one zstd frame inside the envelope that
+# `canonical_audit_bytes` may hold. Default features off: no legacy (pre-1.0)
+# frame decoders and no dictionary builder.
+zstd = { version = "0.14", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
