@@ -1021,6 +1021,11 @@ struct PendingReferences {
     pinned: Vec<(DeferredPin, i64, Vec<String>)>,
     /// Deferred shares in the partition that no longer pin it.
     released: i64,
+    /// Pool blocks with no solver stored whose solving share is in the
+    /// partition: the count and the first [`NAMED_BLOCKS`] block hashes.
+    unattributed: (i64, Vec<String>),
+    /// The partition, for the command the refusal names.
+    partition_name: String,
 }
 
 impl PendingReferences {
@@ -1041,8 +1046,20 @@ impl PendingReferences {
             }
             parts.push(pin.deferred_pin_detail(*shares, &named));
         }
+        let (blocks, hashes) = &self.unattributed;
+        if *blocks > 0 {
+            let mut named = hashes.join(", ");
+            let more = blocks - i64::try_from(hashes.len()).unwrap_or(i64::MAX);
+            if more > 0 {
+                named.push_str(&format!(" and {more} more"));
+            }
+            parts.push(format!(
+                "{blocks} pool block(s) have no solver stored, and their solving share is in this partition ({named}): the blocks page and both leaderboards read the solver from here until it is stored, so run share-archive seal {}, which stores it",
+                self.partition_name
+            ));
+        }
         if parts.is_empty() {
-            let mut detail = "no unfinished block candidates name a share_id in this partition or read their payout window from it, and no deferred share in it can be credited again".to_owned();
+            let mut detail = "no unfinished block candidates name a share_id in this partition or read their payout window from it, no deferred share in it can be credited again, and every pool block whose solving share is in it has its solver stored".to_owned();
             if self.released > 0 {
                 detail.push_str(&format!(
                     " ({} deferred share(s) in it belong to mature blocks whose candidates are settled)",
@@ -1052,7 +1069,10 @@ impl PendingReferences {
             return Condition::clear(NAME, detail);
         }
         let detail = parts.join("; ");
-        if self.outbox > 0 || self.pinned.iter().any(|(pin, ..)| !pin.unknown()) {
+        if self.outbox > 0
+            || self.unattributed.0 > 0
+            || self.pinned.iter().any(|(pin, ..)| !pin.unknown())
+        {
             Condition::blocked(NAME, detail)
         } else {
             Condition::unknown(NAME, detail)
@@ -1061,9 +1081,11 @@ impl PendingReferences {
 }
 
 /// Unfinished outbox rows and deferred shares that name a `share_id` the
-/// partition holds, each deferred share classified by [`DeferredPin`]. Both
-/// probes go through the leaf's own `UNIQUE (share_id)` index, one descent
-/// per referencing row. The deferred shares, their candidates and their
+/// partition holds, each deferred share classified by [`DeferredPin`], and
+/// the pool blocks whose solver is not stored and whose solving share the
+/// partition holds. The first two probes go through the leaf's own
+/// `UNIQUE (share_id)` index, one descent per referencing row, and the third
+/// through its accepted-block-suffix index, one per block without a solver. The deferred shares, their candidates and their
 /// blocks' chain and maturity states are this node's own (the first two are
 /// local tables, and peer sync keeps the third's states local), so on a dual
 /// writer each node judges its partitions by its own rows.
@@ -1118,8 +1140,34 @@ async fn pending_references(
             record.partition_name
         )
     })?;
+    // A block whose solver columns are NULL is attributed by the dashboards
+    // from the attached ledger (the same lookup as migration 016's landing
+    // trigger and its batch): its solver would be lost with this partition.
+    let unattributed = sqlx::query(&format!(
+        "SELECT count(*)::bigint AS blocks,\
+           (array_agg(b.block_hash ORDER BY b.block_hash COLLATE \"C\"))[1:{NAMED_BLOCKS}] AS named \
+         FROM qbit_pool_blocks b WHERE b.solver_share_id IS NULL \
+           AND EXISTS(SELECT 1 FROM {partition_name} p WHERE p.accepted AND length(p.share_id)>=65 \
+             AND lower(right(p.share_id,64))=b.block_hash)",
+        partition_name = record.partition_name,
+    ))
+    .fetch_one(&mut *connection)
+    .await
+    .with_context(|| {
+        format!(
+            "reading the pool blocks whose unstored solver is in {}",
+            record.partition_name
+        )
+    })?;
     let mut references = PendingReferences {
         outbox,
+        unattributed: (
+            unattributed.try_get("blocks")?,
+            unattributed
+                .try_get::<Option<Vec<String>>, _>("named")?
+                .unwrap_or_default(),
+        ),
+        partition_name: record.partition_name.clone(),
         ..PendingReferences::default()
     };
     let mut counted = std::collections::HashMap::new();
@@ -1682,9 +1730,15 @@ async fn partition_plan(
 /// [`maintenance_connection`] and not through the pool: a seal that timed
 /// out on every attempt would leave `sealed_at` unset and the partition
 /// impossible to detach.
+///
+/// First it stores the solver of every pool block that has none and whose
+/// solving share is online ([`attribute_block_solvers`]), so the dashboards
+/// keep a block's solver once the partition holding its solving share is
+/// gone: the fifth condition refuses the partition until they are stored.
 pub async fn seal(ledger: &Ledger, partition_name: &str) -> Result<Value> {
     check_partition_name(partition_name)?;
     let record = catalog_row(&mut *ledger.acquire().await?, partition_name).await?;
+    let solvers_attributed = attribute_block_solvers(ledger).await?;
     let mut sealed = 0i64;
     let mut sealed_bytes = 0i64;
     let mut cursor = String::new();
@@ -1757,7 +1811,56 @@ pub async fn seal(ledger: &Ledger, partition_name: &str) -> Result<Value> {
         "sealed_bytes": sealed_bytes,
         "unsealed_remaining": unsealed,
         "sealed_at": recorded,
+        "solvers_attributed": solvers_attributed,
     }))
+}
+
+/// Store the solver of every pool block that has none and whose solving
+/// share is online: migration 016's own attribution statement
+/// ([`super::migration::block_solvers::BATCH`]), the lookup its landing
+/// trigger and the dashboards' fallback make, at most
+/// [`super::migration::block_solvers::BLOCKS`] blocks per statement in
+/// `block_hash` order. Returns how many it stored.
+///
+/// A block lands with its solver columns NULL when no accepted share ending
+/// in its hash is online yet: a deferred share is credited at confirmation,
+/// after the landing, and nothing writes the columns later. Until they are
+/// written the dashboards read the solver from the ledger, so they would
+/// lose it with the partition. On a dual writer the peer sync carries a
+/// block's columns as the peer had them and never updates the row, so each
+/// node stores its own.
+///
+/// Beside a serving frontend: each statement is its own transaction on a
+/// pooled connection, under the pool's statement timeout. It takes a row
+/// lock (`FOR NO KEY UPDATE`) on the blocks it attributes, at most a batch
+/// and only those with NULL columns, until that statement commits. Only a
+/// writer of one of those rows waits for it (the reconciler's and a
+/// settlement's `FOR UPDATE` reads, a confirmation or a deactivation), for
+/// one statement's probes; it waits in turn for such a writer's
+/// transaction. The update changes no chain state, so the carry-forward
+/// trigger does nothing, and a confirmed block already has its publication
+/// ordinal. The `WHERE solver_share_id IS NULL` keeps it idempotent.
+pub async fn attribute_block_solvers(ledger: &Ledger) -> Result<i64> {
+    use super::migration::block_solvers::{BATCH, BLOCKS};
+    let mut connection = ledger.acquire().await?;
+    let mut after = String::new();
+    let mut attributed = 0i64;
+    loop {
+        let (last, solved): (Option<String>, i64) = sqlx::query_as(BATCH)
+            .bind(&after)
+            .bind(BLOCKS)
+            .fetch_one(&mut *connection)
+            .await
+            .with_context(|| {
+                format!(
+                    "storing the solvers of pool blocks without one, after block_hash {after:?}"
+                )
+            })?;
+        let Some(last) = last else { break };
+        attributed += solved;
+        after = last;
+    }
+    Ok(attributed)
 }
 
 // ---------------------------------------------------------------------------

@@ -346,17 +346,18 @@ async fn land_block(ledger: &Ledger, nonce: u32) -> Result<Landed> {
 // ---------------------------------------------------------------------------
 
 /// Enqueue and claim a block found at `height` on the window the ledger
-/// holds now, its solving share `solver` deferred: written to
+/// holds now, its solving share deferred: a share of `miner` whose ID ends
+/// in the block's hash, as a solving share's does, written to
 /// `qbit_prism_deferred_shares` with the candidate, as the below-target and
 /// capture paths write it, and credited only when the block confirms.
-/// Returns the claim with its parts and the bundle, for a later claim of the
-/// same row.
+/// Returns the claim with its parts, the bundle, for a later claim of the
+/// same row, and the solving share.
 async fn claim_deferred_share_block(
     ledger: &Ledger,
-    solver: AcceptedShare,
+    miner: &str,
     height: u64,
     nonce: u32,
-) -> Result<(CandidateClaim, AuditBundle)> {
+) -> Result<(CandidateClaim, AuditBundle, AcceptedShare)> {
     let snapshot = ledger.snapshot(100).await?;
     let (coinbase_key, ledger_key) = keys();
     let bundle = build_audit_bundle(
@@ -378,8 +379,14 @@ async fn claim_deferred_share_block(
         snapshot.payout_revision,
         nonce,
     )?;
-    candidate.deferred_share = Some(solver);
     let block_hash = candidate.block_hash.clone();
+    let solver = AcceptedShare {
+        share_id: format!("worker:{block_hash}"),
+        miner_id: miner.to_owned(),
+        order_key: miner.to_owned(),
+        ..share(0)
+    };
+    candidate.deferred_share = Some(solver.clone());
     ledger.enqueue_candidate(candidate).await?;
     let claim = ledger
         .claim_candidate(60)
@@ -390,7 +397,7 @@ async fn claim_deferred_share_block(
         "claimed {} instead of the deferred-share block {block_hash}",
         claim.candidate.block_hash
     );
-    Ok((claim.with_bundle(bundle.clone()), bundle))
+    Ok((claim.with_bundle(bundle.clone()), bundle, solver))
 }
 
 /// One reconciler pass that observed `block_hash` at `tip`.
@@ -436,6 +443,86 @@ async fn deferred_share_ledger_rows(pool: &PgPool, share_id: &str) -> Result<i64
 async fn deferred_share_candidate_state(pool: &PgPool, block_hash: &str) -> Result<String> {
     Ok(
         sqlx::query_scalar("SELECT state FROM qbit_block_candidate_outbox WHERE block_hash=$1")
+            .bind(block_hash)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+/// What the four dashboard read models say of `block_hash`'s solver: the
+/// recipient on the blocks page and on the pool snapshot's latest block, and
+/// the blocks found that the three-hour and the reward leaderboards count
+/// for `miner`. The queries are the API's own files.
+async fn deferred_share_solver_dashboards(
+    pool: &PgPool,
+    block_hash: &str,
+    miner: &str,
+) -> Result<[Value; 4]> {
+    let blocks: Value = sqlx::query_scalar(include_str!("../src/api/queries/dashboard_blocks.sql"))
+        .bind(50i64)
+        .bind(0i64)
+        .bind("all")
+        .fetch_one(pool)
+        .await?;
+    let row = blocks["rows"]
+        .as_array()
+        .context("the blocks page has no rows array")?
+        .iter()
+        .find(|row| row["hash"] == block_hash)
+        .context("the block is absent from the blocks page")?
+        .clone();
+    let snapshot: Value = sqlx::query_scalar(include_str!(
+        "../src/api/queries/dashboard_pool_snapshot.sql"
+    ))
+    .bind("100")
+    .fetch_one(pool)
+    .await?;
+    let three_hour: Value =
+        sqlx::query_scalar(include_str!("../src/api/queries/dashboard_leaderboard.sql"))
+            .bind(None::<String>)
+            .bind(50i64)
+            .bind(0i64)
+            .fetch_one(pool)
+            .await?;
+    let reward: Value = sqlx::query_scalar(include_str!(
+        "../src/api/queries/dashboard_reward_leaderboard.sql"
+    ))
+    .bind("100")
+    .bind(None::<String>)
+    .bind(None::<String>)
+    .bind(50i64)
+    .bind(0i64)
+    .fetch_one(pool)
+    .await?;
+    let found = |board: &Value, field: &str| {
+        board["rows"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["recipient_id"] == miner))
+            .map_or(Value::Null, |row| row[field].clone())
+    };
+    Ok([
+        row["solver_recipient_id"].clone(),
+        snapshot["latest_block"]["solver_recipient_id"].clone(),
+        found(&three_hour, "blocks_found"),
+        found(&reward, "blocks_found_total"),
+    ])
+}
+
+/// What [`deferred_share_solver_dashboards`] reads when the solver is `miner`
+/// and the block is its one find.
+fn deferred_share_solver_seen(miner: &str) -> [Value; 4] {
+    [
+        Value::from(miner),
+        Value::from(miner),
+        Value::from(1),
+        Value::from(1),
+    ]
+}
+
+/// The block's stored solver miner, NULL while none is stored.
+async fn deferred_share_stored_solver(pool: &PgPool, block_hash: &str) -> Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT solver_miner_id FROM qbit_pool_blocks WHERE block_hash=$1")
             .bind(block_hash)
             .fetch_one(pool)
             .await?,
@@ -1199,8 +1286,7 @@ async fn a_deferred_share_pins_its_partition_until_its_block_is_mature() -> Resu
         let ledger = db.ledger("deferred-mature-a").await?;
         let root = tempfile::tempdir()?;
         ledger.append(share(1), None).await?;
-        let solver = share(9);
-        let (claim, _) = claim_deferred_share_block(&ledger, solver.clone(), 101, 1460).await?;
+        let (claim, _, solver) = claim_deferred_share_block(&ledger, "m1", 101, 1460).await?;
         let block = claim.candidate.block_hash.clone();
         ledger.land_candidate(&claim, &ledger_public_key()).await?;
         ledger.finish_candidate(&claim, true, None).await?;
@@ -1219,11 +1305,46 @@ async fn a_deferred_share_pins_its_partition_until_its_block_is_mature() -> Resu
             "the deferred share was credited outside {P0}"
         );
         move_horizon_past_p0(&ledger.pool).await?;
+        // The solver's newest share, heavy enough to be the whole reward
+        // window, so both leaderboards list its miner.
+        ledger
+            .append(
+                AcceptedShare {
+                    share_id: format!("worker:{:064x}", 77),
+                    miner_id: "m1".into(),
+                    order_key: "m1".into(),
+                    share_difficulty: 1000,
+                    ..share(0)
+                },
+                None,
+            )
+            .await?;
+        // The block landed before its share was credited, so no solver is
+        // stored on it, and the dashboards read it from this partition.
+        ensure!(
+            deferred_share_stored_solver(&ledger.pool, &block).await?.is_none(),
+            "the deferred-share block landed with a solver"
+        );
+        let report = archive::plan(&ledger, &retention(0)).await?;
+        let references = condition(entry(&report, P0), "pending_references");
+        ensure!(
+            references.status == "blocked"
+                && references.detail.contains(&format!(
+                    "1 pool block(s) have no solver stored, and their solving share is in this partition ({block})"
+                ))
+                && references.detail.contains("run share-archive seal qbit_share_ledger_p0"),
+            "a block whose solver is only in {P0} did not pin it by name: {references:?}"
+        );
         // Sealed, archived and verified up front, so the detach below is
         // refused for this condition alone and not for a missing step. The
         // archive stays current: the reorganisation's repeat credit below
-        // writes no row.
-        archive::seal(&ledger, P0).await?;
+        // writes no row. The seal stores the solver.
+        let sealed = archive::seal(&ledger, P0).await?;
+        ensure!(sealed["solvers_attributed"] == 1, "{sealed}");
+        ensure!(
+            deferred_share_stored_solver(&ledger.pool, &block).await?.as_deref() == Some("m1"),
+            "the seal did not store the block's solver"
+        );
         archive::archive(&ledger, P0, root.path(), false, "operator-a").await?;
         archive::verify(&ledger, P0, root.path()).await?;
 
@@ -1302,12 +1423,42 @@ async fn a_deferred_share_pins_its_partition_until_its_block_is_mature() -> Resu
                 && p0.eligible,
             "a mature block's deferred share still pinned {P0}: {p0:?}"
         );
+        let dashboards = deferred_share_solver_dashboards(&ledger.pool, &block, "m1").await?;
+        ensure!(
+            dashboards == deferred_share_solver_seen("m1"),
+            "the dashboards do not show the block's solver before the detach: {dashboards:?}"
+        );
+        // A block whose solving share entered the partition after its seal
+        // has no solver stored either: the detach refuses by name until a
+        // second seal stores it.
+        sqlx::query("UPDATE qbit_pool_blocks SET solver_miner_id=NULL,solver_share_id=NULL,solver_share_difficulty=NULL,solver_network_difficulty=NULL WHERE block_hash=$1")
+            .bind(&block)
+            .execute(&ledger.pool)
+            .await?;
+        let error = archive::detach(&ledger, P0, &retention(0))
+            .await
+            .expect_err("detached a partition holding a block's only record of its solver")
+            .to_string();
+        ensure!(
+            error.contains("pending_references")
+                && error.contains("1 pool block(s) have no solver stored")
+                && error.contains(&block),
+            "{error}"
+        );
+        let sealed = archive::seal(&ledger, P0).await?;
+        ensure!(sealed["solvers_attributed"] == 1, "{sealed}");
         let detached = archive::detach(&ledger, P0, &retention(0)).await?;
         ensure!(detached["action"] == "detached", "{detached}");
         archive::drop_partition(&ledger, P0, root.path()).await?;
         ensure!(
             deferred_share_ledger_rows(&ledger.pool, &solver.share_id).await? == 0,
             "the deferred share's row is still online after the drop"
+        );
+        // The four dashboards still name the solver and count the find.
+        let dashboards = deferred_share_solver_dashboards(&ledger.pool, &block, "m1").await?;
+        ensure!(
+            dashboards == deferred_share_solver_seen("m1"),
+            "the dashboards lost the block's solver with its partition: {dashboards:?}"
         );
 
         // After the drop: the reconciler passes over the mature block, the
@@ -1395,9 +1546,8 @@ async fn an_unfinished_candidate_keeps_its_mature_blocks_deferred_share_pinned()
     let result = async {
         let ledger = db.ledger("deferred-unfinished-a").await?;
         ledger.append(share(1), None).await?;
-        let solver = share(9);
-        let (claim, bundle) =
-            claim_deferred_share_block(&ledger, solver.clone(), 101, 1461).await?;
+        let (claim, bundle, solver) =
+            claim_deferred_share_block(&ledger, "m1", 101, 1461).await?;
         let block = claim.candidate.block_hash.clone();
         // Offered and landed, then kept for reconciliation, as a post-offer
         // processing failure after the landing leaves it.
@@ -1459,6 +1609,10 @@ async fn an_unfinished_candidate_keeps_its_mature_blocks_deferred_share_pinned()
             "the late finish credited the deferred share a second time"
         );
         ensure!(deferred_share_candidate_state(&ledger.pool, &block).await? == "submitted");
+        // The block landed before its share was credited: the seal stores
+        // its solver, which is in this partition.
+        let sealed = archive::seal(&ledger, P1).await?;
+        ensure!(sealed["solvers_attributed"] == 1, "{sealed}");
         let report = archive::plan(&ledger, &retention(0)).await?;
         let references = condition(entry(&report, P1), "pending_references");
         ensure!(
@@ -1494,7 +1648,7 @@ async fn a_deferred_share_of_a_block_that_stays_inactive_keeps_its_partition() -
     let result = async {
         let ledger = db.ledger("deferred-inactive-a").await?;
         ledger.append(share(1), None).await?;
-        let (claim, _) = claim_deferred_share_block(&ledger, share(9), 101, 1462).await?;
+        let (claim, ..) = claim_deferred_share_block(&ledger, "m1", 101, 1462).await?;
         let block = claim.candidate.block_hash.clone();
         ledger.land_candidate(&claim, &ledger_public_key()).await?;
         ledger.finish_candidate(&claim, true, None).await?;
@@ -1542,12 +1696,11 @@ async fn a_deferred_share_whose_block_never_landed_is_unknown_not_clear() -> Res
     let result = async {
         let ledger = db.ledger("deferred-unknown-a").await?;
         ledger.append(share(1), None).await?;
-        let solver = share(9);
+        let (claim, _, solver) = claim_deferred_share_block(&ledger, "m1", 101, 1463).await?;
+        let block = claim.candidate.block_hash.clone();
         // The share is in the partition, which a deferred share otherwise
         // only reaches once its block has confirmed.
-        ledger.append(solver.clone(), None).await?;
-        let (claim, _) = claim_deferred_share_block(&ledger, solver, 101, 1463).await?;
-        let block = claim.candidate.block_hash.clone();
+        ledger.append(solver, None).await?;
         ledger
             .finish_candidate(&claim, false, Some("never offered (test)"))
             .await?;
