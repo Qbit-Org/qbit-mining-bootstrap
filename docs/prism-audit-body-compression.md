@@ -221,12 +221,13 @@ touch an envelope. No schema migration and no capability are added, so any
 
 1. **Deploy readers everywhere.** Every frontend, every `public-api` (the
    public replica's readers included) and every host that runs operator tools
-   against the database runs this release or a later one. Writes stay raw:
-   `PRISM_AUDIT_BODY_CODEC` is unset.
-2. **Measure.** On a restored copy of each node's database, run
-   `audit-bodies status` and `audit-bodies benchmark` (below), and decide the
-   disk plan for each node: the column is local to each database, so each
-   node has its own rows and its own figures.
+   against any node's database runs this release or a later one. Writes stay
+   raw: `PRISM_AUDIT_BODY_CODEC` is unset.
+2. **Measure.** Run `audit-bodies status` on each node's primary and
+   `audit-bodies benchmark` on a restored copy of each node's database
+   (below), and decide the disk plan for each node: the column's values are
+   local to each database, so each node has its own values and its own
+   figures.
 3. **Enable compressed writes** for `share-archive seal` and `import-audits`
    by running them with `PRISM_AUDIT_BODY_CODEC=zstd`. The setting is read by
    those two commands only; frontends never write the column.
@@ -236,9 +237,11 @@ touch an envelope. No schema migration and no capability are added, so any
 
 The database cannot tell which release each reader runs: heartbeats carry no
 release, and the public replica's readers write nothing. `compress` without
-`--confirm` prints the instances heartbeating into the database and the
-precondition, changes nothing and fails; checking the releases is the
-operator's step.
+`--confirm` prints the instances heartbeating into the database it runs
+against and the precondition, changes nothing and fails. The instances table
+is local to each node too, so a dry run on one node never shows another
+node's readers. Checking the releases is the operator's step, made on each
+node's primary before converting that node.
 
 **Rollback.** Once any envelope exists, the floor for a rollback that keeps
 every artifact readable is the first release with this change. To go below
@@ -266,9 +269,10 @@ converted back, and proven gone, only on that node.
 3. On each node's primary, run `audit-bodies decompress --confirm`, in
    batches (`--max-new-stored-bytes`) with a `VACUUM` between them if space
    is tight, and rerun it until it reports `outcome: complete` and exits 0
-   there. Until then it fails, and counts what it left in `remaining`: busy
-   rows, damaged
-   envelopes, rows written during the run that its last look counted without
+   there, or until the only rows it leaves are damaged envelopes that cannot
+   be repaired (step 4). Until then it fails, and counts what it left in
+   `remaining`: busy rows, damaged envelopes, rows written during the run
+   that its last look counted without
    reading them (they may be raw: a raw seal still running counts there, and
    a rerun settles it), or a batch limit. A run that ends in an error prints
    its summary too, so what it converted before the error is known; if the
@@ -282,9 +286,33 @@ converted back, and proven gone, only on that node.
    node. This is the proof that no envelope is left: it also sees an
    envelope committed after `decompress` last looked, by a seal or an import
    whose transaction was already open while it ran, which step 1 prevents
-   from then on. A damaged envelope answers 500 on every release, this one included;
-   `decompress` lists it and leaves it to be investigated.
-5. Roll back, once step 4 holds on every node.
+   from then on.
+
+   A damaged envelope keeps both steps from finishing: `decompress` lists it
+   under `damaged`, leaves it and fails, and `status --exact` still counts
+   it (in `envelope.rows`, or in `unreadable_envelopes.rows` when its header
+   does not parse). It already answers 500 on every release, this one
+   included. Repair it the way
+   [Converting existing rows](#converting-existing-rows) repairs a raw row
+   that fails its digest, with the codec unset so the row is written raw:
+   set its `canonical_audit_bytes` to NULL, then run `import-audits` again
+   from its sidecar or body (an imported legacy row), or `share-archive seal`
+   for its partition (a native row whose shares are still online). Then
+   rerun steps 3 and 4. If a row cannot be repaired, the rollback cannot make
+   it worse, and on that node the proof is instead: a last
+   `decompress --confirm` run whose `remaining` holds only those rows
+   (`busy` and `written_behind` 0, `damaged` their count, each listed by
+   block hash), then `status --exact` with `unclassified.rows` 0 and
+   `envelope.rows` plus `unreadable_envelopes.rows` equal to that count.
+5. Roll back, once step 4 holds on every node and every standby has caught
+   up with it. A standby can still be replaying the `decompress` WAL, by up
+   to `--max-wal-backlog-bytes` or more when its replay is held back, and an
+   older reader that reads from it answers 500 for every envelope it still
+   holds. After the proof, read `pg_current_wal_lsn()` on each node's
+   primary, then wait until every standby of that primary has replayed past
+   that position: `replay_lsn` in `pg_stat_replication` on the primary, or
+   `pg_last_wal_replay_lsn()` on a cascaded standby, which the primary does
+   not show.
 
 A rollback without this keeps the pool running, with 500 for every converted
 artifact until a reader release returns.
@@ -421,10 +449,24 @@ WAL. The WAL of the conversion is about the old stored size plus the new one:
 with full-page writes, the first change to each old TOAST page after a
 checkpoint (marking its chunks dead) logs the whole page.
 
-The figures are per node, since each node converts its own database's rows.
-For one node's database, with S the stored bytes of its rows to convert
-(`status`'s `raw.stored_bytes` on that node's primary) and E their size as
-envelopes (the projection of `benchmark` on a restored copy of it):
+The figures are per node, since each node converts its own database's
+values. For one node's database, S is the stored bytes of its raw values,
+the ones to convert, and E their size as envelopes (`benchmark`'s
+`corpus.projected_zstd_envelope_bytes`, on a restored copy of that node's
+database). Take S from `status` on that node's primary, before the
+conversion:
+
+- Plain `status`: `raw.stored_bytes` plus `unclassified.stored_bytes`. Plain
+  `status` does not read the first bytes of a value PostgreSQL stores
+  compressed in more than 1 MiB, so most of a corpus of large raw bodies is
+  counted as unclassified, and `raw.stored_bytes` alone is a small part of
+  S. Every unclassified value is raw, apart from the rare envelope
+  PostgreSQL stored compressed in more than 1 MiB, so the sum is S or a
+  little more.
+- `status --exact`: `raw.stored_bytes` is S exactly, but it reads every
+  stored value whole, about S of reads on the primary.
+
+Then:
 
 - **Table growth at the peak, per copy:** at most E, the new envelopes
   appended before any dead space is reused; less once autovacuum has run, or
@@ -489,7 +531,9 @@ that node's.
 # On each node's primary: counts, decoded and stored bytes per
 # representation, and the table's sizes, of that node's database. Reads the
 # first bytes of values stored uncompressed or in at most 1 MiB and
-# reports the rest as unclassified; --exact reads every value's.
+# reports the rest as unclassified; --exact reads every value's. Before a
+# conversion, S is raw plus unclassified stored_bytes (see "Disk, WAL and
+# getting space back").
 qbit-prism-server audit-bodies status
 
 # On a restored copy of each node's database: zstd and gzip -9 on sampled
@@ -497,10 +541,11 @@ qbit-prism-server audit-bodies status
 # them; a value stored compressed in more than 1 MiB is ranked by its own
 # length), against what the table holds, with the read cost of each and a
 # projection for the corpus. Memory: about four times the largest sampled
-# body.
+# body, as for compress; peak_rss_bytes reports what it took.
 qbit-prism-server audit-bodies benchmark --sample 16
 
-# What a conversion would do, the instances heartbeating into the database,
+# What a conversion would do, the instances heartbeating into that node's
+# database (check their releases there; another node's readers do not show),
 # and the new space it takes: for compress new_value_bytes_upper_bound, the
 # most its values can take (every body not known to be an envelope with each
 # envelope's header and zstd's worst case, since an envelope is written even
@@ -514,15 +559,16 @@ qbit-prism-server audit-bodies compress
 qbit-prism-server audit-bodies compress --confirm --max-new-stored-bytes 4000000000
 psql "$PRISM_DATABASE_URL" -c 'VACUUM (VERBOSE, TRUNCATE false) qbit_pool_audit_bundles'
 qbit-prism-server audit-bodies compress --confirm
+psql "$PRISM_DATABASE_URL" -c 'VACUUM (VERBOSE, TRUNCATE false) qbit_pool_audit_bundles'
 
 # On each node's primary: decode every envelope of that node's database and
 # check it against its digest and metadata columns. A raw row is not
 # checked, but a value PostgreSQL stores compressed in more than 1 MiB is
 # read whole to learn that it is raw: before or during a conversion that is
 # most of the stored corpus; after one, little beyond the envelopes. Without
-# --envelopes-only, every stored body is checked. It
-# fails on a damaged row (failures) and on a row it could not check for lack
-# of memory (unchecked_rows).
+# --envelopes-only, every stored body is checked. It fails on a damaged row
+# (failures) and on a row it could not check for lack of memory
+# (unchecked_rows).
 qbit-prism-server audit-bodies verify --envelopes-only
 
 # New seals and imports as envelopes.
