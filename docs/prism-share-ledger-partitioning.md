@@ -42,7 +42,9 @@ rebuilt from the ledger at read time.
 5. an unfinished block candidate references it, or it holds a deferred
    share that can still be credited again: one whose candidate is
    unfinished, or whose block is not both `confirmed` and `mature` on this
-   node (see [Deferred shares and the fifth rule](#deferred-shares-and-the-fifth-rule)).
+   node, or it holds the solving share of a pool block whose solver is not
+   stored on the block row, which `share-archive seal` stores (see
+   [Deferred shares and the fifth rule](#deferred-shares-and-the-fifth-rule)).
 
 Everything above is a property of a whole partition, checked by
 `share-archive plan`, and a partition leaves only when all five clear.
@@ -387,8 +389,47 @@ pool-block row reach the node by sync, its deferred row never does. A
 nothing there (the same two paths, the same guards), and its own `plan`
 keeps refusing every partition that holds any deferred share, as before.
 
+**A block's solver is stored before its partition leaves.** Migration
+016's landing trigger stores a block's solver (`solver_*` on
+`qbit_pool_blocks`) from the latest accepted share whose ID ends in the
+block's hash, and the dashboards fall back to that same lookup in the
+attached ledger while the columns are NULL. A block lands with them NULL
+whenever no such share is online at its landing, and nothing writes them
+later: a deferred share is credited at confirmation, after the landing;
+a bootstrap-window or block-only block's proof is no credited share; a
+2.x block whose share 016's batch found nowhere; and, on a dual writer, a
+peer's block that arrived before this node held its solving share (the
+sync carries the peer's columns as the peer had them and never updates
+the row, so each node stores its own). Only blocks whose solving share
+does enter the ledger, the deferred ones here or on the peer, have it in
+a partition; the others pin nothing and show no solver, as before.
+While a deferred share pinned its partition for good the fallback always
+found it; with that pin released, the blocks page and both leaderboards
+would have lost the solver with the partition. So the fifth condition
+also names every pool block whose solver is NULL and whose solving share
+the partition holds, by the dashboards' own suffix lookup, and refuses
+the partition until it is stored. `share-archive seal` stores it first,
+with migration 016's own attribution statement, at most 128 blocks per
+statement and each statement its own transaction, idempotent on
+`solver_share_id IS NULL`. Seal is the step for it: it is the step that
+stores what must outlive the partition's rows (the audit bytes), it runs
+while those rows are online, it is idempotent and safe to repeat, and it
+keeps `plan` an exact prediction of `detach`, which writes nothing but
+the DDL and the catalog. Beside a serving frontend each statement holds a
+`FOR NO KEY UPDATE` lock on the blocks it attributes until it commits;
+only a writer of one of those rows (the reconciler's or a settlement's
+`FOR UPDATE` read, a confirmation, a deactivation) waits, for one
+statement.
+
 **Open follow-ups.**
 
+- *Storing the solver when the deferred share is credited.*
+  `credit_deferred_share` could write the block's `solver_*` columns in
+  the same transaction as the append, so they never stay NULL and the
+  seal's attribution has nothing left to do. It is not in 3.1.2 because
+  it changes the confirmation's transaction, the landing and credit code
+  that the release has already run in production, and the seal covers
+  every block before its partition can leave.
 - *A credited share whose block is inactive for good.* It stays pinned:
   nothing on this node proves that the block will never return. The
   recommended rule: release it once the active chain has buried the

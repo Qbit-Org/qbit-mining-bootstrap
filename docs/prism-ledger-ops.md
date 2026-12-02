@@ -4399,7 +4399,17 @@ and a partition leaves only when all five clear.
    - `<n> deferred share(s) belong to blocks with no qbit_pool_blocks row on this node (<blocks>): a later landing or adoption of such a block credits its share, so whether it can be credited again is unknown; find out why the block never landed here before this partition leaves`
    - `<n> deferred share(s) belong to a candidate or block in a state this rule does not recognise (<block> (candidate <state>, block <chain state> and <maturity state>), ...), so whether they can be credited again is unknown; investigate them before this partition leaves`
 
-   The first three are `blocked`; the last two are `unknown`, never `clear`.
+   - `<n> pool block(s) have no solver stored, and their solving share is in this partition (<blocks>): the blocks page and both leaderboards read the solver from here until it is stored, so run share-archive seal <partition>, which stores it`
+
+   The last part is the block's solver, not its deferred share: a block that
+   landed before its solving share was credited (every deferred-share block)
+   has no `solver_*` columns, and the dashboards read its solver from the
+   attached ledger until they are written, so the partition holding that
+   share stays until `seal` stores it. On a dual writer each node stores its
+   own, since the peer sync never updates a block row it copied.
+
+   The first three deferred-share parts and the solver part are `blocked`;
+   the other two are `unknown`, never `clear`.
    Beside a blocked part, or an unfinished candidate, the condition is
    `blocked`, and an unknown part still says so in its own words.
    The unfinished-candidate part keeps its wording, `<n> unfinished block
@@ -4407,8 +4417,9 @@ and a partition leaves only when all five clear.
    from it; let the outbox finish or reconcile it first`, and the parts are
    joined with `; `. When the condition clears, it counts the deferred shares
    it no longer pins on: `no unfinished block candidates name a share_id in
-   this partition or read their payout window from it, and no deferred share
-   in it can be credited again (<n> deferred share(s) in it belong to mature
+   this partition or read their payout window from it, no deferred share in
+   it can be credited again, and every pool block whose solving share is
+   in it has its solver stored (<n> deferred share(s) in it belong to mature
    blocks whose candidates are settled)`. Once the partition is sealed,
    archived and verified (before that, `detach` names the missing step
    first), `detach` refuses with the same text, for example:
@@ -4464,7 +4475,7 @@ primary, with the frontends running. Nothing here needs a maintenance window.
 | Command | Effect |
 | --- | --- |
 | `plan --network-difficulty D [--retention-days N] [--window-multiple M] [--check-duplicates]` | every partition with its bounds, row count, age, and each of the five conditions above with its blocker named; nothing is changed |
-| `seal <partition>` | stores canonical bytes for every audit row whose snapshot intersects the partition and has none, verifying each against its advertised digest; records `sealed_at` when none is left |
+| `seal <partition>` | first stores the solver (`solver_*`) of every pool block that has none and whose solving share is online, with migration 016's attribution statement in bounded statements (`solvers_attributed` in its output); then stores canonical bytes for every audit row whose snapshot intersects the partition and has none, verifying each against its advertised digest; records `sealed_at` when none is left. Run it again after a block lands whose solving share is in the partition |
 | `archive <partition> --dir <root> [--force]` | writes `<root>/qbit_share_ledger/<partition>/<manifest-sha256>/rows.ndjson.gz` and `manifest.json`, records the URI, digests and row count; refused while the share sequence has not passed the partition, since appends could still land in it, and refused out of order, so the chain of manifests stays contiguous, and refused over a predecessor whose archive is not verified, so every link is to a certified manifest; `--force` writes an archive again, clearing its verification and that of every later archive, which must then be written and verified again in order, each over its verified predecessor, and is refused once a later archived partition has left the ledger |
 | `verify <partition> --dir <root>` | re-reads the archive, checks both digests and that the manifest chains, without a gap, to the nearest archived partition, whose own archive has to be verified, and, while the partition is attached, streams the live rows again and compares; records `archive_verified_at` for that full comparison, and only once the share sequence has passed the partition |
 | `detach <partition> --network-difficulty D [--retention-days N] [--window-multiple M] [--check-duplicates]` | requires every plan condition, sealed, archived and verified, and counts the live rows against the archive again; `DETACH PARTITION ... CONCURRENTLY`, or FINALIZE for an attempt interrupted after PostgreSQL marked the partition detach-pending, held to every condition again because the mark does not tell a `share-archive detach` from a statement run by hand; a pending partition that fails one is brought back with the `FINALIZE` and `ATTACH PARTITION` statements the refusal prints. The table stays as a standalone relation. A partition PostgreSQL no longer holds, whether an earlier run's catalog update was lost or the DDL ran by hand, is only reconciled into the catalog as sealed and verified; otherwise it is attached again under its recorded bounds and sealed first |
