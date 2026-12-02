@@ -323,7 +323,7 @@ jobs:
       # A labelled PR runs its merge result (refs/pull/N/merge), which is
       # what would land; everything else runs `ref`, 3.x.x by default.
       - name: Check out the ref under test
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'pull_request' && github.ref || inputs.ref || '3.x.x' }}
       - name: Select presets and pin the commit
@@ -347,7 +347,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Check out the pinned commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
       - name: Set up Rust
@@ -364,7 +364,7 @@ jobs:
             qbit-prism-server qbit-prism-server.d \
             qbit-prism-load qbit-prism-load.d qbit-prism-load-gate
       - name: Upload the binaries
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-load-binaries
           overwrite: true
@@ -382,7 +382,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - name: Check out the pinned commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
       - name: Install PostgreSQL 16 server binaries
@@ -411,7 +411,7 @@ jobs:
       # install script exports QBITD_BIN, which the harness reads when the
       # command line gives no --qbitd-bin. A fake-node preset ignores it.
       - name: Restore the pinned qbit release from the cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/prism-qbit
           key: prism-qbit-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-prism-qbit.sh') }}
@@ -421,7 +421,7 @@ jobs:
           PRISM_QBIT_CACHE_DIR="${HOME}/.cache/prism-qbit" \
             bash .github/scripts/install-prism-qbit.sh "${RUNNER_TEMP}/prism-qbit"
       - name: Download the binaries built once
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: prism-load-binaries
           path: ${{ runner.temp }}
@@ -472,7 +472,7 @@ jobs:
           fi
       - name: Upload the gated marker
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-load-gated-${{ matrix.preset }}
           overwrite: true
@@ -482,7 +482,7 @@ jobs:
       - name: Upload the harness reports
         id: reports
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-load-${{ matrix.preset }}
           overwrite: true
@@ -514,7 +514,7 @@ jobs:
             --out "${RUNNER_TEMP}/prism-load-trend/${PRESET}.json"
       - name: Upload the trend row
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-load-trend-${{ matrix.preset }}
           overwrite: true
@@ -551,7 +551,7 @@ jobs:
       attempt: ${{ github.run_attempt }}
     steps:
       - name: Check out the pinned commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
       - name: Install PostgreSQL 16 server binaries
@@ -559,7 +559,7 @@ jobs:
         with:
           packages: postgresql-16
       - name: Restore the pinned qbit release from the cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/prism-qbit
           key: prism-qbit-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-prism-qbit.sh') }}
@@ -569,7 +569,7 @@ jobs:
           PRISM_QBIT_CACHE_DIR="${HOME}/.cache/prism-qbit" \
             bash .github/scripts/install-prism-qbit.sh "${RUNNER_TEMP}/prism-qbit"
       - name: Download the binaries built once
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: prism-load-binaries
           path: ${{ runner.temp }}
@@ -638,7 +638,7 @@ jobs:
           touch "${RUNNER_TEMP}/gated/bridging"
       - name: Upload the gated marker
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-load-gated-bridging
           overwrite: true
@@ -647,7 +647,7 @@ jobs:
           if-no-files-found: ignore
       - name: Upload both runs and the row
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-load-bridging
           overwrite: true
@@ -706,7 +706,7 @@ jobs:
       PRISM_TEST_REQUIRE_INTEGRATION: "1"
     steps:
       - name: Check out the ref under test
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref || '3.x.x' }}
       - name: Record the commit under test
@@ -729,7 +729,7 @@ jobs:
         with:
           packages: fuse2fs fuse3 faketime libfaketime
       - name: Restore the pinned qbit release from the cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/prism-qbit
           key: prism-qbit-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-prism-qbit.sh') }}
@@ -765,7 +765,7 @@ jobs:
             --log "${PRISM_TEST_LOG}"
       - name: Upload the gate manifest and the test log
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-live-nightly
           overwrite: true
@@ -816,7 +816,7 @@ jobs:
       # A labelled PR runs its merge result, what would land; everything
       # else runs `ref`, 3.x.x by default.
       - name: Check out the ref under test
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event_name == 'pull_request' && github.ref || inputs.ref || '3.x.x' }}
       - name: Record the commit under test
@@ -833,7 +833,7 @@ jobs:
         with:
           packages: postgresql-16
       - name: Restore the pinned qbit release from the cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/prism-qbit
           key: prism-qbit-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-prism-qbit.sh') }}
@@ -869,7 +869,7 @@ jobs:
           cat target/dual-sim-reports/matrix.md >> "${GITHUB_STEP_SUMMARY}"
       - name: Upload the reports, logs and gate manifest
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-dual-writer-nightly
           overwrite: true
@@ -925,7 +925,7 @@ jobs:
       PRISM_TEST_REQUIRE_INTEGRATION: "1"
     steps:
       - name: Check out the ref under test
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref || '3.x.x' }}
       - name: Record the commit under test
@@ -942,7 +942,7 @@ jobs:
         with:
           packages: postgresql-16
       - name: Restore the pinned qbit release from the cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/prism-qbit
           key: prism-qbit-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-prism-qbit.sh') }}
@@ -966,7 +966,7 @@ jobs:
             --log "${PRISM_TEST_LOG}"
       - name: Upload the gate manifest and the test log
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-live-weekly
           overwrite: true
@@ -998,7 +998,7 @@ jobs:
       attempt: ${{ github.run_attempt }}
     steps:
       - name: Check out the ref under test
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref || '3.x.x' }}
       - name: Record the commit under test
@@ -1036,7 +1036,7 @@ jobs:
       # Blacksmith: each keeps its own corpus, and the first night on the
       # self-hosted runners starts from the checked-in seeds alone.
       - name: Restore the kept corpus
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ steps.pool.outputs.corpus }}
           key: prism-stratum-fuzz-corpus-v1-${{ github.run_id }}
@@ -1049,13 +1049,13 @@ jobs:
             "${CORPUS}" "${RUNNER_TEMP}/stratum-fuzz-out" 1200
       - name: Keep the corpus for the next night
         if: ${{ !cancelled() }}
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ steps.pool.outputs.corpus }}
           key: prism-stratum-fuzz-corpus-v1-${{ github.run_id }}
       - name: Upload the logs and any crashing inputs
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-stratum-fuzz
           overwrite: true
@@ -1085,7 +1085,7 @@ jobs:
           && (needs.run.result == 'success' || needs.run.result == 'failure') }}
         # No preset reaching its gate means no markers to download.
         continue-on-error: true
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: prism-load-gated-*
           path: ${{ runner.temp }}/gated
@@ -1111,7 +1111,7 @@ jobs:
           printf 'recorded=true\n' >> "${GITHUB_OUTPUT}"
       - name: Upload the tested commit
         if: ${{ steps.tested.outputs.recorded == 'true' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-load-tested-commit
           overwrite: true
@@ -1178,7 +1178,7 @@ jobs:
       # The scripts, the action and the rule's config are the tested
       # commit's; a Sunday run has no plan and reads 3.x.x's.
       - name: Check out the tested commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.plan.outputs.sha || '3.x.x' }}
       - name: Download the preset rows
@@ -1186,7 +1186,7 @@ jobs:
         # were planned a failed download fails the job, to be re-run, rather
         # than recording the night without them.
         continue-on-error: ${{ needs.plan.outputs.matrix == '' }}
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: prism-load-trend-*
           path: ${{ runner.temp }}/prism-load-trend
@@ -1232,12 +1232,12 @@ jobs:
       contents: read
     steps:
       - name: Check out the tested commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
       - name: Download the preset rows
         continue-on-error: true
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: prism-load-trend-*
           path: ${{ runner.temp }}/prism-load-trend
@@ -1284,7 +1284,7 @@ jobs:
       images: ${{ steps.match.outputs.images }}
     steps:
       - name: Check out the lane driver
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           sparse-checkout: scripts/prism_shipped_image_lane.py
           sparse-checkout-cone-mode: false
@@ -1347,7 +1347,7 @@ jobs:
       attempt: ${{ github.run_attempt }}
     steps:
       - name: Check out the ref under test
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && (inputs.ref || '3.x.x') || '' }}
       - name: Record the commit under test
@@ -1360,7 +1360,7 @@ jobs:
           printf 'L6_WORK=%s/generated/l6\n' "${GITHUB_WORKSPACE}" >> "${GITHUB_ENV}"
           printf 'L6_OUT=%s/prism-shipped-images\n' "${RUNNER_TEMP}" >> "${GITHUB_ENV}"
       - name: Set up Blacksmith Docker builder
-        uses: useblacksmith/setup-docker-builder@v1
+        uses: useblacksmith/setup-docker-builder@00b770997181b0ea829a64add3dbd306fe9cfa25 # v1
       - name: Record the host and the Compose version
         run: |
           set -euo pipefail
@@ -1376,7 +1376,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
       # The qbit clone is the slow part of staging; key it on the pin.
       - name: Restore the qbit source cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: generated/qbit-git-cache
           key: prism-shipped-images-qbit-src-v1-${{ hashFiles('config/upstream.env', 'config/upstream.env.example') }}
@@ -1388,7 +1388,7 @@ jobs:
         run: python3 scripts/prism_shipped_image_lane.py run --work "${L6_WORK}" --out "${L6_OUT}"
       - name: Upload the report, client logs and Compose logs
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-shipped-images
           overwrite: true

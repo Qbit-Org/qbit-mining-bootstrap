@@ -59,7 +59,7 @@ jobs:
         id: checkout
         timeout-minutes: 3
         continue-on-error: true
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           sparse-checkout: scripts
           persist-credentials: false
@@ -92,7 +92,7 @@ jobs:
         if: steps.lookup.outputs.lookup == 'true'
         timeout-minutes: 2
         continue-on-error: true
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: tree-pass-marker
           key: ${{ steps.lookup.outputs.prefix }}
@@ -103,7 +103,7 @@ jobs:
         if: steps.lookup.outputs.lookup == 'true'
         timeout-minutes: 2
         continue-on-error: true
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: tree-fail-marker
           key: ${{ steps.lookup.outputs.fail_key }}
@@ -144,10 +144,10 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.14"
 
@@ -284,7 +284,7 @@ jobs:
     steps:
       - name: Check out repository
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Say which runner this is
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
@@ -292,7 +292,7 @@ jobs:
 
       - name: Set up Python
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.14"
 
@@ -329,7 +329,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Say which runner this is
         uses: ./.github/actions/pool-runner
@@ -366,7 +366,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Rust
         uses: ./.github/actions/rust-toolchain
@@ -386,7 +386,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Say which runner this is
         uses: ./.github/actions/pool-runner
@@ -409,7 +409,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Rust
         uses: ./.github/actions/rust-toolchain
@@ -422,7 +422,7 @@ jobs:
 
       - name: Restore the cargo-deny release cache
         id: restore-pinned-tool
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ steps.pinned-tool.outputs.path }}
           key: ${{ steps.pinned-tool.outputs.key }}
@@ -436,7 +436,7 @@ jobs:
 
       - name: Save the cargo-deny release cache
         if: steps.restore-pinned-tool.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ steps.pinned-tool.outputs.path }}
           key: ${{ steps.pinned-tool.outputs.key }}
@@ -461,7 +461,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Compute the hadolint cache key
         id: pinned-tool
@@ -471,7 +471,7 @@ jobs:
 
       - name: Restore the hadolint release cache
         id: restore-pinned-tool
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ steps.pinned-tool.outputs.path }}
           key: ${{ steps.pinned-tool.outputs.key }}
@@ -485,7 +485,7 @@ jobs:
 
       - name: Save the hadolint release cache
         if: steps.restore-pinned-tool.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ steps.pinned-tool.outputs.path }}
           key: ${{ steps.pinned-tool.outputs.key }}
@@ -538,10 +538,10 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.14"
 
@@ -562,13 +562,13 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Say which runner this is
         uses: ./.github/actions/pool-runner
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.14"
 
@@ -606,7 +606,7 @@ jobs:
       PRISM_TEST_REQUIRE_INTEGRATION: "1"
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Name the gate manifest and the test log
         run: |
           printf 'PRISM_TEST_GATE_MANIFEST=%s/prism-dual-writer-gate-manifest.txt\n' "${RUNNER_TEMP}" >> "${GITHUB_ENV}"
@@ -620,7 +620,7 @@ jobs:
       # The native shards save this cache; this job only reads it, and the
       # install script verifies the digest of whatever it uses.
       - name: Restore the pinned qbit release from the cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/prism-qbit
           key: prism-qbit-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-prism-qbit.sh') }}
@@ -659,7 +659,7 @@ jobs:
           cat target/dual-sim-reports/matrix.md >> "${GITHUB_STEP_SUMMARY}"
       - name: Upload the scenario reports, logs and gate manifest
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-dual-writer
           overwrite: true
@@ -738,7 +738,7 @@ jobs:
     steps:
       - name: Check out repository
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Name the gate manifest and the test log
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
         env:
@@ -779,7 +779,7 @@ jobs:
       - name: Restore the pinned qbit release from the cache
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
         id: prism-qbit-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/prism-qbit
           key: prism-qbit-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-prism-qbit.sh') }}
@@ -791,7 +791,7 @@ jobs:
             bash .github/scripts/install-prism-qbit.sh "${RUNNER_TEMP}/prism-qbit"
       - name: Save the pinned qbit release to the cache
         if: steps.prism-qbit-cache.outputs.cache-hit != 'true' && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true')
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/prism-qbit
           key: prism-qbit-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-prism-qbit.sh') }}
@@ -816,7 +816,7 @@ jobs:
             python3 -m unittest -v tests.test_prism_legacy_import_admission_gate.RealSchemaTests
       - name: Upload the shard gate manifest and test log
         if: ${{ !cancelled() && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-gate-shard-${{ matrix.shard }}
           # Retried uploads can receive a lower ID; downloads choose the
@@ -829,7 +829,7 @@ jobs:
 
       - name: Upload share-append throughput diagnostics
         if: ${{ !cancelled() && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-throughput-shard-${{ matrix.shard }}
           overwrite: true
@@ -853,13 +853,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Require every shard to pass
         env:
           SHARD_RESULT: ${{ needs.prism-native-postgres.result }}
         run: test "$SHARD_RESULT" = success
       - name: Download shard manifests and test logs
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: prism-gate-shard-*
           path: prism-gate-shards
@@ -875,7 +875,7 @@ jobs:
             --log prism-native-tests.log
       - name: Upload the combined gate manifest
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-gate-manifest
           overwrite: true
@@ -894,7 +894,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Say which runner this is
         id: pool
@@ -902,13 +902,13 @@ jobs:
 
       - name: Set up Blacksmith Docker builder
         if: steps.pool.outputs.pool != 'true'
-        uses: useblacksmith/setup-docker-builder@v1
+        uses: useblacksmith/setup-docker-builder@00b770997181b0ea829a64add3dbd306fe9cfa25 # v1
 
       # On the self-hosted runners: a BuildKit container held to 8 CPUs by a
       # CFS quota. No layer cache is kept between jobs there.
       - name: Set up a Docker builder capped at 8 CPUs on the self-hosted runners
         if: steps.pool.outputs.pool == 'true'
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
         with:
           driver-opts: |
             cpu-period=100000
@@ -981,7 +981,7 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Rust
         uses: ./.github/actions/rust-toolchain
@@ -990,13 +990,13 @@ jobs:
         run: cargo build --locked -p qbit-prism-server --bin qbit-prism-server
 
       - name: Set up Blacksmith Docker builder
-        uses: useblacksmith/setup-docker-builder@v1
+        uses: useblacksmith/setup-docker-builder@00b770997181b0ea829a64add3dbd306fe9cfa25 # v1
 
       # The runtime smoke derives its header-bits assertion from PRISM's own
       # difficulty helpers, so this job needs the same interpreter the unit
       # tests run under rather than whatever the runner image happens to ship.
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.14"
 
@@ -1050,7 +1050,7 @@ jobs:
       contents: read
     steps:
       - name: Check out the marker script
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           sparse-checkout: scripts
           persist-credentials: false
@@ -1076,7 +1076,7 @@ jobs:
         id: upload
         if: steps.save.outputs.save == 'true'
         continue-on-error: true
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ steps.save.outputs.artifact }}
           path: tree-pass-marker/marker.json
@@ -1086,7 +1086,7 @@ jobs:
       - name: Save the marker
         if: steps.save.outputs.save == 'true' && steps.upload.outcome == 'success'
         continue-on-error: true
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: tree-pass-marker
           key: ${{ steps.save.outputs.key }}
@@ -1116,7 +1116,7 @@ jobs:
         id: checkout
         timeout-minutes: 3
         continue-on-error: true
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           sparse-checkout: scripts
           persist-credentials: false
@@ -1169,7 +1169,7 @@ jobs:
         if: steps.fail.outputs.save == 'true'
         timeout-minutes: 3
         continue-on-error: true
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ steps.fail.outputs.artifact }}
           path: tree-fail-marker/fail.json
@@ -1180,7 +1180,7 @@ jobs:
         if: steps.fail.outputs.save == 'true'
         timeout-minutes: 3
         continue-on-error: true
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: tree-fail-marker
           key: ${{ steps.fail.outputs.key }}
