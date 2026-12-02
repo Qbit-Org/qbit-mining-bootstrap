@@ -40,9 +40,9 @@ struct NodeState {
     chainwork: u128,
     /// `submitblock` calls answered: offers that reached the node.
     submitted: usize,
-    /// #885: hold the next submitted block off the best chain, as qbit
-    /// answers a block that lost a tip race (`inconclusive`), without moving
-    /// the tip.
+    /// #885: while set, hold every submitted block off the best chain, as
+    /// qbit answers a block that lost a tip race (`inconclusive`), without
+    /// moving the tip.
     side_chain: bool,
 }
 

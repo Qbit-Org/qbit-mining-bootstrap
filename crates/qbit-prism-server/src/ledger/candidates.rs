@@ -203,6 +203,12 @@ pub const LANDING_FAILED_REASON_PREFIX: &str = "landing failed after the offer";
 pub const NOT_ACTIVE_AFTER_OFFER_REASON_PREFIX: &str =
     "block is not on the active chain after the offer";
 
+/// The `last_error` prefix of a reconciliation row whose landing, run again
+/// after a lost payout-revision race, found the block no longer active and
+/// landed nothing. For a side-chain reply this is the same lost tip race as
+/// [`NOT_ACTIVE_AFTER_OFFER_REASON_PREFIX`] (#885).
+pub const LEFT_ACTIVE_CHAIN_REASON_PREFIX: &str = "block left the active chain";
+
 /// The `last_error` prefix of a `pending` row whose reservation was returned
 /// because its `submitblock` call provably never ran on the node: the
 /// connection the request would have been written to was never established

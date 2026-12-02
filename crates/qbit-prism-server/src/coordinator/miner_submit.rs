@@ -220,8 +220,11 @@ fn closed_gate_outcome(closure: Option<GateClosure>, error: anyhow::Error) -> Sa
 /// tip race the chain has already decided: settled as a proven orphan (#415),
 /// or kept in reconciliation because the node refused it with a side-chain
 /// reply (`inconclusive`, `duplicate`, `duplicate-inconclusive`: a valid
-/// block that did not become the tip) and the observation after its landing
-/// found it not active. Either is the chain's staleness verdict on a block the
+/// block that did not become the tip) and the observation after its landing,
+/// or the landing run again after a lost payout-revision race, found it not
+/// active. A proven orphan is the chain's verdict whatever its offer's
+/// outcome, an unknown delivery included, unless the node refused the block
+/// as invalid. Either is the chain's staleness verdict on a block the
 /// ledger recorded and offered, not a ledger failure. Any other refusal reply
 /// (an invalid block), a missing one, or a reason naming a landing refusal or
 /// a post-offer error is not proven a lost race and keeps the strict answer.
@@ -242,6 +245,7 @@ fn candidate_lost_tip_race(
         && side_chain
         && last_error.is_some_and(|reason| {
             reason.starts_with(crate::ledger::NOT_ACTIVE_AFTER_OFFER_REASON_PREFIX)
+                || reason.starts_with(crate::ledger::LEFT_ACTIVE_CHAIN_REASON_PREFIX)
         })
 }
 

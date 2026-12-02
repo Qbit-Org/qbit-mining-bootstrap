@@ -637,6 +637,8 @@ async fn block_only_poll_terminal_results_preserve_checkout_success() -> Result<
         Orphaned,
         /// A proven orphan the node had refused as invalid.
         OrphanedInvalid,
+        /// A proven orphan the node had held off its best chain.
+        OrphanedSideChain,
         Rejected(&'static str, &'static str),
     }
     // #885: what the settler writes for a block the observation after its
@@ -645,11 +647,13 @@ async fn block_only_poll_terminal_results_preserve_checkout_success() -> Result<
     const LANDING_FAILED: &str = "landing failed after the offer (node rejected the offer: inconclusive): test landing refusal";
     const POST_OFFER_FAILED: &str =
         "post-offer processing failed (node rejected the offer: inconclusive): test database error";
+    const LEFT_ACTIVE_CHAIN: &str = "block left the active chain (tip test) while its landing retried a lost payout revision race after the offer (node rejected the offer: inconclusive); nothing landed; kept for reconciliation, never offered again";
     for disposition in [
         Disposition::Accepted,
         Disposition::Abandoned,
         Disposition::Orphaned,
         Disposition::OrphanedInvalid,
+        Disposition::OrphanedSideChain,
         // A refusal reply that is not a side-chain block: the pool built an
         // invalid block. Strict, even with the ordinary not-active reason.
         Disposition::Rejected("test refusal", NOT_ACTIVE),
@@ -657,6 +661,10 @@ async fn block_only_poll_terminal_results_preserve_checkout_success() -> Result<
         Disposition::Rejected("inconclusive", NOT_ACTIVE),
         Disposition::Rejected("duplicate", NOT_ACTIVE),
         Disposition::Rejected("duplicate-inconclusive", NOT_ACTIVE),
+        // The same race, found when the landing ran again after a lost
+        // payout-revision race.
+        Disposition::Rejected("inconclusive", LEFT_ACTIVE_CHAIN),
+        Disposition::Rejected("test refusal", LEFT_ACTIVE_CHAIN),
         // A side-chain reply whose landing or post-offer processing failed:
         // not proven a lost race, and possibly the ledger.
         Disposition::Rejected("inconclusive", LANDING_FAILED),
@@ -673,7 +681,8 @@ async fn block_only_poll_terminal_results_preserve_checkout_success() -> Result<
                     }
                     Disposition::Abandoned
                     | Disposition::Orphaned
-                    | Disposition::OrphanedInvalid => {
+                    | Disposition::OrphanedInvalid
+                    | Disposition::OrphanedSideChain => {
                         let state = match disposition {
                             Disposition::Abandoned => "abandoned",
                             _ => "orphaned",
@@ -681,6 +690,9 @@ async fn block_only_poll_terminal_results_preserve_checkout_success() -> Result<
                         let (outcome, reply) = match disposition {
                             Disposition::Abandoned => (None, None),
                             Disposition::Orphaned => (Some("unknown"), None),
+                            Disposition::OrphanedSideChain => {
+                                (Some("rejected"), Some("inconclusive"))
+                            }
                             _ => (Some("rejected"), Some("bad-cb-amount")),
                         };
                         sqlx::query(
@@ -721,9 +733,10 @@ async fn block_only_poll_terminal_results_preserve_checkout_success() -> Result<
                 let lost_race = matches!(
                     disposition,
                     Disposition::Orphaned
+                        | Disposition::OrphanedSideChain
                         | Disposition::Rejected(
                             "inconclusive" | "duplicate" | "duplicate-inconclusive",
-                            NOT_ACTIVE
+                            NOT_ACTIVE | LEFT_ACTIVE_CHAIN
                         )
                 );
                 match disposition {

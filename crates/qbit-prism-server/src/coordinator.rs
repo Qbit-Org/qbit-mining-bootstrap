@@ -3729,7 +3729,8 @@ impl Coordinator {
             }
             Landing::LeftActiveChain(tip) => {
                 let reason = format!(
-                    "block left the active chain (tip {tip}) while its landing retried a lost payout revision race after the offer ({offer}); nothing landed; kept for reconciliation, never offered again"
+                    "{} (tip {tip}) while its landing retried a lost payout revision race after the offer ({offer}); nothing landed; kept for reconciliation, never offered again",
+                    crate::ledger::LEFT_ACTIVE_CHAIN_REASON_PREFIX
                 );
                 tracing::warn!(%block, %reason, "offered candidate awaits chain reconciliation");
                 return self.ledger.reconcile_candidate(claim, &reason).await;
