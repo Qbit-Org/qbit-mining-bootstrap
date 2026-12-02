@@ -279,10 +279,12 @@ running:
   the WARN `Stratum address could not be bound or listened on for want of
   descriptors or kernel memory`, at most once per 10 s per listener, whose
   `bind` field is `hold` (withdrawn) or `listen` (admitted) and whose
-  `failed_binds` counts the failures since the previous such line, then the
-  INFO `Stratum address bound again after failed binds` (or, for failures no
-  warning named, `Stratum address bound; failed binds since the last
-  report`).
+  `failed_binds` counts the failures since the previous line about binds,
+  then the INFO `Stratum address bound again after failed binds`. Failures
+  that start within 10 s of the previous line get no warning of their own;
+  they are counted in the INFO `Stratum address bound; failed binds since
+  the last report` at the first bind once the 10 s have passed, which can be
+  the next admission or withdrawal.
   A frontend that admits miners while its address is not bound logs `Stratum
   listener cannot listen yet` once per admission, and
   `qbit_prism_stratum_listener_accepting` reads 0 while

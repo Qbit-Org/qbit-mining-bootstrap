@@ -746,6 +746,11 @@ fn a_withdrawal_that_cannot_hold_its_address_for_want_of_a_descriptor_keeps_the_
         || async {
             let log = ChildLog::install();
             let mut gate = Gate::start(Duration::from_secs(15)).await;
+            // A second reservation, taken while the gate only holds its
+            // address, keeps the port bound while that address is unheld, so
+            // no other zero-port bind is given it meanwhile; never listening,
+            // it stands in the way of neither the gate's bind nor its listen.
+            let _port = reserve_address(gate.addr).await.unwrap();
             gate.admit(true);
             let mut session = subscribed(&gate).await;
 
@@ -822,6 +827,11 @@ fn a_readmission_that_cannot_bind_its_address_waits_and_listens_once_a_descripto
         || async {
             let log = ChildLog::install();
             let mut gate = Gate::start(Duration::from_secs(15)).await;
+            // A second reservation, taken while the gate only holds its
+            // address, keeps the port bound while that address is unheld, so
+            // no other zero-port bind is given it meanwhile; never listening,
+            // it stands in the way of neither the gate's bind nor its listen.
+            let _port = reserve_address(gate.addr).await.unwrap();
             gate.admit(true);
             let mut session = subscribed(&gate).await;
             // Made while descriptors are free: its connect needs none.
