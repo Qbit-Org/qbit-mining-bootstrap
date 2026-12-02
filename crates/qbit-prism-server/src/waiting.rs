@@ -111,6 +111,21 @@ pub async fn timeout<F: Future>(limit: Duration, work: F) -> Result<F::Output, D
         .map_err(|_| waiting.on())
 }
 
+/// [`timeout`] until `deadline` instead of for a duration, so that dependent
+/// steps share one deadline (#887): each step is tracked on its own, and a
+/// step that starts with the deadline already passed is still polled once.
+pub async fn timeout_at<F: Future>(
+    deadline: tokio::time::Instant,
+    work: F,
+) -> Result<F::Output, Dependency> {
+    let waiting = Waiting::default();
+    let work = waiting.track(work);
+    tokio::pin!(work);
+    tokio::time::timeout_at(deadline, &mut work)
+        .await
+        .map_err(|_| waiting.on())
+}
+
 /// Await `step`, which waits on the ledger database: a deadline that passes
 /// before it finishes is the database's. Outside tracked work it only awaits.
 pub async fn on_database<F: Future>(step: F) -> F::Output {
@@ -254,6 +269,29 @@ mod tests {
             timeout(Duration::from_secs(1), on_database(async { 7 })).await,
             Ok(7)
         );
+    }
+
+    /// The same, until a deadline that two steps share (#887).
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_at_reads_the_work_before_dropping_it() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            timeout_at(deadline, tokio::time::sleep(Duration::from_millis(600))).await,
+            Ok(())
+        );
+        let database = timeout_at(deadline, on_database(std::future::pending::<()>())).await;
+        assert_eq!(database, Err(Dependency::Database));
+        let ended = tokio::time::Instant::now();
+        assert!(
+            ended >= deadline && ended < deadline + Duration::from_millis(10),
+            "the second step got a deadline of its own"
+        );
+        let elsewhere = timeout_at(deadline, async {
+            on_database(async {}).await;
+            std::future::pending::<()>().await
+        })
+        .await;
+        assert_eq!(elsewhere, Err(Dependency::Unattributed));
     }
 
     #[tokio::test]
