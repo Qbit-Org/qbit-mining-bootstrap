@@ -1822,3 +1822,57 @@ async fn a_compress_batch_that_skipped_a_damaged_row_fails_at_its_limit() -> Res
     .await;
     fixture.close(result).await
 }
+
+/// A stop while only rows the conversion has nothing to do with remain (a
+/// raw table for `decompress`, a converted one for `compress`) ends the run
+/// as `stopped`, never `complete`: the walk reads the stop before every page
+/// of row headers, not only before a row it converts.
+#[tokio::test]
+async fn a_stop_ends_a_walk_over_rows_the_conversion_passes_over() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let ledger = &fixture.ledger;
+        for nonce in 201..204 {
+            land_block(ledger, nonce).await?;
+        }
+        archive::seal(ledger, P0).await?;
+        let (stop, stopped) = tokio::sync::watch::channel(true);
+
+        // decompress over raw rows only.
+        let mut options = conversion(audit_body::AuditBodyCodec::Raw);
+        options.stop = Some(stopped.clone());
+        let (summary, _) = convert(ledger, &options).await?;
+        ensure!(
+            summary["outcome"] == "stopped" && summary["converted"] == 0,
+            "{summary}"
+        );
+        ensure!(
+            audit_bodies::convert_refusal(&summary).is_some(),
+            "a stopped decompress succeeded: {summary}"
+        );
+
+        // compress over envelopes only.
+        let (summary, _) = convert(ledger, &conversion(audit_body::AuditBodyCodec::Zstd)).await?;
+        ensure!(
+            summary["outcome"] == "complete" && summary["converted"] == 3,
+            "{summary}"
+        );
+        let mut options = conversion(audit_body::AuditBodyCodec::Zstd);
+        options.stop = Some(stopped);
+        let (summary, _) = convert(ledger, &options).await?;
+        ensure!(
+            summary["outcome"] == "stopped" && summary["converted"] == 0,
+            "{summary}"
+        );
+        ensure!(
+            audit_bodies::convert_refusal(&summary).is_some(),
+            "a stopped compress succeeded: {summary}"
+        );
+        drop(stop);
+        Ok(())
+    }
+    .await;
+    fixture.close(result).await
+}
