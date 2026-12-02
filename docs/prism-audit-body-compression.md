@@ -406,7 +406,10 @@ batch limit or a stop included.
 Every `audit-bodies` command handles `SIGINT` and `SIGTERM` (as a
 container's PID 1 it would otherwise ignore a `SIGTERM`): a read-only one
 stops at once, and a conversion before its next row, or its next page of
-row headers while it passes over rows it does not convert. A crash, a
+row headers while it passes over rows it does not convert. A signal that
+arrives once the batch is done (`--max-rows`, `--max-new-stored-bytes`)
+ends the run `limit`, as the limit would have, so a `compress` exits 0;
+the signal was honoured. A crash, a
 signal, a refused check or
 a lost connection leaves every row either as it was or converted and verified,
 never torn. `seal` and `import-audits` write only rows whose bytes are NULL
@@ -436,7 +439,10 @@ Throttles, all optional:
   the new values as stored (read back after each row), the new space the batch
   takes in either direction: the envelopes for `compress`, the raw values as
   PostgreSQL stores them for `decompress`. The row that reaches the limit is
-  finished.
+  finished, with no rest after it; the run then ends `limit` at the next row
+  it would convert. A batch that reaches its limit on the last row to convert
+  walks on to the end (for `decompress`, through its looks behind the
+  cursor) and ends `complete`.
 
 ## Disk, WAL and getting space back
 

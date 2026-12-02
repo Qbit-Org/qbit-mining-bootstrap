@@ -1058,6 +1058,11 @@ async fn process_row(
             }
         }
     }
+    // The batch is done: no rest holding the lock and the connection; the
+    // next candidate ends the run at its limit, or the walk ends.
+    if limit_reached(options, totals) {
+        return Ok(None);
+    }
     let took = row_started.elapsed();
     let rest_for = took.mul_f64((1.0 - options.duty_cycle) / options.duty_cycle);
     if !rest(stop, rest_for).await {
@@ -1084,22 +1089,18 @@ fn stopped_halt(options: &ConvertOptions, totals: &Totals) -> Halt {
     }
 }
 
-/// The check before every page of a walk: the batch limit first, as before
-/// every row, then the stop. A walk over rows that are not candidates (a raw
-/// table for `decompress`, a converted one for `compress`) meets no row to
-/// check before.
+/// The stop check before every page of a walk: a walk over rows that are
+/// not candidates (a raw table for `decompress`, a converted one for
+/// `compress`) meets no row to stop before. Only a stop ends the run here;
+/// the batch limit alone is checked before a row ([`process_row`]), so a
+/// batch that reached its limit on the last candidate still finishes the
+/// walk, and `decompress` its looks behind the cursor.
 fn page_halt(
     options: &ConvertOptions,
     totals: &Totals,
     stop: &Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Option<Halt> {
-    if limit_reached(options, totals) {
-        Some(Halt::Limit)
-    } else if stopped(stop) {
-        Some(Halt::Stopped)
-    } else {
-        None
-    }
+    stopped(stop).then(|| stopped_halt(options, totals))
 }
 
 /// One page of `decompress`'s look for rows written behind its cursor:
@@ -1261,8 +1262,7 @@ async fn run_conversion(
                 if counting {
                     continue;
                 }
-                run.sweep_rows_read += 1;
-                run.halt = process_row(
+                let halt = process_row(
                     connection,
                     &block_hash,
                     stored_bytes,
@@ -1271,7 +1271,12 @@ async fn run_conversion(
                     &mut run.totals,
                     audit_bodies_progress,
                 )
-                .await?;
+                .await;
+                // Counted only once read: a limit or a stop returns before.
+                if run.totals.handled.contains(&block_hash) {
+                    run.sweep_rows_read += 1;
+                }
+                run.halt = halt?;
                 if run.halt.is_some() {
                     return Ok(());
                 }
@@ -1772,9 +1777,9 @@ mod tests {
     use super::*;
 
     /// A stop ends a run at its batch limit once the batch is done, before a
-    /// page as before a row, so where the stop finds the run does not
-    /// change its outcome; the limit is checked before every page even
-    /// without a stop.
+    /// page as after a row, so where the stop finds the run does not change
+    /// its outcome; without a stop the page check never ends the run, so a
+    /// batch that reached its limit on the last candidate finishes its walk.
     #[test]
     fn a_stop_after_the_batch_is_done_ends_the_run_at_its_limit() {
         let options = |max_rows, max_new_stored_bytes| ConvertOptions {
@@ -1803,8 +1808,8 @@ mod tests {
         for limits in [(Some(2), None), (None, Some(500)), (Some(2), Some(10_000))] {
             let options = options(limits.0, limits.1);
             assert_eq!(page_halt(&options, &done, &stopping), Some(Halt::Limit));
-            assert_eq!(page_halt(&options, &done, &running), Some(Halt::Limit));
-            assert_eq!(page_halt(&options, &done, &None), Some(Halt::Limit));
+            assert_eq!(page_halt(&options, &done, &running), None);
+            assert_eq!(page_halt(&options, &done, &None), None);
             assert_eq!(stopped_halt(&options, &done), Halt::Limit);
             assert_eq!(
                 page_halt(&options, &partway, &stopping),
