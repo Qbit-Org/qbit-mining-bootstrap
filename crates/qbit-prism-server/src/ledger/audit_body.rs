@@ -129,14 +129,23 @@ impl AuditBodyCodec {
         }
     }
 
-    /// The setting from the environment, read as every setting is
-    /// (`config::optional`): unset, empty or only whitespace is `raw`, and any
-    /// other value is parsed as it is, so one with surrounding space is
-    /// refused as [`AuditBodyCodec::parse`] refuses it.
+    /// The setting from the environment: unset, empty or only whitespace is
+    /// `raw`; a value that is not valid Unicode is refused; any other value is
+    /// parsed as it is, so one with surrounding space is refused as
+    /// [`AuditBodyCodec::parse`] refuses it.
     pub fn from_env() -> Result<Self> {
-        match crate::config::optional(Self::SETTING) {
-            None => Ok(Self::Raw),
-            Some(value) => Self::parse(&value),
+        Self::from_env_value(std::env::var(Self::SETTING))
+    }
+
+    /// [`AuditBodyCodec::from_env`] on a value already read.
+    pub fn from_env_value(value: Result<String, std::env::VarError>) -> Result<Self> {
+        match value {
+            Err(std::env::VarError::NotPresent) => Ok(Self::Raw),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                bail!("{} is not valid Unicode", Self::SETTING)
+            }
+            Ok(value) if value.trim().is_empty() => Ok(Self::Raw),
+            Ok(value) => Self::parse(&value),
         }
     }
 
@@ -262,7 +271,7 @@ pub fn parse_header(stored: &[u8]) -> Result<EnvelopeHeader> {
 /// that it failed.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub struct DecoderResources(String);
+pub struct DecoderResources(pub(crate) String);
 
 /// The canonical bytes a stored value represents, proved against the row's
 /// `expected` digest (lowercase hex). A raw value is returned as it is once

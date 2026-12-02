@@ -391,6 +391,8 @@ pub async fn verify(
     let mut raw_not_checked = 0u64;
     let mut failures = Vec::new();
     let mut failed = 0u64;
+    let mut unchecked_rows = Vec::new();
+    let mut unchecked = 0u64;
     let mut cursor = String::new();
     loop {
         let rows = page(&mut connection, &cursor, false).await?;
@@ -444,6 +446,19 @@ pub async fn verify(
                     .entry(representation.name())
                     .or_default()
                     .add(i64::try_from(len)?, head.stored_bytes),
+                // Not the value's fault: it could not be checked.
+                Err(error) if error.is::<audit_body::DecoderResources>() => {
+                    unchecked += 1;
+                    let row = json!({
+                        "block_hash": head.block_hash,
+                        "representation": representation.name(),
+                        "unchecked": format!("{error:#}"),
+                    });
+                    audit_bodies_progress(&row);
+                    if unchecked_rows.len() < LISTED {
+                        unchecked_rows.push(row);
+                    }
+                }
                 Err(error) => {
                     failed += 1;
                     let failure = json!({
@@ -467,6 +482,10 @@ pub async fn verify(
         "raw_not_checked": raw_not_checked,
         "failed": failed,
         "failures": failures,
+        // Rows whose check could not run (no memory or decoder for the
+        // decode): neither verified nor damaged.
+        "unchecked": unchecked,
+        "unchecked_rows": unchecked_rows,
     }))
 }
 
@@ -715,8 +734,9 @@ enum Converted {
     Skipped,
     /// Changed under the conversion on every attempt; the next run takes it.
     Busy,
-    /// An envelope that does not decode to its row's bytes (`decompress`
-    /// only): left as it is.
+    /// A value that failed its check against its row's digest: an envelope
+    /// (`decompress`), or a raw row (`compress` with `skip_damaged`). Left as
+    /// it is.
     Damaged(String),
 }
 
@@ -755,6 +775,32 @@ fn target_value(
     Ok(Some((to.store(canonical)?, decoded)))
 }
 
+/// What a row whose new value could not be made becomes. A damaged envelope
+/// answers 500 on every release: `decompress` leaves it, lists it and
+/// converts every other row, and `compress` does so with a raw row only when
+/// asked (`skip_damaged`). Any other error (no memory or decoder for the
+/// decode, a failed encoder) is not the row's fault and ends the run in
+/// either direction, whatever `skip_damaged` says.
+fn refused_row(
+    error: anyhow::Error,
+    to: AuditBodyCodec,
+    skip_damaged: bool,
+    block_hash: &str,
+    digest: &str,
+) -> Result<Converted> {
+    if error.is::<DamagedValue>() {
+        if to == AuditBodyCodec::Raw || skip_damaged {
+            return Ok(Converted::Damaged(format!("{error:#}")));
+        }
+        return Err(error.context(format!(
+            "block {block_hash}'s stored canonical audit failed its check against its digest {digest}; it was not converted, and the run stops here (--skip-damaged lists such rows and continues)"
+        )));
+    }
+    Err(error.context(format!(
+        "converting block {block_hash} failed; it was not converted, and the run stops here, as every rerun will until the cause is dealt with"
+    )))
+}
+
 /// Read, rewrite and verify one row, in one short transaction.
 async fn convert_row(
     connection: &mut PgConnection,
@@ -774,24 +820,8 @@ async fn convert_row(
             tokio::task::spawn_blocking(move || target_value(bytes, &digest, to)).await?;
         let prepared = match prepared {
             Ok(prepared) => prepared,
-            // A damaged envelope answers 500 on every release: `decompress`
-            // leaves it, lists it and converts every other row. `compress`
-            // does so with a raw row only when asked (`skip_damaged`).
-            Err(error)
-                if error.is::<DamagedValue>() && (to == AuditBodyCodec::Raw || skip_damaged) =>
-            {
-                return Ok(Converted::Damaged(format!("{error:#}")))
-            }
-            Err(error) if error.is::<DamagedValue>() => {
-                return Err(error.context(format!(
-                    "block {block_hash}'s stored canonical audit failed its check against its digest {}; it was not converted, and the run stops here (--skip-damaged lists such rows and continues)",
-                    row.digest
-                )))
-            }
             Err(error) => {
-                return Err(error.context(format!(
-                    "converting block {block_hash} failed; it was not converted, and the run stops here"
-                )))
+                return refused_row(error, to, skip_damaged, block_hash, &row.digest);
             }
         };
         let Some((value, decoded)) = prepared else {
@@ -1214,8 +1244,9 @@ impl std::error::Error for ConvertFailed {}
 /// `outcome` is `complete` only when nothing visible to the run is left
 /// unconverted (not a proof that nothing is: see the module documentation);
 /// [`convert_refusal`] says when a summary must fail the command. A raw row
-/// whose bytes do not match its digest (unless `skip_damaged`), a value that
-/// does not read back and a lost connection end the run with an error, a
+/// whose bytes do not match its digest (unless `skip_damaged`), a decoder that
+/// could not get the memory or decoder it needed, a failed encoder, a value
+/// that does not read back and a lost connection end the run with an error, a
 /// [`ConvertFailed`] carrying the summary of what was done before it; every
 /// row before it stays converted.
 pub async fn convert(
@@ -1336,22 +1367,25 @@ pub fn convert_refusal(summary: &Value) -> Option<String> {
     // Rows left behind fail the run whatever else ended it: a batch limit or
     // a stop does not excuse a damaged row the run skipped.
     if left > 0 {
-        let damaged = if decompress {
-            "damaged envelope(s)"
-        } else {
-            "raw row(s) that failed their digest"
-        };
         let ended = match outcome {
             "limit" => "; it also stopped at its batch limit",
             "stopped" => "; it was also stopped before it finished",
             _ => "",
         };
-        return Some(format!(
-            "the run left {} busy row(s) and {} {damaged} unconverted (listed above), and counted {} row(s) written during the run that it did not read, which may be raw{ended}; rerun it, then confirm with audit-bodies status --exact",
-            count("busy"),
-            count("damaged"),
-            count("written_behind")
-        ));
+        return Some(if decompress {
+            format!(
+                "the run left {} busy row(s) and {} damaged envelope(s) unconverted (listed above), and counted {} row(s) written during the run that it did not read, which may be raw{ended}. A rerun converts busy rows and reads the counted ones; a damaged envelope stays, answering 500, until it is repaired or restored. Then confirm with audit-bodies status --exact",
+                count("busy"),
+                count("damaged"),
+                count("written_behind")
+            )
+        } else {
+            format!(
+                "the run left {} busy row(s) and {} raw row(s) that failed their digest unconverted (listed above){ended}. A rerun converts busy rows; a row that fails its digest stays raw, answering 500, until it is repaired",
+                count("busy"),
+                count("damaged")
+            )
+        });
     }
     match outcome {
         "complete" => None,
@@ -1804,19 +1838,24 @@ mod tests {
             for outcome in ["incomplete", "limit", "stopped"] {
                 let refusal = convert_refusal(&summary(to, outcome, 1, 2))
                     .unwrap_or_else(|| panic!("{to} {outcome} with rows left succeeded"));
-                let damaged = if to == "raw" {
-                    "2 damaged envelope(s)"
+                if to == "raw" {
+                    assert!(
+                        refusal.contains("1 busy row(s) and 2 damaged envelope(s)")
+                            && refusal.contains(
+                                "counted 0 row(s) written during the run that it did not read"
+                            )
+                            && refusal.contains("status --exact"),
+                        "{refusal}"
+                    );
                 } else {
-                    "2 raw row(s) that failed their digest"
-                };
-                assert!(
-                    refusal.contains(&format!("1 busy row(s) and {damaged}"))
-                        && refusal.contains(
-                            "counted 0 row(s) written during the run that it did not read"
-                        )
-                        && refusal.contains("status --exact"),
-                    "{refusal}"
-                );
+                    assert!(
+                        refusal.contains("1 busy row(s) and 2 raw row(s) that failed their digest")
+                            && !refusal.contains("written during the run")
+                            && !refusal.contains("status --exact")
+                            && refusal.contains("until it is repaired"),
+                        "{refusal}"
+                    );
+                }
             }
         }
     }
@@ -1864,6 +1903,32 @@ mod tests {
         envelope[last] ^= 1;
         let error = target_value(envelope, &digest, AuditBodyCodec::Raw).unwrap_err();
         assert!(error.is::<DamagedValue>(), "{error:#}");
+        // Listed and passed over, as the direction and flag allow.
+        assert!(matches!(
+            refused_row(error, AuditBodyCodec::Raw, false, "b", &digest),
+            Ok(Converted::Damaged(_))
+        ));
+        // A decoder that could not get its memory is no damaged value, and
+        // ends the run in both directions, whatever `skip_damaged` says.
+        for (to, skip_damaged) in [
+            (AuditBodyCodec::Raw, false),
+            (AuditBodyCodec::Zstd, true),
+            (AuditBodyCodec::Zstd, false),
+        ] {
+            let error: anyhow::Error =
+                audit_body::DecoderResources("allocating an audit body's declared length".into())
+                    .into();
+            assert!(!error.is::<DamagedValue>());
+            let refused = refused_row(error, to, skip_damaged, "b", &digest);
+            let message = match refused {
+                Err(error) => format!("{error:#}"),
+                Ok(_) => panic!("{to:?} {skip_damaged}: a resource error was listed as damaged"),
+            };
+            assert!(
+                message.contains("converting block b failed") && !message.contains("digest"),
+                "{message}"
+            );
+        }
     }
 
     #[test]

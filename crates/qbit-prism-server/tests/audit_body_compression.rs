@@ -1384,7 +1384,7 @@ async fn decompress_converts_an_envelope_written_behind_its_cursor() -> Result<(
 /// directions, and the dry run of `decompress` gives the decoded size of
 /// every envelope as the bound on what it writes.
 #[tokio::test]
-async fn batch_limits_count_new_stored_bytes_and_the_plan_bounds_a_rollback() -> Result<()> {
+async fn batch_limits_count_new_stored_bytes_and_the_plan_estimates_a_rollback() -> Result<()> {
     let Some(fixture) = Fixture::open().await? else {
         return Ok(());
     };
