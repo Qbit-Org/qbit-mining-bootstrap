@@ -41,11 +41,11 @@ pub(super) const INTERVAL: Duration = Duration::from_secs(2);
 /// applies; on Linux the user timeout decides.
 pub(super) const COUNT: u32 = 3;
 /// How long sent data, keepalive probes included, may stay unacknowledged.
-/// Below the pool's acquire timeout, so a checkout that probes one idle
-/// connection that died silently can still open a replacement in time (a
-/// checkout that meets several such connections may not), and below the
-/// default share-commit deadline, so a found block's append attempt fails
-/// while its retry can still run.
+/// Below the pool's acquire timeout, so a checkout whose probe of an idle
+/// connection meets one that died silently (SQLx probes at most one per
+/// checkout, then connects afresh) still opens a replacement in time, and
+/// below the default share-commit deadline, so a found block's append
+/// attempt fails while its retry can still run.
 pub(super) const USER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What [`Ledger::install_tcp_liveness`] installs.
