@@ -73,7 +73,11 @@ one (`pg_column_size` and `octet_length` tell which without reading it), so:
   reads them all.
 - `verify` reads whole every value it checks. With `--envelopes-only` it skips
   a row only once it has read it as raw, reading an unclassified row whole to
-  know which it is, so it never passes over an envelope.
+  know which it is, so it never passes over an envelope. That costs a full
+  read of every value PostgreSQL stores compressed in more than 1 MiB: on a
+  database not yet converted, or only partly, that is most of the raw corpus
+  as stored (S below); after a full conversion, the envelopes are small and
+  stored uncompressed, and it reads little beyond them.
 - `compress` reads whole every value not already known to be an envelope and
   decides from the bytes it read; `decompress` reads the first bytes of every
   value.
@@ -225,10 +229,14 @@ it:
    (`--max-new-stored-bytes`) with a `VACUUM` between them if space is tight,
    and rerun it until it reports `outcome: complete` and exits 0. Until then
    it fails, and counts what it left in `remaining`: busy rows, damaged
-   envelopes, envelopes written behind it, or a batch limit.
+   envelopes, envelopes written behind it, or a batch limit. `complete` means
+   that no envelope was visible to the run; it is not the proof (step 4).
 4. Confirm with `audit-bodies status --exact`, which reads every value:
    `envelope.rows`, `unreadable_envelopes.rows` and `unclassified.rows` are
-   all 0. A damaged envelope answers 500 on every release, this one included;
+   all 0. This is the proof that no envelope is left: it also sees an
+   envelope committed after `decompress` last looked, by a seal or an import
+   whose transaction was already open while it ran, which step 1 prevents
+   from then on. A damaged envelope answers 500 on every release, this one included;
    `decompress` lists it and leaves it to be investigated.
 5. Roll back.
 
@@ -264,14 +272,26 @@ can alternate: each row says what it holds.
 6. A row that changed after it was read, or that another session holds, is
    read again, three times at most, then left for the next run and listed as
    `busy`.
-7. `decompress` then looks again, up to three times, at the rows written since
-   it began (by their row version, `xmin`) and converts any envelope a seal or
-   an import wrote behind its cursor.
+7. `decompress` then looks again for rows written since it began that it did
+   not handle itself: what a seal or an import wrote behind its cursor. A look
+   walks the table by `block_hash`, one page of 100 rows per statement, and
+   reads only each row's header: its key, its stored size and whether its
+   version (`xmin`) is at least as new as the oldest transaction running when
+   the run began. It never reads the value of a row the run converted, which
+   would fetch every raw value whole again. The rows it does find are read
+   and converted one at a time like any other row, with the same pause and
+   rest. A look costs one index walk of the table's headers (a few hundred
+   short statements for tens of thousands of rows) plus a full read of each
+   row another session wrote during the run; it repeats while it finds any,
+   at most three times, and a fourth only counts.
 
-The summary's `outcome` is `complete` only when nothing the run could find is
-left: busy rows, damaged envelopes and envelopes still written behind it are
+The summary's `outcome` is `complete` only when nothing visible to the run is
+left: busy rows, damaged envelopes and rows still written behind it are
 counted in `remaining` (the counts are never capped; the lists beside them
-show the first 100). The command exits non-zero for anything short of
+show the first 100). An envelope committed after the run's last look, by a
+transaction that was already open while it ran, is not visible to it: hence
+the rollback's first step (the codec unset everywhere) and its last
+(`status --exact`). The command exits non-zero for anything short of
 `complete`, except a `compress` stopped by its own batch limit, which leaves
 only raw rows.
 
@@ -406,8 +426,10 @@ psql "$PRISM_DATABASE_URL" -c 'VACUUM (VERBOSE, TRUNCATE false) qbit_pool_audit_
 qbit-prism-server audit-bodies compress --confirm
 
 # Decode every envelope and check it against its digest and metadata
-# columns, reading raw rows only as far as needed to know they are raw;
-# without --envelopes-only, every stored body.
+# columns. A raw row is not checked, but a value PostgreSQL stores compressed
+# in more than 1 MiB is read whole to learn that it is raw: before or during
+# a conversion that is most of the stored corpus; after one, little beyond
+# the envelopes. Without --envelopes-only, every stored body is checked.
 qbit-prism-server audit-bodies verify --envelopes-only
 
 # New seals and imports as envelopes.
@@ -455,7 +477,9 @@ converted database served without audit files; the recovery evidence
 across a conversion, a damaged envelope and a decompress; envelopes PostgreSQL
 compressed, counted, verified and exported as envelopes, and large compressed
 values reported as unclassified; `decompress` leaving busy and damaged rows
-and failing, converting an envelope written behind its cursor, and its batch
+and failing, converting an envelope written behind its cursor, looking behind
+its cursor without reading a value it converted (the buffers one page of the
+look reads, by `EXPLAIN`, against LZ4-stored raw values), and its batch
 limit counted in new stored bytes; a conversion whose backend is terminated;
 and metadata columns that disagree with an envelope's body.
 

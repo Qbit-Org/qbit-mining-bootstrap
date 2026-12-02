@@ -33,8 +33,13 @@
 //! envelope is listed and skipped by `decompress`, which converts every other
 //! row and then fails. Seal and import write only rows whose bytes are NULL
 //! and a conversion only rows whose bytes are not, so neither can overwrite
-//! the other; rows a seal or an import writes behind a `decompress`'s cursor
-//! are found again by the row version and converted before it ends.
+//! the other. `decompress` then looks again, from the rows' headers alone, for
+//! rows written since it began that it did not handle, and converts the
+//! envelopes among them. What it cannot see is an envelope committed after
+//! its last look, by a transaction that was still open while it ran: its
+//! `complete` means "no envelope visible to this run", and
+//! `audit-bodies status --exact` afterwards, with the codec unset everywhere
+//! first, is the proof that none is left.
 //!
 //! One session advisory lock admits one conversion per database at a time.
 use super::audit_body::{self, AuditBodyCodec, Representation, ENVELOPE_HEADER_LEN};
@@ -974,37 +979,53 @@ async fn process_row(
     Ok(None)
 }
 
-/// Envelopes in rows written since `since` (a transaction ID no older than
-/// any transaction still running when the run began) that this run has not
-/// handled: what a seal or an import wrote behind `decompress`'s cursor.
-async fn written_behind(
+/// One page of `decompress`'s look for rows written behind its cursor:
+/// each row's key, its stored size and whether it was written since `$2`, all
+/// from the row itself, never its value. `$2` is the oldest transaction
+/// running as the run began; a row written by it or anything later has an
+/// `xmin` at least as new.
+///
+/// `age(xmin)` counts back from now, so a row frozen more than 2^31
+/// transactions ago, whose raw `xmin` the column still shows, would wrap to a
+/// negative age and look new; `BETWEEN 0` leaves it out, and an `xmin` that is
+/// not a normal transaction ID has the largest age and is left out too. Only
+/// the rows this run did not handle itself are then read, one at a time, as
+/// the main walk reads them.
+pub const SWEEP_PAGE_SQL: &str = "SELECT block_hash,\
+     pg_column_size(canonical_audit_bytes)::bigint AS stored_bytes,\
+     (canonical_audit_bytes IS NOT NULL AND age(xmin) BETWEEN 0 AND age($2::text::xid)) AS written \
+     FROM qbit_pool_audit_bundles WHERE block_hash>$1 ORDER BY block_hash LIMIT $3";
+
+/// The rows written since `since` that this run has not handled, one page at
+/// a time; no statement reads a value or spans more than one page.
+async fn sweep_page(
     connection: &mut PgConnection,
+    after: &str,
     since: &str,
-    handled: &HashSet<String>,
-) -> Result<Vec<(String, i64)>> {
-    let rows: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT block_hash,pg_column_size(canonical_audit_bytes)::bigint FROM qbit_pool_audit_bundles \
-         WHERE canonical_audit_bytes IS NOT NULL \
-           AND CASE WHEN age(xmin)<=age($1::text::xid) \
-               THEN substring(canonical_audit_bytes FROM 1 FOR 4)='\\x00514142'::bytea ELSE false END \
-         ORDER BY block_hash",
-    )
-    .bind(since)
-    .fetch_all(&mut *connection)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .filter(|(block_hash, _)| !handled.contains(block_hash))
-        .collect())
+) -> Result<(Option<String>, Vec<(String, i64)>)> {
+    let rows: Vec<(String, Option<i64>, bool)> = sqlx::query_as(SWEEP_PAGE_SQL)
+        .bind(after)
+        .bind(since)
+        .bind(PAGE_ROWS)
+        .fetch_all(&mut *connection)
+        .await?;
+    let last = rows.last().map(|row| row.0.clone());
+    Ok((
+        last,
+        rows.into_iter()
+            .filter(|(_, _, written)| *written)
+            .map(|(block_hash, stored_bytes, _)| (block_hash, stored_bytes.unwrap_or(0)))
+            .collect(),
+    ))
 }
 
 /// `audit-bodies compress` (`to` zstd) and `audit-bodies decompress` (`to`
 /// raw): rewrite every row not yet in the target representation, one row per
 /// transaction, as the module documentation describes. `audit_bodies_progress`
 /// is called with each row done, busy or damaged and each pause. The summary's
-/// `outcome` is `complete` only when nothing the run could find is left
-/// unconverted; [`convert_refusal`] says when a summary must fail the
-/// command. A raw row whose bytes do not match its digest, a value that does
+/// `outcome` is `complete` only when nothing visible to the run is left
+/// unconverted (not a proof that nothing is: see the module documentation);
+/// [`convert_refusal`] says when a summary must fail the command. A raw row whose bytes do not match its digest, a value that does
 /// not read back and a lost connection end the run with an error; every row
 /// before it stays converted.
 pub async fn convert(
@@ -1043,6 +1064,7 @@ pub async fn convert(
     let mut cursor = String::new();
     let mut halt = None;
     let mut sweeps = 0u32;
+    let mut sweep_rows_read = 0u64;
     let mut left_behind = 0u64;
     // `decompress` must find every envelope, so it reads the first bytes of
     // every value (see the module documentation).
@@ -1067,35 +1089,52 @@ pub async fn convert(
             }
         }
     }
+    // `decompress` then looks again for envelopes a seal or an import wrote
+    // behind its cursor: rows written since it began that it did not handle,
+    // found from their headers, then read and converted like any other row.
+    // A look that finds none ends it; after the last allowed look, rows still
+    // found are counted, not read.
     if halt.is_none() && to == AuditBodyCodec::Raw {
-        loop {
-            let behind = written_behind(&mut connection, &since, &totals.handled).await?;
-            if behind.is_empty() {
+        'sweeps: loop {
+            let counting = sweeps == SWEEPS;
+            let mut found = 0u64;
+            let mut after = String::new();
+            loop {
+                let (last, written) = sweep_page(&mut connection, &after, &since).await?;
+                let Some(last) = last else { break };
+                after = last;
+                for (block_hash, stored_bytes) in written {
+                    if totals.handled.contains(&block_hash) {
+                        continue;
+                    }
+                    found += 1;
+                    if counting {
+                        continue;
+                    }
+                    sweep_rows_read += 1;
+                    halt = process_row(
+                        &mut connection,
+                        &block_hash,
+                        stored_bytes,
+                        options,
+                        &mut stop,
+                        &mut totals,
+                        &mut audit_bodies_progress,
+                    )
+                    .await?;
+                    if halt.is_some() {
+                        break 'sweeps;
+                    }
+                }
+            }
+            if found == 0 {
                 break;
             }
-            if sweeps == SWEEPS {
-                left_behind = u64::try_from(behind.len())?;
+            if counting {
+                left_behind = found;
                 break;
             }
             sweeps += 1;
-            for (block_hash, stored_bytes) in behind {
-                halt = process_row(
-                    &mut connection,
-                    &block_hash,
-                    stored_bytes,
-                    options,
-                    &mut stop,
-                    &mut totals,
-                    &mut audit_bodies_progress,
-                )
-                .await?;
-                if halt.is_some() {
-                    break;
-                }
-            }
-            if halt.is_some() {
-                break;
-            }
         }
     }
     let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
@@ -1119,9 +1158,14 @@ pub async fn convert(
         "stored_bytes_after": totals.new_stored_bytes,
         "skipped": totals.skipped,
         "written_behind_sweeps": sweeps,
+        // Rows the looks behind the cursor read: only rows another session
+        // wrote during the run, never one this run converted.
+        "written_behind_rows_read": sweep_rows_read,
         "remaining": {
             "busy": totals.busy,
             "damaged": totals.damaged,
+            // Written during the run and found after the last allowed look:
+            // counted, not read.
             "written_behind": left_behind,
         },
         "busy": totals.busy_rows,
