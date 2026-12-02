@@ -71,7 +71,10 @@ async fn failed_allocation_leaves_authorized_session_unsubscribed_and_retryable(
         .request(json!({"id":1,"method":"mining.authorize","params":["original.worker","x"]}))
         .await;
     assert_eq!(authorized["result"], true);
+    // #888: no job can reach it before a subscribe, so it is not yet counted.
+    assert_eq!(server.stats.snapshot(0).authorized, 0);
     assert_backend_error(&client.request(subscribe(2)).await);
+    assert_eq!(server.stats.snapshot(0).authorized, 0);
     let response = client
         .request(json!({"id":3,"method":"mining.get_health","params":[]}))
         .await;
@@ -79,8 +82,10 @@ async fn failed_allocation_leaves_authorized_session_unsubscribed_and_retryable(
     assert_eq!(server.backend.build_calls.load(Ordering::SeqCst), 0);
     let accepted = client.request(subscribe(4)).await;
     assert_eq!(accepted["result"], json!([[], "00000001", 8]));
+    assert_eq!(server.stats.snapshot(0).authorized, 1);
     let repeat = client.request(subscribe(5)).await;
     assert_eq!(repeat["result"], accepted["result"]);
+    assert_eq!(server.stats.snapshot(0).authorized, 1);
     assert_eq!(server.backend.allocation_calls.load(Ordering::SeqCst), 2);
     drop(client);
     server.stop().await;
