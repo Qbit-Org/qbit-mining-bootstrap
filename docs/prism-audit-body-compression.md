@@ -107,8 +107,8 @@ reader and checks, before any allocation proportional to the body:
 
 The frame is then decoded in one pass into a buffer of exactly the declared
 length. zstd never grows that buffer, and in one-pass mode allocates no window
-of its own whatever window the frame declares (a test decodes a frame that
-declares a 2 GiB window). A frame that would produce more bytes fails as it
+of its own whatever window the frame declares (a test decodes a hand-built
+frame whose header declares a 2 GiB window, no single segment). A frame that would produce more bytes fails as it
 reaches the end. The result is returned only after its SHA-256 matches the
 header and the row. A read therefore holds at most the stored value and its
 declared length, both bounded, and the artifact route's existing
@@ -117,7 +117,11 @@ limits are unchanged. A raw value keeps its own check and message ("stored
 canonical audit bytes have a digest mismatch").
 
 Every writer encodes, then decodes the envelope again with the same decoder
-and requires the original bytes back before anything is written.
+and requires the original bytes back before anything is written. At that
+moment a writer holds the body, its envelope and a second, decoded copy of
+the body (about twice the body), plus the compressor's tables (about 75 MB
+for a 303 MB body): `share-archive seal` and `import-audits`, which otherwise
+hold one body at a time, briefly hold two when they write envelopes.
 
 ## Codec
 
@@ -174,7 +178,7 @@ Every producer and consumer of `canonical_audit_bytes` in this repository:
 | `decode_canonical_audit_body` (`ledger/audit.rs`): the audit bundle routes (`/audit/blocks/<hash>/bundle`, the public bundle and by-commitment routes), `Ledger::audit_bundle` (`backfill-ctv`) | reader | the same |
 | `api/queries/audit_bundle.sql`, `audit_bundle_by_commitment.sql`, `read_schema_ready.sql`, the settlement-artifacts link check (`api/public.rs`) | presence only | unchanged: `IS NOT NULL` |
 | `share-archive plan`, `seal`'s selection, `intersecting_audits`, the detach and drop checks (`ledger/archive.rs`) | presence only | unchanged: an envelope is sealed |
-| `share-archive seal` | writer | stores `PRISM_AUDIT_BODY_CODEC`; the JSON result adds `stored_bytes` and `codec` |
+| `share-archive seal` | writer | stores `PRISM_AUDIT_BODY_CODEC`; the JSON result adds `written_value_bytes` (the length of the values written, not what PostgreSQL stores) and `codec` |
 | `import-audits` (`ledger/migration.rs`) | writer | stores `PRISM_AUDIT_BODY_CODEC`; selection unchanged (`IS NULL`) |
 | `audit_completeness`, `self-check`, `scripts/prism_legacy_import_admission_gate.sh` | presence only | unchanged |
 | dual-writer peer sync (`ledger/peer_sync.rs`, `ledger/table_inventory.rs`) | excluded | unchanged: the column is local to each database, so each node converts its own rows |
@@ -223,10 +227,13 @@ it:
    value it writes during that run is one `decompress` has to look at again,
    and one written after its last look keeps it `incomplete` even when raw.
 2. Check the space. `audit-bodies decompress` without `--confirm` reads every
-   value's first bytes and prints `new_value_bytes_upper_bound`, the decoded
-   size of every envelope. PostgreSQL compresses the raw values again as it
-   writes them, so expect about the stored size the raw rows had before
-   `compress` (S below), per physical copy, never more than that bound
+   value's first bytes and prints `new_value_bytes_estimate`, the decoded
+   size of every envelope. It is an estimate, not a bound: PostgreSQL usually
+   compresses the raw values again as it writes them, to about the stored
+   size the raw rows had before `compress` (S below), but a value it cannot
+   compress takes its decoded size plus PostgreSQL's per-value and per-chunk
+   storage and its TOAST index entries, a few percent more. Count it per
+   physical copy
    ([Disk, WAL and getting space back](#disk-wal-and-getting-space-back)).
 3. Run `audit-bodies decompress --confirm`, in batches
    (`--max-new-stored-bytes`) with a `VACUUM` between them if space is tight,
@@ -235,7 +242,9 @@ it:
    envelopes, rows written during the run that its last look counted without
    reading them (they may be raw: a raw seal still running counts there, and
    a rerun settles it), or a batch limit. A run that ends in an error prints
-   its summary too, so what it converted before the error is known.
+   its summary too, so what it converted before the error is known; if the
+   error was a lost reply to a row's `COMMIT`, that row may have been
+   converted without being counted, and a rerun classifies it by its bytes.
    `complete` means
    that no envelope was visible to the run; it is not the proof (step 4).
 4. Confirm with `audit-bodies status --exact`, which reads every value:
@@ -312,8 +321,9 @@ and a rerun, then `status --exact`, settles it. No count is capped. An envelope 
 look, by a transaction that was already open while it ran, is not visible to it: hence
 the rollback's first step (the codec unset everywhere) and its last
 (`status --exact`). The command exits non-zero for anything short of
-`complete`, except a `compress` stopped by its own batch limit, which leaves
-only raw rows.
+`complete`, except a `compress` stopped by its own batch limit that left no
+busy or damaged row: a run that left one fails whatever else ended it, a
+batch limit or a stop included.
 
 Every `audit-bodies` command handles `SIGINT` and `SIGTERM` (as a
 container's PID 1 it would otherwise ignore a `SIGTERM`): a read-only one
@@ -442,10 +452,11 @@ qbit-prism-server audit-bodies status
 qbit-prism-server audit-bodies benchmark --sample 16
 
 # What a conversion would do, the instances heartbeating into the database,
-# and new_value_bytes_upper_bound, the most the conversion can write (for
-# compress: every body not known to be an envelope with each envelope's header
-# and zstd's worst case, since an envelope is written even when it is larger
-# than its body). Changes nothing, and fails.
+# and the new space it takes: for compress new_value_bytes_upper_bound, the
+# most its values can take (every body not known to be an envelope with each
+# envelope's header and zstd's worst case, since an envelope is written even
+# when it is larger than its body); for decompress new_value_bytes_estimate
+# (see Rollback). Changes nothing, and fails.
 qbit-prism-server audit-bodies compress
 
 # Convert, in batches if disk is tight. Resumable: rerun the same command.
@@ -488,7 +499,7 @@ of its restore; between a database before and after a conversion only the
 round trip, every truncation of header and stream, unknown version, codec and
 reserved bytes, declared lengths out of range or unrecorded by the frame,
 trailing bytes and a second frame, an envelope for another body, a frame
-declaring a 2 GiB window, and property tests that no damage to an envelope
+declaring a 2 GiB window (built by hand), and property tests that no damage to an envelope
 decodes to other bytes. `ledger/audit_bodies.rs`: the metadata check, the
 standby positions the throttle reads, and which summaries fail the command.
 

@@ -218,19 +218,33 @@ fn an_envelope_for_another_body_is_refused() {
 }
 
 #[test]
-fn a_huge_declared_window_costs_the_decoder_nothing() {
-    use zstd::zstd_safe::CParameter;
-    // The largest window zstd writes, on a small body: decoded in one pass
-    // into the declared length, never into a window-sized buffer of its own.
+fn a_frame_declaring_a_2_gib_window_is_decoded_into_its_declared_length() {
+    // Built by hand, since an encoder that knows the size writes a
+    // single-segment frame whose window is the content size: this one sets no
+    // single-segment flag and declares a 2^31-byte window in its window
+    // descriptor, records its content size, and holds the body in raw blocks.
     let canonical = body(30);
-    let mut compressor = zstd::bulk::Compressor::new(3).unwrap();
-    compressor
-        .set_parameter(CParameter::EnableLongDistanceMatching(true))
-        .unwrap();
-    compressor.set_parameter(CParameter::WindowLog(31)).unwrap();
-    let frame = compressor.compress(&canonical).unwrap();
+    let mut frame = 0xFD2F_B528u32.to_le_bytes().to_vec();
+    // Frame header descriptor: a 4-byte content size, no single segment, no
+    // checksum, no dictionary.
+    frame.push(0b1000_0000);
+    // Window descriptor: exponent 21, mantissa 0, so a window of 2^(10+21).
+    frame.push(21 << 3);
+    frame.extend(u32::try_from(canonical.len()).unwrap().to_le_bytes());
+    let blocks: Vec<&[u8]> = canonical.chunks(128 << 10).collect();
+    for (index, block) in blocks.iter().enumerate() {
+        let last = u32::from(index + 1 == blocks.len());
+        frame.extend(&((u32::try_from(block.len()).unwrap() << 3) | last).to_le_bytes()[..3]);
+        frame.extend(*block);
+    }
+    // What the header declares, read back: no single segment, and the
+    // window descriptor for 2^31 bytes.
+    assert_eq!(frame[4] & 0b0010_0000, 0, "single-segment flag set");
+    assert_eq!(1u64 << (10 + (frame[5] >> 3)), 1 << 31);
     let mut envelope = encode(&canonical).unwrap()[..ENVELOPE_HEADER_LEN].to_vec();
     envelope.extend(frame);
+    // Decoded in one pass into the declared length, never into a
+    // window-sized buffer of its own.
     assert_eq!(
         canonical_from_stored(envelope, &digest(&canonical)).unwrap(),
         canonical

@@ -422,7 +422,7 @@ async fn raw_rows_envelopes_and_unsealed_rows_serve_identically_side_by_side() -
             sealed["sealed_now"] == 1
                 && sealed["codec"] == "zstd"
                 && sealed["unsealed_remaining"] == 0
-                && sealed["stored_bytes"].as_i64().unwrap_or(0) > 0,
+                && sealed["written_value_bytes"].as_i64().unwrap_or(0) > 0,
             "{sealed}"
         );
         ensure!(
@@ -1399,7 +1399,7 @@ async fn batch_limits_count_new_stored_bytes_and_the_plan_bounds_a_rollback() ->
         let plan = audit_bodies::plan(ledger, audit_body::AuditBodyCodec::Raw).await?;
         let decoded: usize = landed.iter().map(|row| row.canonical.len()).sum();
         ensure!(
-            plan["new_value_bytes_upper_bound"] == decoded && plan["status"]["envelope"]["rows"] == 3,
+            plan["new_value_bytes_estimate"] == decoded && plan["status"]["envelope"]["rows"] == 3,
             "{plan}"
         );
         let mut options = conversion(audit_body::AuditBodyCodec::Raw);
@@ -1772,6 +1772,47 @@ async fn benchmark_ranks_bodies_by_their_decoded_length() -> Result<()> {
             top["block_hash"] == json!(landed[0].block_hash)
                 && top["decoded_bytes"] == largest.len(),
             "{report}"
+        );
+        Ok(())
+    }
+    .await;
+    fixture.close(result).await
+}
+
+/// Second pre-push review, item 1: a `compress --skip-damaged` batch that
+/// skipped a damaged raw row fails, although it stopped at its batch limit.
+#[tokio::test]
+async fn a_compress_batch_that_skipped_a_damaged_row_fails_at_its_limit() -> Result<()> {
+    let Some(fixture) = Fixture::open().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let ledger = &fixture.ledger;
+        let mut landed = Vec::new();
+        for nonce in 191..194 {
+            landed.push(land_block(ledger, nonce).await?);
+        }
+        archive::seal(ledger, P0).await?;
+        landed.sort_by(|a, b| a.block_hash.cmp(&b.block_hash));
+        let mut corrupt = landed[0].canonical.clone();
+        corrupt.push(b' ');
+        set_stored(ledger, &landed[0].block_hash, Some(&corrupt)).await?;
+        let mut options = conversion(audit_body::AuditBodyCodec::Zstd);
+        options.skip_damaged = true;
+        options.max_rows = Some(1);
+        let (summary, _) = convert(ledger, &options).await?;
+        ensure!(
+            summary["outcome"] == "limit"
+                && summary["converted"] == 1
+                && summary["remaining"]["damaged"] == 1,
+            "{summary}"
+        );
+        let refusal = audit_bodies::convert_refusal(&summary)
+            .context("a batch that skipped a damaged row succeeded")?;
+        ensure!(
+            refusal.contains("1 raw row(s) that failed their digest")
+                && refusal.contains("batch limit"),
+            "{refusal}"
         );
         Ok(())
     }
