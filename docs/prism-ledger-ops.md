@@ -3668,7 +3668,8 @@ established connections silent, a frontend drops them within about 10 s and
 reconnects through the moved writer endpoint. Restart a frontend in the cases
 [the failover procedure's step 5](prism-ha-reference-architecture.md#promotion-fencing-and-the-stable-writer-endpoint)
 names: still failing a minute after the move, behind a proxy that keeps its
-connections open, or running 3.1.2 or earlier.
+connections open, or running 3.1.2 or earlier unless the move reset its
+connections.
 
 ### Found blocks and the failover standby (#529)
 

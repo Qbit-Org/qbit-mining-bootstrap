@@ -118,9 +118,11 @@ ISRG Root X1, as a certificate's issuer, as verify-full does. Against
 0.8.6's pool code, `crates/qbit-prism-server/tests/sqlx_pool_num_idle.rs`
 sees the pool count `usize::MAX` idle connections while a waiter takes one
 inside `release()`, and sees the maintenance task stop for good after a
-sweep that ran at that moment. Without the TCP liveness change,
-`crates/qbit-prism-server/tests/sqlx_tcp_liveness.rs` reads the kernel's
-defaults (no keepalive, no user timeout) back from sqlx's own socket.
+sweep that ran at that moment. Without the TCP liveness change's hunk in
+`connect_tcp`, `crates/qbit-prism-server/tests/sqlx_tcp_liveness.rs` reads
+the kernel's defaults (no keepalive, no user timeout) back from sqlx's own
+socket; without `set_tcp_liveness` and `TcpLiveness`, the server crate does
+not build (`crates/qbit-prism-server/src/ledger/connect/liveness.rs`).
 
 #4289 also brings upstream's own test, a unit test inside sqlx-core. CI
 does not run that one: Cargo tests only workspace members, and this

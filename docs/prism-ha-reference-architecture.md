@@ -536,9 +536,9 @@ primary/failover pair; the pair alone does not supply a partition-safe election.
    keeps running, so no restart policy restarts it; a restart closes the old
    sockets. Restart with the Compose files, env files and project name the
    stack was deployed with, for the bundled HA overlay above
-   `docker compose -f compose.yaml -f compose.prism-ha.yaml --profile prism restart --timeout 45 prism-coordinator prism-coordinator-2`
-   (name only the frontend to restart), and check that the container
-   restarted. Verify both frontends use the same writer, matching
+   `docker compose -f compose.yaml -f compose.prism-ha.yaml --profile prism restart --timeout 45 <frontend>`,
+   where `<frontend>` is `prism-coordinator` or `prism-coordinator-2` (name
+   both to restart both), and check that the container restarted. Verify both frontends use the same writer, matching
    keys/fingerprint and preserved share history, then resume admission under
    the approved policy. A found block that was mid-landing on a surviving
    frontend lands once that frontend reaches the new primary: it retries its
