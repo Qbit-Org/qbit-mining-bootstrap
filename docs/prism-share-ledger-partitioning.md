@@ -340,9 +340,10 @@ transaction fails. It fails the same way on every retry, on 3.1.1 as on
 3.1.2: a finish of the candidate leaves the row in reconciliation for
 good, with an `ALERT` per attempt, and a reconciler pass that confirms the
 block again fails every time. Nothing is credited twice, but nothing
-settles either. No source file deletes a deferred-share row; the only
-`INSERT` is the candidate's. The table is local to each node, never copied
-by peer sync, and cleared only when a node is personalised again.
+settles either. The only `INSERT` is the candidate's, and the only
+`DELETE` is a node's re-personalisation, which clears the table with the
+other local tables; nothing else removes a row. The table is local to each
+node and never copied by peer sync.
 
 **Why a mature block's deferred share cannot be credited again.** The
 reconciler credits only a block that is active and not `confirmed`, and a
@@ -359,8 +360,10 @@ never reopens: every statement that writes an unfinished state requires an
 unfinished row (`reserve_offer` and `adopt_active_candidate` from
 `pending`, `record_offer` and both returns of an unsent reservation from
 `offer_reserved`, `reconcile_candidate` from an offer state, and migration
-011's quarantine from `pending`), and no operator command or documented
-statement changes a row's state.
+011's quarantine from `pending`). No operator command or documented
+statement moves a terminal row back: `candidates abandon` abandons only a
+`pending` row, `candidates recover` claims only unfinished rows, and the
+documented outbox statements reset a schedule or a claim, never a state.
 
 **The rule.** A deferred share whose `share_id` the partition holds stops
 pinning it only when its block is `confirmed` and `mature` on this node

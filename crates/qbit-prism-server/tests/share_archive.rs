@@ -1219,7 +1219,13 @@ async fn a_deferred_share_pins_its_partition_until_its_block_is_mature() -> Resu
             "the deferred share was credited outside {P0}"
         );
         move_horizon_past_p0(&ledger.pool).await?;
+        // Sealed, archived and verified up front, so the detach below is
+        // refused for this condition alone and not for a missing step. The
+        // archive stays current: the reorganisation's repeat credit below
+        // writes no row.
         archive::seal(&ledger, P0).await?;
+        archive::archive(&ledger, P0, root.path(), false, "operator-a").await?;
+        archive::verify(&ledger, P0, root.path()).await?;
 
         // Confirmed and immature: a reorganisation can still credit it again.
         let report = archive::plan(&ledger, &retention(0)).await?;
@@ -1296,8 +1302,6 @@ async fn a_deferred_share_pins_its_partition_until_its_block_is_mature() -> Resu
                 && p0.eligible,
             "a mature block's deferred share still pinned {P0}: {p0:?}"
         );
-        archive::archive(&ledger, P0, root.path(), false, "operator-a").await?;
-        archive::verify(&ledger, P0, root.path()).await?;
         let detached = archive::detach(&ledger, P0, &retention(0)).await?;
         ensure!(detached["action"] == "detached", "{detached}");
         archive::drop_partition(&ledger, P0, root.path()).await?;

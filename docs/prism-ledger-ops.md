@@ -4400,6 +4400,8 @@ and a partition leaves only when all five clear.
    - `<n> deferred share(s) belong to a candidate or block in a state this rule does not recognise (<block> (candidate <state>, block <chain state> and <maturity state>), ...), so whether they can be credited again is unknown; investigate them before this partition leaves`
 
    The first three are `blocked`; the last two are `unknown`, never `clear`.
+   Beside a blocked part, or an unfinished candidate, the condition is
+   `blocked`, and an unknown part still says so in its own words.
    The unfinished-candidate part keeps its wording, `<n> unfinished block
    candidate(s) name a share_id in this partition or read their payout window
    from it; let the outbox finish or reconcile it first`, and the parts are
@@ -4407,15 +4409,16 @@ and a partition leaves only when all five clear.
    it no longer pins on: `no unfinished block candidates name a share_id in
    this partition or read their payout window from it, and no deferred share
    in it can be credited again (<n> deferred share(s) in it belong to mature
-   blocks whose candidates are settled)`. `detach` refuses with the same
-   text, for example:
+   blocks whose candidates are settled)`. Once the partition is sealed,
+   archived and verified (before that, `detach` names the missing step
+   first), `detach` refuses with the same text, for example:
 
    ```
    refusing to detach qbit_share_ledger_p0: pending_references: 1 deferred share(s) belong to blocks that are not yet mature (<block hash>): a reorganisation can still take such a block out and bring it back, which credits its share again, so wait until the reorg reconciler marks each one mature. Clear each with share-archive plan and run it again; there is no override
    ```
 
-   An immature block matures on its own once the active tip is 1000 blocks
-   above it. Never delete a row from `qbit_prism_deferred_shares` to clear
+   A confirmed block matures on its own once the active tip is 1000 blocks
+   above it; a `prepared` one is confirmed by the reconciler first. Never delete a row from `qbit_prism_deferred_shares` to clear
    this condition: the row is what a later confirmation credits from.
 
 ### Sealing, per D6

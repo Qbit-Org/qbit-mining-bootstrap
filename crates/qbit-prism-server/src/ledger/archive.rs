@@ -946,8 +946,10 @@ const NAMED_BLOCKS: usize = 5;
 enum DeferredPin {
     /// The candidate is unfinished: its finish credits the share again.
     CandidateUnfinished,
-    /// The block is on the active chain and not yet mature: a reorganisation
-    /// can take it out and bring it back, and the return credits the share.
+    /// The block is `prepared` or `confirmed` and not yet mature: a
+    /// reorganisation can take it out and bring it back, and the return
+    /// credits the share. (A credited share's block is `confirmed`; a
+    /// `prepared` one has not been confirmed yet.)
     Immature,
     /// The block is immature and off the active chain: a reorganisation that
     /// brings it back credits the share again. Nothing releases it today.
@@ -980,7 +982,9 @@ impl DeferredPin {
     }
 
     /// EP-OBSERVABILITY: a state this node cannot read is reported unknown,
-    /// never clear and never folded into a known blocker.
+    /// never clear. The condition as a whole is `unknown` only when every
+    /// part of it is; beside a known blocker it is `blocked`, and the unknown
+    /// part still says so in its own words in the detail.
     fn unknown(self) -> bool {
         matches!(self, Self::NoBlock | Self::Unrecognised)
     }
