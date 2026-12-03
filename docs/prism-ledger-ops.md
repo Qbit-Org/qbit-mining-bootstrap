@@ -2167,7 +2167,18 @@ the tip (a lost race) is answered `stale-job` too, counted under
 `parent_grace`. An abandonment before the offer is the pool's own staleness
 decision on a block the ledger wrote correctly, so it never answers
 `ledger-confirmation-failed`. That answer feeds the share-append failure
-warning.
+warning. The same holds after the offer (#885): a block the node held only
+off its best chain (a side-chain reply, `inconclusive`, `duplicate` or
+`duplicate-inconclusive`) that the chain observation then found not active,
+or one settled as a proven orphan that the node did not refuse as invalid,
+lost a tip race, and its deferred share is
+answered `stale-job` under `parent_grace`. A block the node refused as
+invalid, or one it refused with a side-chain reply whose landing or
+post-offer processing then failed, keeps `ledger-confirmation-failed`. A race the node first accepted (a `null`
+reply) and then reorganised away is not settled within the acknowledgement
+bound at the default `PRISM_CANDIDATE_ORPHAN_CONFIRMATIONS` (6) and is still
+answered `ledger-outcome-unknown`; with that setting at 1 its orphan proof can
+arrive within the bound, and it is then answered `stale-job` too.
 
 The ceiling bounds, in every order of confirmations, each block whose payout
 revision was already superseded when its offer was reserved. It does not
@@ -2373,6 +2384,9 @@ read from the canonical balances and stay exact.
     series.
   - a capture abandoned before its offer: under `payout_revision` for a
     ceiling refusal or capture off, under `parent_grace` for a lost race.
+  - a capture that lost a tip race after its offer, by a side-chain reply or
+    a proven orphan the node did not refuse as invalid, under `parent_grace`
+    (#885).
 - **Acknowledgement.** A block captured from ordinary work defers its share:
   the miner is acknowledged when the block confirms and the share is
   credited, within the block-only acknowledgement bound (60 s), as for every
