@@ -418,24 +418,44 @@ other; a session advisory lock admits one conversion per database at a time.
 
 A connection that the server or the network closes (a terminated backend,
 a restart, a failover) ends a conversion with an error at its next
-statement, and the summary of what it did is printed with it. A primary
-that disappears without closing the connection (powered off, partitioned
-away) sends nothing, and the ledger's connections have no TCP keepalive or
-user timeout (#886, the general fix for ledger connections). A conversion
-therefore bounds each of its own waits for a reply: 120 s for a statement
-that reads no value or one of at most 1 MiB, 3600 s for a page of
-`decompress`'s row headers (up to 100 values read whole, 36 s each), and
-1260 s for a statement that carries a body (the server's own 600 s
-statement and 600 s idle limits on a row's write, and a minute more). Past
-its bound the run ends with `no reply from the database within N s while
-...` and its summary, and gives the connection up without using it again:
-the row being written was not committed and is as it was, unless the reply
-lost was its `COMMIT`'s, which a rerun settles as above. A statement kept
-waiting on a lock that long, for example behind a `VACUUM FULL`, ends the
-run the same way. Until a bound passes, a first `SIGINT` or `SIGTERM` is
-read only between statements; a second one exits at once, without a
-summary. The read-only commands have no such bounds: a signal abandons
-them at once.
+statement, and the summary of what it did is printed with it. A run that
+fails before it has started converting (opening its session, the standby
+check, taking its lock, reading the oldest running transaction) prints
+only its error. A primary that disappears without closing the connection
+(powered off, partitioned away) sends nothing, and the ledger's
+connections have no TCP keepalive or user timeout (#886, the general fix
+for ledger connections). A conversion therefore bounds each of its own
+waits for a reply:
+
+- 120 s for a statement that reads first bytes, no whole value but one of
+  at most 1 MiB, or a few rows of catalog: the session's setup, the lock,
+  the backlog reading, `compress`'s page of row headers (the first bytes of
+  up to 100 values stored uncompressed or in at most 1 MiB), a look's pages
+  and first-bytes reads, and a write's `BEGIN`, settings and `ROLLBACK`;
+- 3600 s for a page of `decompress`'s row headers, which reads up to 100
+  values whole (36 s each);
+- 1260 s for a statement that carries a body: a row's read, which the run's
+  session does not limit, and its write's `UPDATE`, read-back and
+  `COMMIT`, which the server ends within its own 600 s statement and 600 s
+  idle limits; the bound is both and a minute more, and a body read gets as
+  long as a body sent.
+
+Past its bound the run ends with `no reply from the database within N s
+while ...` and its summary, and gives the connection up without using it
+again: the row being written was not committed and is as it was, unless
+the reply lost was its `COMMIT`'s, when the error names the row and a rerun
+settles it as above. A statement kept waiting on a lock that long, for
+example behind a `VACUUM FULL`, ends the run the same way. The server ends
+the abandoned session, and releases the conversion's lock, within about 2
+minutes: the run's session asks for TCP keepalives, a TCP user timeout and,
+from PostgreSQL 14 on Linux, a check every 10 s that the client is still
+there while a statement runs. Until then a rerun is refused as if another
+conversion were running. The stop is read before each row and each page
+and during the rests, so the bounded statements of one row (its read, its
+write and its read-back), or the first-bytes reads of one page of a look,
+can all run before a first `SIGINT` or `SIGTERM` is seen; a second one
+exits at once, without a summary. The read-only commands have no such
+bounds: a signal abandons them at once.
 
 Throttles, all optional:
 

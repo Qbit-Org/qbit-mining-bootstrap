@@ -1951,10 +1951,13 @@ async fn a_batch_that_reaches_its_limit_on_the_last_row_is_complete() -> Result<
 }
 
 /// A database reply that does not come within its bound (here a page of
-/// row headers held behind another session's lock, with the bounds
-/// shortened) ends the run `failed` with its summary and a "no reply" error,
-/// instead of waiting forever as it would on a host that vanished; the
-/// abandoned connection is never used again, and the rows are as they were.
+/// row headers held behind another session's lock, with the three bounds
+/// shortened to distinct values) ends the run `failed`, within that bound
+/// and not another, with its summary and a "no reply" error, instead of
+/// waiting forever as it would on a host that vanished. The abandoned
+/// connection is never used again; from PostgreSQL 14 the server ends its
+/// session, and the conversion lock with it, while the table lock it waited
+/// behind is still held. The rows are as they were.
 #[tokio::test]
 async fn a_conversion_that_gets_no_reply_in_time_ends_with_its_summary() -> Result<()> {
     let Some(fixture) = Fixture::open().await? else {
@@ -1966,24 +1969,31 @@ async fn a_conversion_that_gets_no_reply_in_time_ends_with_its_summary() -> Resu
             land_block(ledger, nonce).await?;
         }
         archive::seal(ledger, P0).await?;
-        let mut admin = PgConnection::connect(&fixture.database.url).await?;
-        let mut holder = admin.begin().await?;
+        let mut holding = PgConnection::connect(&fixture.database.url).await?;
+        let mut holder = holding.begin().await?;
         sqlx::query("LOCK TABLE qbit_pool_audit_bundles IN ACCESS EXCLUSIVE MODE")
             .execute(&mut *holder)
             .await?;
         let mut options = conversion(audit_body::AuditBodyCodec::Zstd);
-        let bound = std::time::Duration::from_secs(2);
+        // compress's page of headers waits on the small bound.
+        let small = std::time::Duration::from_secs(2);
         options.reply_bounds = audit_bodies::ReplyBounds {
-            small: bound,
-            exact_page: bound,
-            body: bound,
+            small,
+            exact_page: std::time::Duration::from_secs(10),
+            body: std::time::Duration::from_secs(20),
         };
+        let started = std::time::Instant::now();
         let ended = tokio::time::timeout(
             std::time::Duration::from_secs(60),
             audit_bodies::convert(ledger, &options, |_| {}),
         )
         .await
         .context("the conversion did not give its wait up")?;
+        let took = started.elapsed();
+        ensure!(
+            took >= small && took < small + std::time::Duration::from_secs(6),
+            "the run gave up after {took:?}, not after the small bound"
+        );
         let error = ended.expect_err("a conversion with no reply reported success");
         let failed = error
             .downcast_ref::<audit_bodies::ConvertFailed>()
@@ -2005,10 +2015,20 @@ async fn a_conversion_that_gets_no_reply_in_time_ends_with_its_summary() -> Resu
                 .is_some_and(|refusal| refusal.contains("no reply")),
             "{summary}"
         );
-        holder.rollback().await?;
 
-        // The abandoned session ends once it finds its client gone, and
-        // with it the conversion lock; then a run finds every row as it was.
+        // The abandoned session ends once the server sees its client gone,
+        // and with it the conversion lock.
+        let mut watcher = PgConnection::connect(&fixture.database.url).await?;
+        let checks_client: bool =
+            sqlx::query_scalar("SELECT current_setting('server_version_num')::int >= 140000")
+                .fetch_one(&mut watcher)
+                .await?;
+        let mut holder = Some(holder);
+        if !checks_client {
+            // No client check: the session runs on until the table lock is
+            // released.
+            holder.take().context("held")?.rollback().await?;
+        }
         let lock = audit_bodies::AUDIT_BODIES_LOCK;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
@@ -2019,18 +2039,24 @@ async fn a_conversion_that_gets_no_reply_in_time_ends_with_its_summary() -> Resu
             )
             .bind(lock >> 32)
             .bind(lock & 0xffff_ffff)
-            .fetch_one(&mut admin)
+            .fetch_one(&mut watcher)
             .await?;
             if !held {
                 break;
             }
             ensure!(
                 std::time::Instant::now() < deadline,
-                "the abandoned session still holds the conversion lock"
+                "the abandoned session still holds the conversion lock (table lock still held: {})",
+                holder.is_some()
             );
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        admin.close().await?;
+        if let Some(held) = holder.take() {
+            held.rollback().await?;
+        }
+        drop(holder);
+        holding.close().await?;
+        watcher.close().await?;
         let (summary, _) = convert(ledger, &conversion(audit_body::AuditBodyCodec::Zstd)).await?;
         ensure!(
             summary["outcome"] == "complete" && summary["converted"] == 3,
