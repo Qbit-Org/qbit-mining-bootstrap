@@ -510,30 +510,41 @@ primary/failover pair; the pair alone does not supply a partition-safe election.
    second competing promotion. Apply the approved no-standby ACK policy.
 5. Move `prism-writer.internal`/the managed writer endpoint to this sole primary.
    Flush or drain existing database proxy connections; DNS changes do not
-   retarget established sockets. **Then restart both frontends,** unless the
-   move resets every connection the frontends had established to the old
-   primary (a proxy that closes its client connections, or an address move
-   that answers them with a reset). Restart them with the Compose files, env
-   files and project name the stack was deployed with, for the bundled HA
-   overlay above
-   `docker compose -f compose.yaml -f compose.prism-ha.yaml --profile prism restart --timeout 45 prism-coordinator prism-coordinator-2`,
-   and check that both containers restarted. This is a precaution for an
-   unclean loss whose fence leaves those connections silent, such as a
-   power-off or a rule that drops their packets without a reset. A frontend's
-   ledger connections set no TCP keepalive or user timeout, so one with a
-   request in flight then waits for the kernel's retransmissions to give up:
+   retarget established sockets. From 3.1.3 a frontend drops each of its
+   connections to the old primary that the fence left silent (a power-off,
+   or a rule that drops their packets without a reset) within about 10 s:
+   its PostgreSQL connections set TCP keepalive, probing after 5 s of
+   silence and every 2 s, and a 10 s TCP user timeout (#886). Each dropped
+   connection fails its statement, and the pool opens the next one through
+   the moved endpoint, so the frontend serves again without a restart.
+   **Restart a frontend** if it still refuses shares or fails its ledger
+   calls a minute after the move; if a database proxy or load balancer
+   between the frontends and the primary keeps their connections open, since
+   the keepalive and user timeout then reach only the proxy; and if it runs
+   3.1.2 or earlier, unless the move reset every connection it had
+   established to the old primary (a proxy that closes its client
+   connections, or an address move that answers them with a reset). Those
+   releases set neither, so a connection with
+   a request in flight waits for the kernel's retransmissions to give up:
    with Linux's default `net.ipv4.tcp_retries2` of 15, at least about
-   15 minutes (924.6 s, which the kernel documents as a lower bound). Until
-   then it holds its pool slot, and a share append its append slot, so shares
-   can be refused `ledger-confirmation-failed` and other ledger calls can fail
-   their 15 s pool acquire although the new primary serves. A frontend in that
-   state keeps running, so no restart policy restarts it; a restart closes the
-   old sockets. Verify both frontends use the same writer, matching
+   15 minutes (924.6 s, which the kernel documents as a lower bound), and
+   one waiting for the reply to a request the old primary had acknowledged
+   waits without a bound. Until then it holds its pool slot, and a share
+   append its append slot, so shares can be refused
+   `ledger-confirmation-failed` and other ledger calls can fail their 15 s
+   pool acquire although the new primary serves. A frontend in that state
+   keeps running, so no restart policy restarts it; a restart closes the old
+   sockets. Restart with the Compose files, env files and project name the
+   stack was deployed with, for the bundled HA overlay above
+   `docker compose -f compose.yaml -f compose.prism-ha.yaml --profile prism restart --timeout 45 <frontend>`,
+   where `<frontend>` is `prism-coordinator` or `prism-coordinator-2` (name
+   both to restart both), and check that the container restarted. Verify both frontends use the same writer, matching
    keys/fingerprint and preserved share history, then resume admission under
    the approved policy. A found block that was mid-landing on a surviving
    frontend lands once that frontend reaches the new primary: it retries its
    failed claim release until the new primary answers (#529), within seconds
-   of a move that reset its connections. A claim held by a frontend lost with
+   of a move that reset its connections or of its connections to the old
+   primary timing out. A claim held by a frontend lost with
    the old primary, or by one restarted before it could release its claim,
    waits for its 120 s candidate lease.
 6. **Reconcile found blocks offered without a standby copy.** Collect every
