@@ -6,7 +6,7 @@ its promotion into `main`, as 3.1.1's did.
 3.1.2 is a patch release of [3.1.1](release-notes-3.1.1.md): fixes, bounds
 and measurements, with no migration and no new setting. One default changes:
 `mining.authorize` is now bounded per session (#823). These notes describe
-every change merged into `3.x.x` after the `v3.1.1` tag up to `69e25148`.
+every change merged into `3.x.x` after the `v3.1.1` tag up to `17b05383`.
 The dual writer stays off by default:
 with `PRISM_DUAL_WRITER` unset, a frontend runs as one writer, as in 3.1.1.
 
@@ -20,6 +20,9 @@ Operational reasons to take it:
   and blocks the node refused before running their `submitblock` are offered
   again (#906).
 - **Dependency advisories:** RUSTSEC-2026-0620 and RUSTSEC-2026-0592 (#929).
+- **Share retention can retire partitions again.** A partition holding the
+  solving share of one captured block could never be detached (#946); on a
+  production pair that blocked the oldest partition on both nodes.
 
 The upgrade from 3.1.1 is a binary swap, one frontend at a time, with these
 things around it ([Upgrading](#upgrading)):
@@ -352,6 +355,36 @@ changes below.
   connection were never committed and were lost when the pool closed, so a
   frontend's stopped marker could be lost at shutdown, leaving its instance
   row as if it still ran.
+- **#946:** a deferred share no longer pins its share-ledger partition for
+  good.
+  - A deferred share is the solving share of a captured block, credited
+    when the block confirms. `share-archive plan` and `detach` refused any
+    partition holding one, forever, with `pending_references: … <n> deferred
+    share(s) name a share_id in it; let the outbox finish or reconcile it
+    first`, although nothing was left to finish. On a production
+    dual-writer pair about one found block in 1,100 left such a share, and
+    the oldest partition could not be retired on either node.
+  - Now such a share stops counting once its block is `confirmed` and
+    `mature` and its candidate is `submitted`, `abandoned` or `orphaned`.
+    It keeps its partition online while its candidate is unfinished
+    (finishing a candidate credits the share again, which needs its row
+    online) or its block is not yet mature, and for good while its block is
+    off the active chain and immature. A share whose block or candidate
+    state cannot be read is reported `unknown`, never clear. The refusal
+    names the blocks behind each case and says what to wait for.
+  - `share-archive seal` now also stores the solver of every block that
+    landed before its solving share was credited, which is every block with
+    a deferred share: the blocks page and both leaderboards read such a
+    block's solver from the online ledger until it is stored. A partition
+    stays while a block without a stored solver has its solving share in
+    it (`<n> pool block(s) have no solver stored, and their solving share
+    is in this partition …`), and `seal` prints how many it stored as
+    `solvers_attributed`. In a dual-writer pair run `seal` on each node
+    before its `detach`: peer sync never updates a block row it copied.
+  - Each node judges its own deferred shares; they are never copied between
+    the nodes of a pair. The credit and landing code is unchanged
+    ([ledger operations](../docs/prism-ledger-ops.md#share-ledger-partitions-and-retention),
+    [the design record](../docs/prism-share-ledger-partitioning.md#deferred-shares-and-the-fifth-rule)).
 
 ### Audits, operator routes and CTV
 
@@ -526,9 +559,10 @@ but for the version number itself.
   both generators' `--check`), #866 (the PostgreSQL service image is pinned
   to 16.15, matching the PostgreSQL client tools CI uses), #836's vendored
   sqlx-core check, #920 (the sqlx-core pool regression test), #928
-  (CI's Linux build, test and lint jobs run on self-hosted runners) and
-  #931 (an interrupted HA qualification run always records the interruption
-  and still stops its child).
+  (CI's Linux build, test and lint jobs run on self-hosted runners), #942
+  (so do two more of CI's jobs and five of the load workflows' jobs) and
+  #931 (an interrupted HA qualification run always records
+  the interruption and still stops its child).
 - **Release process and repository rules:** #831, #838 and #875 (`main` is
   a parent of `3.x.x`, the rulesets, and the `signed-landing` check a pull
   request into `3.x.x` must pass); #832 (#825, item 3: the release guide's
@@ -698,6 +732,22 @@ No metric counts these yet; match them in the frontends' logs:
   the block by hand while its parent is still the chain tip. On a
   dual-writer frontend, never submit it by hand: leave the row to its
   settlement.
+
+### Share retention commands
+
+- **`share-archive plan` and `detach`** (#946): the fifth condition,
+  `pending_references`, has new wording. It no longer prints `<n> deferred
+  share(s) name a share_id in it`; it names the blocks behind each case
+  (candidate unfinished, block not yet mature, block off the active chain,
+  no block row, unrecognised state, no solver stored) and reports a state it
+  cannot read as `unknown`. A script that matched the old text needs the
+  new one
+  ([ledger operations](../docs/prism-ledger-ops.md#share-ledger-partitions-and-retention)).
+- **`share-archive seal`** (#946) now writes to `qbit_pool_blocks`: it
+  stores the solver of every block that has none and whose solving share is
+  online, in batches of 128 blocks, and its output gains
+  `solvers_attributed`. Run it on each node of a pair, and at a quiet time
+  (see Known issues).
 
 ### API behaviour
 
@@ -907,6 +957,10 @@ No metric counts these yet; match them in the frontends' logs:
     against v1.0.0 and tests 3.1.2 against v1.0.1.
   - **Probes:** operator error bodies lose their `code`, and the integrity
     routes and `/audit/latest` answer as in 3.1.1.
+  - **Share retention:** a partition retired under 3.1.2's rule stays
+    retired, and a 3.1.1 frontend credits nothing in it. 3.1.1's
+    `share-archive plan` and `detach` go back to refusing every online
+    partition that holds a deferred share (#946).
   - The other fixes above go with the binaries, and the issues they fixed
     return, among them the sqlx-core pool's CPU spin (#917).
 - **To 3.1.0, 3.0.0 or 3.0.0-rc.6:** as in the
@@ -943,6 +997,7 @@ changes.
   `/audit/latest` from #859 by #865;
 - #869 by #896, #872 by #905, and #903 by #941;
 - the coordinator's CPU spin in the sqlx-core pool by #917;
+- a deferred share pinning its share-ledger partition for good, by #946;
 - #814 by #848.
 
 3.1.2's tests and CI also fix #817 (#845), #841 (#853) and #842's gates
@@ -997,6 +1052,24 @@ changes.
   when a block-only proof's duplicate probe failed. An append already past its own-log check can still
   commit after a frontend stop (#884).
 - **#860:** #868 runs issued-job saves two at a time; the issue stays open.
+- **Share retention, left open by #946:**
+  - a deferred share whose block left the active chain while immature pins
+    its partition for good, and no command releases it;
+  - while `share-archive seal` stores solvers, each batch holds row locks
+    on up to 128 blocks for one statement. A frontend's confirmation pass
+    that needs one of those rows waits for it, up to its `lock_timeout` (5 s
+    by default), and then runs again; share appends wait behind that pass meanwhile. It
+    takes an immature block without a stored solver in the batch and a slow
+    statement, and it is read from the code, not measured. The batches'
+    lock order and retry have no test under concurrency. Run `seal` at a
+    quiet time;
+  - in a dual-writer pair, a peer's block row that reaches a node after the
+    partition holding its solving share was retired there keeps no solver.
+    It needs the pair's block sync stalled for longer than the retention
+    window while its share sync runs;
+  - a candidate finished after its deferred share's row was archived fails
+    on every retry. The new rule keeps the partition until that cannot
+    happen; the credit path itself is unchanged, as in 3.1.1.
 - **#933's open items:** no alert rule watches the new
   `payout_validation_busy` refusals, and the four validations and the 5 s
   wait are not settings; a failed `accept()` that never clears is logged
