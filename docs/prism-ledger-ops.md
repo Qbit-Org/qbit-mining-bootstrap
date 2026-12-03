@@ -2173,8 +2173,8 @@ off its best chain (a side-chain reply, `inconclusive`, `duplicate` or
 or one settled as a proven orphan that the node did not refuse as invalid,
 lost a tip race, and its deferred share is
 answered `stale-job` under `parent_grace`. A block the node refused as
-invalid, or one whose landing or post-offer processing failed, keeps
-`ledger-confirmation-failed`. A race the node first accepted (a `null`
+invalid, or one it refused with a side-chain reply whose landing or
+post-offer processing then failed, keeps `ledger-confirmation-failed`. A race the node first accepted (a `null`
 reply) and then reorganised away is not settled within the acknowledgement
 bound at the default `PRISM_CANDIDATE_ORPHAN_CONFIRMATIONS` (6) and is still
 answered `ledger-outcome-unknown`; with that setting at 1 its orphan proof can

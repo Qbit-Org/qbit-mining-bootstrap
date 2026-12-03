@@ -1663,7 +1663,7 @@ impl Coordinator {
                             && outcome.as_deref() == Some(OfferOutcome::Rejected.as_str())) =>
                 {
                     return SaveOutcome::Failed(anyhow::anyhow!(
-                        "block-only proof was not accepted on the active chain ({state}, node reply {})",
+                        "{log_path} proof was not accepted on the active chain ({state}, node reply {})",
                         reply.as_deref().unwrap_or("none")
                     ))
                 }
