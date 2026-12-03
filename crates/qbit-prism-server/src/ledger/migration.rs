@@ -9,7 +9,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-mod block_solvers;
+pub(super) mod block_solvers;
 mod online;
 mod partition;
 mod share_hashes;
