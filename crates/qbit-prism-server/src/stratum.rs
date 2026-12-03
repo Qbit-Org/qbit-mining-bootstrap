@@ -364,6 +364,17 @@ impl ConnectionLimit {
 /// far above any honest per-interval rate.
 const MAX_SESSION_BUDGET: u32 = 1_000_000;
 
+/// How far apart a session's rebuilds for work requests start (#882). The
+/// first change a `mining.subscribe`, `mining.configure` or
+/// `mining.suggest_difficulty` asks for in a session, and a version-rolling
+/// mask that grants bits the newest job lacks, are built at once. A later
+/// change is built on the first pass of the session loop, the one-second
+/// timer's included, at least this long after the last such rebuild started,
+/// so within about two seconds, with the session's values then. One second is
+/// as often as an honest session in initial vardiff convergence may retarget.
+/// No request is refused and no session is closed for it.
+const WORK_REQUEST_REBUILD_SPACING: Duration = Duration::from_secs(1);
+
 /// `mining.authorize` attempts one session may make per interval unless
 /// `PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL` says otherwise (#823).
 /// A username is unauthenticated and a new address costs a node validation,
@@ -988,6 +999,15 @@ struct Session<C> {
     retained: retained_jobs::RetainedJobs<C>,
     tip_work_delivered: Option<(String, Instant)>,
     retry_job: bool,
+    /// A work request asked for a rebuild (it changed the difficulty or the
+    /// version-rolling mask, or repeated `mining.subscribe`), and no delivery
+    /// has started since (#882).
+    work_request_pending: bool,
+    /// A work request changed the difficulty and no job has announced it
+    /// yet, through a failed delivery and its retry too: a retarget waits.
+    work_request_difficulty: bool,
+    /// When the last delivery that carried a work request's change started.
+    last_work_request_rebuild: Option<tokio::time::Instant>,
     /// A job delivery is being built and persisted while the session keeps
     /// answering submits (#621).
     delivery_in_flight: bool,
@@ -1033,6 +1053,9 @@ impl<C> Session<C> {
             retained: retained_jobs::RetainedJobs::default(),
             tip_work_delivered: None,
             retry_job: false,
+            work_request_pending: false,
+            work_request_difficulty: false,
+            last_work_request_rebuild: None,
             delivery_in_flight: false,
             authorization_permit: None,
             observation,
@@ -1107,8 +1130,13 @@ impl<C> Session<C> {
     fn retarget(&mut self) {
         // A delivery in flight was built at the current difficulty, so a
         // retarget now would be announced with that job (#621). It waits for
-        // the announcement; the next delivery or timer tick retargets.
-        if self.pending_retarget.is_some() || self.delivery_in_flight {
+        // the announcement; the next delivery or timer tick retargets. So
+        // does a difficulty a work request changed and no delivery has sent
+        // yet (#882), from which a retarget would step.
+        if self.pending_retarget.is_some()
+            || self.delivery_in_flight
+            || self.work_request_difficulty
+        {
             return;
         }
         let previous = self.vardiff.clone();
@@ -1123,6 +1151,40 @@ impl<C> Session<C> {
         if let Some((difficulty, vardiff)) = self.pending_retarget.take() {
             self.difficulty = difficulty;
             self.vardiff = vardiff;
+        }
+    }
+
+    /// A work request asked for a rebuild (#882): owe it one, which
+    /// [`Self::release_work_request_rebuild`] asks for.
+    fn note_work_request_rebuild(&mut self, difficulty: bool) {
+        if self.worker.is_some() && self.extranonce1.is_some() {
+            self.work_request_pending = true;
+            self.work_request_difficulty |= difficulty;
+        }
+    }
+
+    /// Ask for a work request's rebuild once the spacing since the last one
+    /// started has passed. The session loop calls this on every pass, the
+    /// timer's included, so a deferred rebuild needs no further event. It
+    /// only ever sets `retry_job`, so nothing owed is cleared.
+    fn release_work_request_rebuild(&mut self) {
+        if self.work_request_pending
+            && self
+                .last_work_request_rebuild
+                .is_none_or(|started| started.elapsed() >= WORK_REQUEST_REBUILD_SPACING)
+        {
+            self.retry_job = true;
+        }
+    }
+
+    /// A delivery starting now is built from the session's values now, so it
+    /// carries any work request still owed, and starts the spacing. One that
+    /// carries none (a first job, a mask that grants new bits, an authorize,
+    /// a publication, a retarget, the retry after a failed delivery) is never
+    /// held to the spacing and does not start it.
+    fn carry_work_request_rebuild(&mut self) {
+        if std::mem::take(&mut self.work_request_pending) {
+            self.last_work_request_rebuild = Some(tokio::time::Instant::now());
         }
     }
 }
@@ -1592,6 +1654,9 @@ async fn request<B: MiningBackend>(
                 result(writer, id.clone(), json!({"ready":ready}), config).await?;
             }
             "mining.subscribe" => {
+                // #882: a repeated subscribe keeps the session's extranonce1,
+                // and the work it asks for waits out the spacing.
+                let repeated = session.extranonce1.is_some();
                 if session.extranonce1.is_none() {
                     let id = within_session_deadline(
                         config.initial_job_timeout_seconds,
@@ -1613,7 +1678,11 @@ async fn request<B: MiningBackend>(
                     config,
                 )
                 .await?;
-                session.retry_job = session.worker.is_some();
+                if repeated {
+                    session.note_work_request_rebuild(false);
+                } else if session.worker.is_some() {
+                    session.retry_job = true;
+                }
             }
             "mining.authorize" => {
                 let username = params.first().and_then(Value::as_str).unwrap_or("");
@@ -1795,10 +1864,22 @@ async fn request<B: MiningBackend>(
                                 json!(format!("{mask:08x}")),
                             );
                             // #882: only a new mask needs a new job; a rebuild
-                            // owed for anything else stays owed.
-                            if new_mask && session.worker.is_some() && session.extranonce1.is_some()
-                            {
-                                session.retry_job = true;
+                            // owed for anything else stays owed. One that
+                            // grants bits the newest job lacks, a session's
+                            // first included, is built at once: a share rolled
+                            // with them is refused on that job. Granting bits
+                            // again takes a narrower job first, built through
+                            // the spacing, so this stays bounded too.
+                            if new_mask {
+                                if session
+                                    .jobs
+                                    .back()
+                                    .is_some_and(|newest| mask & !newest.version_mask != 0)
+                                {
+                                    session.retry_job = true;
+                                } else {
+                                    session.note_work_request_rebuild(false);
+                                }
                             }
                         } else {
                             response.insert(extension.into(), json!(false));
@@ -1825,11 +1906,8 @@ async fn request<B: MiningBackend>(
                     // #882: a repeat still resets vardiff, as before, but only
                     // a new difficulty needs a new job. A rebuild owed for
                     // anything else stays owed.
-                    if session.difficulty != before
-                        && session.worker.is_some()
-                        && session.extranonce1.is_some()
-                    {
-                        session.retry_job = true;
+                    if session.difficulty != before {
+                        session.note_work_request_rebuild(true);
                     }
                 }
                 result(writer, id.clone(), json!(true), config).await?;
@@ -2209,7 +2287,9 @@ async fn serve_session<B: MiningBackend>(
                         &metrics,
                         prepared,
                     )
-                    .await?
+                    .await?;
+                    // #882: the session's difficulty is announced now.
+                    session.work_request_difficulty = false;
                 }
                 Err(_) => {
                     // Template/RPC trouble is retried on the timer while existing
@@ -2239,12 +2319,15 @@ async fn serve_session<B: MiningBackend>(
         if budget_breached(&session) {
             break;
         }
+        // #882: on every pass, the timer's included.
+        session.release_work_request_rebuild();
         if session.retry_job && delivery.is_terminated() && !delivery_failed {
             // A retarget that waited for the delivery just announced rides
             // this one, so back-to-back deliveries never starve vardiff.
             session.retarget();
             if let Some(inputs) = DeliveryInputs::of(&session) {
                 session.retry_job = false;
+                session.carry_work_request_rebuild();
                 session.delivery_in_flight = true;
                 delivery.set(
                     prepare_job(backend.as_ref(), inputs, &config, &metrics, refresh.clone())

@@ -10,6 +10,11 @@ use qbit_pool_builder::{build_manifest, CoinbaseBuildRequest, WeightedEntitlemen
 use std::sync::atomic::AtomicU32;
 use tokio::sync::{mpsc, Notify};
 
+// The waits below assume the one-second spacing.
+const _: () = assert!(
+    WORK_REQUEST_REBUILD_SPACING.as_secs() == 1 && WORK_REQUEST_REBUILD_SPACING.subsec_nanos() == 0
+);
+
 /// Held once armed: `entered` fires when a build reaches it, and the build
 /// waits for `release`.
 #[derive(Default)]
@@ -34,7 +39,8 @@ struct Saved {
     generation: u64,
 }
 
-/// Builds a job for every delivery and records every job it saves.
+/// Builds a job for every delivery, records every job it saves and accepts
+/// every share that meets its job's target.
 #[derive(Default)]
 struct Counting {
     sessions: AtomicU32,
@@ -45,6 +51,8 @@ struct Counting {
     /// Saves still to fail, as a stalled or failed persistence does.
     fail_saves: AtomicU32,
     build_gate: Mutex<Option<Arc<Gate>>>,
+    /// Every job built, by ID, so a test can solve shares for it.
+    built: Mutex<HashMap<String, Job>>,
 }
 
 impl MiningBackend for Counting {
@@ -105,6 +113,10 @@ impl MiningBackend for Counting {
         )
         .unwrap();
         wire.refresh_generation = generation;
+        self.built
+            .lock()
+            .unwrap()
+            .insert(wire.job_id.clone(), wire.clone());
         Ok(MiningJob {
             wire,
             context: Arc::new(Built {
@@ -144,12 +156,15 @@ impl MiningBackend for Counting {
         _submission: Submission,
         _grace: StaleGrace,
     ) -> Result<(), StratumError> {
-        Err(StratumError::backend("no shares in this test"))
+        Ok(())
     }
 }
 
-/// A difficulty other than the default startup difficulty.
+/// A difficulty other than the default startup difficulty, and others in turn.
 const A: f64 = 0.5;
+const B: f64 = 0.25;
+const C: f64 = 0.125;
+const D: f64 = 0.0625;
 
 /// A miner's end of one session served by `serve_connection`.
 struct Miner {
@@ -172,9 +187,14 @@ impl Drop for Miner {
 
 impl Miner {
     fn start() -> Self {
+        Self::with(|_| {})
+    }
+
+    fn with(adjust: impl FnOnce(&mut StratumConfig)) -> Self {
         let mut config = StratumConfig::default();
         // No shares are sent; keep vardiff from ever moving the difficulty.
         config.vardiff.enabled = false;
+        adjust(&mut config);
         let backend = Arc::new(Counting::default());
         let (client, server) = tokio::io::duplex(1 << 20);
         let (reader, writer) = tokio::io::split(server);
@@ -306,6 +326,35 @@ impl Miner {
             .filter(|frame| frame["method"] == "mining.notify")
             .count()
     }
+
+    /// A share for job `job_id` that meets its share target, searching
+    /// nonces from `nonce` on.
+    fn share(&self, job_id: &str, nonce: &mut u32) -> (&'static str, Value) {
+        let job = self.backend.built.lock().unwrap()[job_id].clone();
+        let extranonce2 = "00".repeat(job.extranonce2_size);
+        let ntime = format!("{:08x}", job.ntime);
+        loop {
+            let tried = format!("{:08x}", *nonce);
+            *nonce += 1;
+            let submission = job
+                .assemble_submission(&extranonce2, &ntime, &tried, None, 0)
+                .unwrap();
+            if submission.share_pass {
+                return (
+                    "mining.submit",
+                    json!(["miner.one", job_id, extranonce2, ntime, tried]),
+                );
+            }
+        }
+    }
+}
+
+/// Vardiff on, converging after two shares: a session's first shares, sent at
+/// once, step its difficulty up.
+fn vardiff_converging(config: &mut StratumConfig) {
+    config.vardiff.enabled = true;
+    config.vardiff.initial_min_shares = 2;
+    config.vardiff.initial_min_seconds = 1e-9;
 }
 
 fn suggest(difficulty: f64) -> (&'static str, Value) {
@@ -325,6 +374,7 @@ fn configure(mask: u32) -> (&'static str, Value) {
 fn announced(difficulty: f64, asked: f64) -> bool {
     (difficulty - asked).abs() <= asked * 1e-9
 }
+
 /// T1. Only the first suggestion changes the difficulty; the 99 repeats
 /// change nothing, so nothing is built or saved for them. Before #882 each
 /// saved a job.
@@ -345,6 +395,60 @@ async fn an_unchanged_difficulty_suggestion_builds_and_saves_nothing() {
     assert_eq!(saved[1].difficulty, A);
     assert_eq!(miner.notifications(), 2);
     assert!(announced(miner.last_difficulty(), A));
+}
+
+/// T2. Suggestions that keep changing the difficulty are applied at once the
+/// first time; the rest are carried by one later rebuild, with the session's
+/// values when it starts, not when they arrived. The spacing runs from the
+/// start of the rebuild that carried the first change, here 0.3 s past one of
+/// the timer's ticks, as in production: the next change is built at the
+/// first tick at least a second after that, 1.7 s after it.
+#[tokio::test(start_paused = true)]
+async fn changed_suggestions_coalesce_to_one_rebuild_per_spacing_with_the_last_value() {
+    let mut miner = Miner::start();
+    miner.login().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let last = miner
+        .send(
+            (0..99)
+                .map(|i| suggest(if i % 2 == 0 { A } else { B }))
+                .chain([suggest(C)]),
+        )
+        .await;
+    miner.answer(last).await;
+    miner.wait(0.2).await;
+    let saved = miner.saved();
+    assert_eq!(
+        saved.len(),
+        2,
+        "100 changing suggestions saved {} jobs at once, not 1",
+        saved.len() - 1
+    );
+    assert_eq!(
+        saved[1].difficulty, A,
+        "the first change is applied at once"
+    );
+    let last = miner.send([suggest(D)]).await;
+    miner.answer(last).await;
+    // Past the tick 0.7 s after the first change's rebuild started.
+    miner.wait(0.75).await;
+    assert_eq!(
+        miner.saved().len(),
+        2,
+        "a change was built within the spacing"
+    );
+    // Past the tick 1.7 s after it.
+    miner.wait(1.0).await;
+    let saved = miner.saved();
+    assert_eq!(
+        saved.len(),
+        3,
+        "the changes after the first were not carried by exactly one rebuild at the timer"
+    );
+    assert_eq!(saved[2].difficulty, D, "the rebuild carried an older value");
+    assert!(announced(miner.last_difficulty(), D));
+    miner.wait(2.5).await;
+    assert_eq!(miner.saved().len(), 3, "nothing was left to rebuild");
 }
 
 /// T3. A suggestion that changes nothing leaves a rebuild already owed in
@@ -391,6 +495,56 @@ async fn a_no_op_suggestion_keeps_a_rebuild_already_owed() {
     );
 }
 
+/// T4. A rebuild that waits out the spacing starts on the session's own
+/// timer, with no other frame to wake the session: at the first tick at
+/// least a second after the last such rebuild started, so within two seconds
+/// of it. That rebuild starts here 0.3 s past a tick, as in production.
+#[tokio::test(start_paused = true)]
+async fn a_deferred_rebuild_starts_on_the_timer_without_another_event() {
+    let mut miner = Miner::start();
+    miner.login().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = tokio::time::Instant::now();
+    let first = miner.send([suggest(A)]).await;
+    miner.answer(first).await;
+    miner.notify().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let second = miner.send([suggest(B)]).await;
+    miner.answer(second).await;
+    miner.settle().await;
+    assert_eq!(miner.saved().len(), 2, "the second change was not deferred");
+    miner.notify().await;
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(1) && waited <= Duration::from_secs(2),
+        "the deferred rebuild started {waited:?} after the last one, not at the first tick past the spacing"
+    );
+    assert_eq!(miner.saved().last().unwrap().difficulty, B);
+}
+
+/// T5. A repeated subscribe is answered with the session's extranonce1 and
+/// allocates nothing; the work it asks for is rebuilt at most once per
+/// spacing.
+#[tokio::test(start_paused = true)]
+async fn a_repeated_subscribe_keeps_its_extranonce_and_rebuilds_at_most_once_per_spacing() {
+    let mut miner = Miner::start();
+    let extranonce1 = miner.login().await;
+    let last = miner
+        .send((0..50).map(|_| ("mining.subscribe", json!([]))))
+        .await;
+    miner.answer(last).await;
+    for answer in miner.seen.iter().filter(|frame| frame["result"].is_array()) {
+        assert_eq!(answer["result"][1], extranonce1.as_str(), "{answer}");
+    }
+    assert_eq!(miner.backend.sessions.load(Ordering::SeqCst), 1);
+    miner.wait(3.5).await;
+    assert_eq!(
+        miner.saved().len(),
+        3,
+        "50 repeated subscribes did not save exactly one job at once and one at the timer"
+    );
+}
+
 /// T6. A repeated `mining.configure`, or one whose mask negotiates the same
 /// mask within the server's, changes nothing and saves nothing; a new mask is
 /// saved with the job that carries it.
@@ -430,4 +584,277 @@ async fn a_repeated_configure_with_the_same_mask_saves_nothing_and_a_new_mask_is
     let saved = miner.saved();
     assert_eq!(saved.len(), 2);
     assert_eq!(saved[1].version_mask, SECOND);
+}
+
+/// T7. A first job never waits for the spacing, whichever of subscribe and
+/// authorize comes second, and neither does the change a first suggestion
+/// after it asks for. An authorize, budgeted on its own, never waits either:
+/// a new worker must not mine on the previous worker's job.
+#[tokio::test(start_paused = true)]
+async fn first_jobs_and_authorize_are_never_deferred() {
+    for subscribe_first in [true, false] {
+        let mut miner = Miner::start();
+        let start = tokio::time::Instant::now();
+        if subscribe_first {
+            miner.subscribe().await;
+            miner.authorize("miner.one").await;
+        } else {
+            miner.authorize("miner.one").await;
+            miner.subscribe().await;
+        }
+        miner.notify().await;
+        let id = miner.send([suggest(A)]).await;
+        miner.answer(id).await;
+        miner.notify().await;
+        let id = miner.send([suggest(B)]).await;
+        miner.answer(id).await;
+        // Without moving the clock: a rebuild started now would be saved.
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(miner.saved().len(), 2, "the second change was not deferred");
+        miner.authorize("miner.two").await;
+        miner.notify().await;
+        assert_eq!(
+            start.elapsed(),
+            Duration::ZERO,
+            "a first job, a first change or an authorize waited for the clock"
+        );
+        let saved = miner.saved();
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved[2].username, "miner.two");
+        assert_eq!(
+            saved[2].difficulty, B,
+            "the authorize's job carried the deferred change"
+        );
+        miner.wait(2.5).await;
+        assert_eq!(
+            miner.saved().len(),
+            3,
+            "the carried change was rebuilt again"
+        );
+    }
+}
+
+/// The retry after a failed delivery (a persistence that failed, or a
+/// delivery past its deadline) is never held to the spacing, and when it
+/// carries no change a work request asked for, it does not start the spacing
+/// either.
+#[tokio::test(start_paused = true)]
+async fn a_retry_after_a_failed_delivery_is_neither_delayed_nor_charged() {
+    let mut miner = Miner::start();
+    miner.login().await;
+    let start = tokio::time::Instant::now();
+    // A change whose delivery fails is retried on the next event, here a
+    // request that changes nothing, not after the spacing.
+    miner.backend.fail_saves.store(1, Ordering::SeqCst);
+    let id = miner.send([suggest(A)]).await;
+    miner.answer(id).await;
+    miner.settle().await;
+    assert_eq!(miner.saved().len(), 1, "a failed save saved a job");
+    let id = miner
+        .send([("mining.extranonce.subscribe", json!([]))])
+        .await;
+    miner.answer(id).await;
+    miner.notify().await;
+    assert_eq!(start.elapsed(), Duration::from_millis(1));
+    assert_eq!(miner.saved()[1].difficulty, A);
+    // A publication's delivery that fails, and its retry, start no spacing:
+    // past the first change's, the next change is applied at once.
+    miner.wait(1.5).await;
+    miner.backend.fail_saves.store(1, Ordering::SeqCst);
+    miner.backend.generation.store(1, Ordering::SeqCst);
+    miner.refresh.send(1).unwrap();
+    miner.settle().await;
+    let id = miner
+        .send([("mining.extranonce.subscribe", json!([]))])
+        .await;
+    miner.answer(id).await;
+    miner.notify().await;
+    let saved = miner.saved();
+    assert_eq!(saved.len(), 3);
+    assert_eq!(saved[2].generation, 1);
+    let retried = tokio::time::Instant::now();
+    let id = miner.send([suggest(B)]).await;
+    miner.answer(id).await;
+    miner.notify().await;
+    assert_eq!(
+        retried.elapsed(),
+        Duration::ZERO,
+        "the retry of a publication started the spacing"
+    );
+    assert_eq!(miner.saved()[3].difficulty, B);
+}
+
+/// A version-rolling mask that grants bits the newest job lacks, a session's
+/// first included, is built at once, even right after another work request's
+/// rebuild: a share rolled with those bits is refused on that job. A narrower
+/// mask waits out the spacing like any other change, so a client alternating
+/// two masks still saves only a few jobs.
+#[tokio::test(start_paused = true)]
+async fn a_mask_that_grants_new_bits_is_built_at_once() {
+    const WIDE: u32 = 0x0000_e000;
+    const NARROW: u32 = 0x0000_6000;
+    let mut miner = Miner::start();
+    miner.login().await;
+    assert_eq!(miner.saved()[0].version_mask, 0);
+    let start = tokio::time::Instant::now();
+    let id = miner.send([suggest(A)]).await;
+    miner.answer(id).await;
+    miner.notify().await;
+    let id = miner.send([configure(WIDE)]).await;
+    miner.answer(id).await;
+    miner.notify().await;
+    assert_eq!(
+        start.elapsed(),
+        Duration::ZERO,
+        "the session's first mask waited for the spacing"
+    );
+    assert_eq!(miner.saved()[2].version_mask, WIDE);
+    let id = miner.send([configure(NARROW)]).await;
+    miner.answer(id).await;
+    miner.settle().await;
+    assert_eq!(miner.saved().len(), 3, "a narrower mask was not deferred");
+    miner.wait(2.5).await;
+    assert_eq!(miner.saved()[3].version_mask, NARROW);
+    let widened = tokio::time::Instant::now();
+    let id = miner.send([configure(WIDE)]).await;
+    miner.answer(id).await;
+    miner.notify().await;
+    assert_eq!(
+        widened.elapsed(),
+        Duration::ZERO,
+        "a mask granting bits the newest job lacks waited for the spacing"
+    );
+    let saved = miner.saved();
+    assert_eq!(saved.len(), 5);
+    assert_eq!(saved[4].version_mask, WIDE);
+    let last = miner
+        .send((0..50).map(|i| configure(if i % 2 == 0 { NARROW } else { WIDE })))
+        .await;
+    miner.answer(last).await;
+    miner.wait(3.5).await;
+    let alternating = miner.saved().len() - 5;
+    assert!(
+        alternating <= 4,
+        "50 alternating masks saved {alternating} jobs in 3.5 s"
+    );
+}
+
+/// A rebuild owed for a repeated subscribe or a narrower mask carries no new
+/// difficulty, so vardiff still retargets while it is owed: a client that
+/// keeps re-subscribing does not hold its difficulty still.
+#[tokio::test(start_paused = true)]
+async fn a_rebuild_owed_without_a_difficulty_change_does_not_hold_off_a_retarget() {
+    let mut miner = Miner::with(vardiff_converging);
+    miner.login().await;
+    let start_difficulty = miner.last_difficulty();
+    let id = miner.send([("mining.subscribe", json!([]))]).await;
+    miner.answer(id).await;
+    let job = miner.notify().await["params"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = miner.send([("mining.subscribe", json!([]))]).await;
+    miner.answer(id).await;
+    let start = tokio::time::Instant::now();
+    let mut nonce = 0;
+    for _ in 0..2 {
+        let share = miner.share(&job, &mut nonce);
+        let id = miner.send([share]).await;
+        assert_eq!(miner.answer(id).await["result"], true);
+    }
+    miner.notify().await;
+    assert_eq!(
+        start.elapsed(),
+        Duration::ZERO,
+        "the retarget waited for the rebuild the subscribe owes"
+    );
+    assert!(
+        miner.last_difficulty() > start_difficulty,
+        "the shares earned no retarget"
+    );
+}
+
+/// A difficulty a suggestion changed, which no job has announced yet, is not
+/// stepped from by a retarget: the miner's shares meanwhile were mined at the
+/// previous one. The owed rebuild carries the suggested difficulty as it was
+/// suggested, also when its first delivery fails and is retried.
+#[tokio::test(start_paused = true)]
+async fn a_retarget_waits_for_an_owed_difficulty_change() {
+    const FIRST: f64 = 1e-8;
+    const SECOND: f64 = 2e-8;
+    for fail_its_delivery in [false, true] {
+        let mut miner = Miner::with(vardiff_converging);
+        miner.login().await;
+        let id = miner.send([suggest(FIRST)]).await;
+        miner.answer(id).await;
+        let job = miner.notify().await["params"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let id = miner.send([suggest(SECOND)]).await;
+        miner.answer(id).await;
+        if fail_its_delivery {
+            miner.backend.fail_saves.store(1, Ordering::SeqCst);
+        }
+        let mut nonce = 0;
+        for _ in 0..2 {
+            let share = miner.share(&job, &mut nonce);
+            let id = miner.send([share]).await;
+            assert_eq!(miner.answer(id).await["result"], true);
+        }
+        miner
+            .until(|frame| frame["method"] == "mining.set_difficulty")
+            .await;
+        assert!(
+            announced(miner.last_difficulty(), SECOND),
+            "a retarget stepped from a difficulty the miner was never sent \
+             (its delivery failed first: {fail_its_delivery}): {}",
+            miner.last_difficulty()
+        );
+        assert_eq!(miner.backend.fail_saves.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// The retry after a delivery that failed at its deadline is not held to the
+/// spacing and does not start it: the deadline failure is retried at the
+/// next event, here a frame that changes nothing before the timer's next
+/// tick, and once a second has passed since the failed delivery started, a
+/// change is built at once.
+#[tokio::test(start_paused = true)]
+async fn a_retry_after_a_delivery_deadline_is_neither_delayed_nor_charged() {
+    let mut miner = Miner::with(|config| config.initial_job_timeout_seconds = 0.5);
+    miner.login().await;
+    // The change's build stalls: its delivery fails at 0.5 s.
+    let gate = Arc::new(Gate::default());
+    *miner.backend.build_gate.lock().unwrap() = Some(gate.clone());
+    let start = tokio::time::Instant::now();
+    let id = miner.send([suggest(A)]).await;
+    miner.answer(id).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let id = miner
+        .send([("mining.extranonce.subscribe", json!([]))])
+        .await;
+    miner.answer(id).await;
+    miner.notify().await;
+    assert_eq!(
+        start.elapsed(),
+        Duration::from_millis(600),
+        "the retry after the deadline waited for the spacing"
+    );
+    let saved = miner.saved();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[1].difficulty, A);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let retried = tokio::time::Instant::now();
+    let id = miner.send([suggest(B)]).await;
+    miner.answer(id).await;
+    miner.notify().await;
+    assert_eq!(
+        retried.elapsed(),
+        Duration::ZERO,
+        "the retry after the deadline started the spacing"
+    );
+    assert_eq!(miner.saved()[2].difficulty, B);
 }

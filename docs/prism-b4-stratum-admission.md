@@ -142,6 +142,23 @@ request and then closes the connection, recording the reason on
   one five-second bound on a session's wait for them, which bounds what many
   connections from one source can drive without keying on its address ([configuration](prism-configuration.md#stratum-per-source-cap-and-per-session-budgets)).
 
+Work requests are coalesced, not budgeted
+([#882](https://github.com/Qbit-Org/qbit-mining-bootstrap/issues/882)). A
+`mining.suggest_difficulty` or `mining.configure` that changes nothing is
+answered as before but builds and saves no job, and no `mining.set_difficulty`
+or `mining.notify` follows it. The first change such a request makes in a
+session is built at once, and so is a version-rolling mask that grants bits
+the newest job lacks. A later change is built once a second has passed since
+the last such rebuild started, at the session's one-second timer at the
+latest, so within about two seconds, with the latest values then: one session
+that loops these requests saves about one job a second (two for one that
+alternates version-rolling masks), not one per request. A repeated `mining.subscribe` gets the same extranonce1 and its work
+on the same schedule. No request is refused and no session is closed for
+this, and there is no setting. First jobs, `mining.authorize` (under its own
+budget), new tips, payout revisions and the retry after a failed delivery are
+never delayed, and neither are vardiff retargets, except that one waits while
+a suggested difficulty the miner has not yet been sent is owed.
+
 ## Recommended starting values
 
 These are starting points for a frontend at the default
