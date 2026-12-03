@@ -689,8 +689,9 @@ async fn a_retry_after_a_failed_delivery_is_neither_delayed_nor_charged() {
 /// A version-rolling mask that grants bits the newest job lacks, a session's
 /// first included, is built at once, even right after another work request's
 /// rebuild: a share rolled with those bits is refused on that job. A narrower
-/// mask waits out the spacing like any other change, so a client alternating
-/// two masks still saves only a few jobs.
+/// mask waits out the spacing like any other change, and such grants are
+/// themselves at most one a second, so a client alternating masks, nested or
+/// not, still saves at most about two jobs a second.
 #[tokio::test(start_paused = true)]
 async fn a_mask_that_grants_new_bits_is_built_at_once() {
     const WIDE: u32 = 0x0000_e000;
@@ -739,6 +740,25 @@ async fn a_mask_that_grants_new_bits_is_built_at_once() {
         alternating <= 4,
         "50 alternating masks saved {alternating} jobs in 3.5 s"
     );
+    // Masks that do not nest each grant a bit the newest job lacks.
+    let before = miner.saved().len();
+    let started = tokio::time::Instant::now();
+    for i in 0..60 {
+        let mask = if i % 2 == 0 { 0x0000_2000 } else { 0x0000_4000 };
+        let id = miner.send([configure(mask)]).await;
+        miner.answer(id).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    miner.settle().await;
+    let disjoint = miner.saved().len() - before;
+    let seconds = started.elapsed().as_secs_f64().ceil() as usize;
+    assert!(
+        disjoint <= 2 * seconds + 2,
+        "60 alternating disjoint masks saved {disjoint} jobs in {seconds} s"
+    );
+    // A grant held back is still built, with the last mask sent.
+    miner.wait(2.0).await;
+    assert_eq!(miner.saved().last().unwrap().version_mask, 0x0000_4000);
 }
 
 /// A rebuild owed for a repeated subscribe or a narrower mask carries no new

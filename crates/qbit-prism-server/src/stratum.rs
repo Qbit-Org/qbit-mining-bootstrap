@@ -367,12 +367,13 @@ const MAX_SESSION_BUDGET: u32 = 1_000_000;
 /// How far apart a session's rebuilds for work requests start (#882). The
 /// first change a `mining.subscribe`, `mining.configure` or
 /// `mining.suggest_difficulty` asks for in a session, and a version-rolling
-/// mask that grants bits the newest job lacks, are built at once. A later
-/// change is built on the first pass of the session loop, the one-second
-/// timer's included, at least this long after the last such rebuild started,
-/// so within about two seconds, with the session's values then. One second is
-/// as often as an honest session in initial vardiff convergence may retarget.
-/// No request is refused and no session is closed for it.
+/// mask that grants bits the newest job lacks (at most one a second), are
+/// built at once. A later change is built on the first pass of the session
+/// loop, the one-second timer's included, at least this long after the last
+/// such rebuild started, so within about two seconds, with the session's
+/// values then. One second is as often as an honest session in initial
+/// vardiff convergence may retarget. No request is refused and no session is
+/// closed for it.
 const WORK_REQUEST_REBUILD_SPACING: Duration = Duration::from_secs(1);
 
 /// `mining.authorize` attempts one session may make per interval unless
@@ -1008,6 +1009,9 @@ struct Session<C> {
     work_request_difficulty: bool,
     /// When the last delivery that carried a work request's change started.
     last_work_request_rebuild: Option<tokio::time::Instant>,
+    /// When a version-rolling mask that granted new bits last asked for a
+    /// rebuild at once.
+    last_mask_grant: Option<tokio::time::Instant>,
     /// A job delivery is being built and persisted while the session keeps
     /// answering submits (#621).
     delivery_in_flight: bool,
@@ -1056,6 +1060,7 @@ impl<C> Session<C> {
             work_request_pending: false,
             work_request_difficulty: false,
             last_work_request_rebuild: None,
+            last_mask_grant: None,
             delivery_in_flight: false,
             authorization_permit: None,
             observation,
@@ -1179,9 +1184,9 @@ impl<C> Session<C> {
 
     /// A delivery starting now is built from the session's values now, so it
     /// carries any work request still owed, and starts the spacing. One that
-    /// carries none (a first job, a mask that grants new bits, an authorize,
-    /// a publication, a retarget, the retry after a failed delivery) is never
-    /// held to the spacing and does not start it.
+    /// carries none (a first job, a mask that grants new bits at once, an
+    /// authorize, a publication, a retarget, the retry after a failed
+    /// delivery) is never held to the spacing and does not start it.
     fn carry_work_request_rebuild(&mut self) {
         if std::mem::take(&mut self.work_request_pending) {
             self.last_work_request_rebuild = Some(tokio::time::Instant::now());
@@ -1867,15 +1872,20 @@ async fn request<B: MiningBackend>(
                             // owed for anything else stays owed. One that
                             // grants bits the newest job lacks, a session's
                             // first included, is built at once: a share rolled
-                            // with them is refused on that job. Granting bits
-                            // again takes a narrower job first, built through
-                            // the spacing, so this stays bounded too.
+                            // with them is refused on that job. Such grants
+                            // are themselves spaced, so a client alternating
+                            // masks, nested or not, saves about two jobs a
+                            // second at most.
                             if new_mask {
                                 if session
                                     .jobs
                                     .back()
                                     .is_some_and(|newest| mask & !newest.version_mask != 0)
+                                    && session.last_mask_grant.is_none_or(|granted| {
+                                        granted.elapsed() >= WORK_REQUEST_REBUILD_SPACING
+                                    })
                                 {
+                                    session.last_mask_grant = Some(tokio::time::Instant::now());
                                     session.retry_job = true;
                                 } else {
                                     session.note_work_request_rebuild(false);
