@@ -1721,6 +1721,197 @@ async fn a_partition_the_peer_mark_has_not_passed_never_leaves() -> Result<()> {
     .await
 }
 
+/// The rows a found block whose solving share was deferred leaves on the
+/// node that found it once the share is credited: its candidate, submitted,
+/// and the deferred share, with the digest the credit checks.
+async fn record_deferred_solver(
+    ledger: &Ledger,
+    block: &str,
+    solver: &qbit_prism::AcceptedShare,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    sqlx::query(
+        "INSERT INTO qbit_block_candidate_outbox(block_hash,candidate_sha256,state,completed_at) \
+         VALUES($1,$2,'submitted',clock_timestamp())",
+    )
+    .bind(block)
+    .bind(hex(&format!("candidate {block}")))
+    .execute(&ledger.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO qbit_prism_deferred_shares(block_hash,share,share_sha256) VALUES($1,$2,$3)",
+    )
+    .bind(block)
+    .bind(serde_json::to_value(solver)?)
+    .bind(hex::encode(Sha256::digest(serde_json::to_vec(solver)?)))
+    .execute(&ledger.pool)
+    .await?;
+    Ok(())
+}
+
+/// A block confirmed and mature in this node's own chain view.
+async fn mature_deferred_solver_block(ledger: &Ledger, block: &str) -> Result<()> {
+    sqlx::query("UPDATE qbit_pool_blocks SET chain_state='confirmed' WHERE block_hash=$1")
+        .bind(block)
+        .execute(&ledger.pool)
+        .await?;
+    sqlx::query("SELECT qbit_mark_mature_pool_payouts(block_height+1000) FROM qbit_pool_blocks WHERE block_hash=$1")
+        .bind(block)
+        .execute(&ledger.pool)
+        .await?;
+    Ok(())
+}
+
+/// `share-archive`'s deferred-share rule is each node's own: the deferred
+/// shares and the outbox are local tables, and a block's chain and maturity
+/// states are this node's reconciler's. After the sync each node holds the
+/// other's credited deferred share in its first partition, and the other's
+/// block row, but not the other's deferred row. A's block, immature on A,
+/// pins A's partition by name; nothing of it pins B, whose own deferred
+/// share belongs to a block mature on B; and A's clears once its own block
+/// matures on A.
+///
+/// The stored solver is each node's own too. Each block landed before its
+/// deferred share was credited, so neither node stored its own block's
+/// solver. The sync carries the peer's solver columns as the peer had them,
+/// NULL, and never updates the row; the receiving node's landing trigger
+/// filled them because the share had arrived first. So each node pins its
+/// partition until it stores its own blocks' solvers, and only its own.
+#[tokio::test]
+async fn each_node_pins_a_partition_by_its_own_deferred_shares() -> Result<()> {
+    use qbit_prism_server::ledger::archive;
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    let options = archive::PlanOptions {
+        network_difficulty: "1".into(),
+        retention_days: 30,
+        window_multiple: 4,
+        check_duplicates: false,
+    };
+    // The first partition's pending_references condition.
+    let references = async |ledger: &Ledger| -> Result<(String, String)> {
+        let report = archive::plan(ledger, &options).await?;
+        let first = report
+            .partitions
+            .iter()
+            .min_by_key(|plan| plan.record.upper_seq)
+            .context("no partition")?;
+        let condition = first
+            .conditions
+            .iter()
+            .find(|condition| condition.name == "pending_references")
+            .context("no pending_references condition")?;
+        Ok((condition.status.to_owned(), condition.detail.clone()))
+    };
+    pair(&raw, async |pair| {
+        let mut blocks = Vec::new();
+        for (ledger, seed) in [(&pair.a, "deferred a"), (&pair.b, "deferred b")] {
+            // Landed first, credited at confirmation: its share's ID ends in
+            // the block's hash, as a solving share's does.
+            let block = land(ledger, seed, 100).await?;
+            let solver = share(&format!("block {seed}"));
+            ensure!(solver.share_id.ends_with(&block), "{seed}");
+            ensure!(
+                ledger.append(solver.clone(), None).await?.inserted,
+                "{seed}"
+            );
+            record_deferred_solver(ledger, &block, &solver).await?;
+            blocks.push(block);
+        }
+        let (a_block, b_block) = (blocks[0].clone(), blocks[1].clone());
+        mature_deferred_solver_block(&pair.b, &b_block).await?;
+        let (mut on_a, _) = sync(&pair.a, NodeIndex::A, &pair.b_url);
+        pass_until(&mut on_a, async |_| {
+            Ok(shares_of(&pair.a.pool, 1).await?.len() == 1
+                && count(&pair.a.pool, "SELECT count(*) FROM qbit_pool_blocks").await? == 2)
+        })
+        .await?;
+        let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+        pass_until(&mut on_b, async |_| {
+            Ok(shares_of(&pair.b.pool, 0).await?.len() == 1
+                && count(&pair.b.pool, "SELECT count(*) FROM qbit_pool_blocks").await? == 2)
+        })
+        .await?;
+        for ledger in [&pair.a, &pair.b] {
+            ensure!(
+                count(
+                    &ledger.pool,
+                    "SELECT count(*) FROM qbit_prism_deferred_shares"
+                )
+                .await?
+                    == 1,
+                "{} holds another node's deferred share",
+                ledger.instance_id
+            );
+        }
+
+        let stored = async |ledger: &Ledger, block: &str| -> Result<Option<String>> {
+            Ok(sqlx::query_scalar(
+                "SELECT solver_share_id FROM qbit_pool_blocks WHERE block_hash=$1",
+            )
+            .bind(block)
+            .fetch_one(&ledger.pool)
+            .await?)
+        };
+        for (ledger, own, peers) in [
+            (&pair.a, &a_block, &b_block),
+            (&pair.b, &b_block, &a_block),
+        ] {
+            ensure!(
+                stored(ledger, own).await?.is_none() && stored(ledger, peers).await?.is_some(),
+                "{}: its own block's solver should be unstored and the peer's filled on arrival",
+                ledger.instance_id
+            );
+        }
+
+        let (status, detail) = references(&pair.a).await?;
+        ensure!(
+            status == "blocked"
+                && detail.contains("1 deferred share(s) belong to blocks that are not yet mature")
+                && detail.contains(&format!(
+                    "1 pool block(s) have no solver stored, and their solving share is in this partition ({a_block})"
+                ))
+                && !detail.contains(&b_block),
+            "A: {status}: {detail}"
+        );
+        // B holds A's share and A's immature block row, but not its deferred
+        // row: only B's own deferred share counts, and its block is mature.
+        // Only B's own block lacks a stored solver, and storing it clears B.
+        let (status, detail) = references(&pair.b).await?;
+        ensure!(
+            status == "blocked"
+                && detail.contains(&format!(
+                    "1 pool block(s) have no solver stored, and their solving share is in this partition ({b_block})"
+                ))
+                && !detail.contains(&a_block)
+                && !detail.contains("deferred share(s) belong to"),
+            "B: {status}: {detail}"
+        );
+        ensure!(archive::attribute_block_solvers(&pair.b).await? == 1);
+        let (status, detail) = references(&pair.b).await?;
+        ensure!(
+            status == "clear"
+                && detail.contains(
+                    "1 deferred share(s) in it belong to mature blocks whose candidates are settled"
+                ),
+            "B: {status}: {detail}"
+        );
+        mature_deferred_solver_block(&pair.a, &a_block).await?;
+        ensure!(archive::attribute_block_solvers(&pair.a).await? == 1);
+        let (status, detail) = references(&pair.a).await?;
+        ensure!(
+            status == "clear"
+                && detail.contains(
+                    "1 deferred share(s) in it belong to mature blocks whose candidates are settled"
+                ),
+            "A after its block matured: {status}: {detail}"
+        );
+        Ok(())
+    })
+    .await
+}
+
 /// Every plan node, depth first, init plans and CTEs included.
 fn plan_nodes<'a>(node: &'a Value, all: &mut Vec<&'a Value>) {
     all.push(node);
