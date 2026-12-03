@@ -519,11 +519,13 @@ async fn first_poll<'a>(
 }
 
 /// #619: a window holding probe that fails is never a refusal. The probe's
-/// I/O error leaves the enqueue's outcome unknown to the client, so the proof
-/// is answered unknown, never `stale-job`; nothing is enqueued or offered; and
-/// `window_not_held` is not counted.
+/// I/O error comes before the enqueue's COMMIT, which its gate never let be
+/// sent (#932), so the failure is definite: the proof is answered a ledger
+/// failure, never `stale-job`; nothing is enqueued or offered; and
+/// `window_not_held` is not counted. (This harness runs no retry.)
 #[tokio::test]
-async fn a_failed_window_probe_is_unknown_never_stale_and_enqueues_nothing() -> Result<()> {
+async fn a_failed_window_probe_is_a_definite_failure_never_stale_and_enqueues_nothing() -> Result<()>
+{
     with_database(|h| {
         Box::pin(async move {
             crate::ledger::candidate_faults::inject(
@@ -532,8 +534,8 @@ async fn a_failed_window_probe_is_unknown_never_stale_and_enqueues_nothing() -> 
             );
             let outcome = h.persist(TokioInstant::now()).await;
             assert!(
-                matches!(outcome, SaveOutcome::Unknown { .. }),
-                "a failed probe must leave the outcome unknown: {outcome:?}"
+                matches!(&outcome, SaveOutcome::Failed(error) if error.downcast_ref::<crate::ledger::WindowNotHeld>().is_none()),
+                "a failed probe before COMMIT must be a definite failure, never a refusal: {outcome:?}"
             );
             outbox_rows(h, 0).await?;
             let refused = h.metrics().render().lines().find_map(|line| {
