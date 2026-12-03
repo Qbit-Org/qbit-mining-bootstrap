@@ -502,6 +502,11 @@ changes below.
 - **#880 (#878):** CI's dependency audit accepts RUSTSEC-2026-0543 (`chrono`
   is unmaintained; the advisory reports no vulnerability) until `chrono` is
   replaced, tracked in #878. Nothing changes at runtime.
+- **#944:** `pin-project-lite` 0.2.17 to 0.2.19 in both lockfiles. crates.io
+  yanked 0.2.17 on 2026-12-02, with 0.2.16 and 0.2.18, for bugs fixed in
+  0.2.19: the macro accepted declarations it should have rejected. CI's
+  dependency audit denies a yanked version. This repository does not use the
+  macro itself; tokio, hyper, axum and other dependencies do.
 
 No other manifest, lockfile or vendored source changed since `v3.1.1`,
 but for the version number itself.
