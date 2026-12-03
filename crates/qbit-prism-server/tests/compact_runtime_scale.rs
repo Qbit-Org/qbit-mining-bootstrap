@@ -127,21 +127,24 @@ async fn run(
 /// (`PRISM_STRATUM_INITIAL_JOB_TIMEOUT_SECONDS`).
 const RESUME_BUDGET: Duration = Duration::from_secs(25);
 
-/// The 500k qualification's budget: 60 s. It was 25 s until #948, which moved
-/// the CI shards to the organization's self-hosted runners.
+/// The 400k and 500k qualifications' budget: 60 s. It was 25 s until #948,
+/// which moved the CI shards to the organization's self-hosted runners.
 ///
 /// Why: a 500k resume takes 2.0 to 5.8 s on the hosted runners (48 logs), 3.9
 /// to 8.8 s on the faster self-hosted runners (6 runs) and 5.6 to 6.0 s on
 /// the slower ones (5 of 6 runs). In the sixth it needed 26.2 s: its window
 /// read took 24.6 s instead of about 4 s, for a reason not yet known. 60 s is
-/// 2.3 times that and ten times the usual on the slower runners.
+/// 2.3 times that and ten times the usual on the slower runners. The same
+/// slow read reaches the 400k qualification: its slowest resume on the slower
+/// runners took 21.2 s, and one 400k refresh there took 23.6 s.
 ///
-/// What it no longer catches: a regression that takes a 500k resume to
-/// between 25 and 60 s, so one of 4 to 10 times on the slower runners, 5 to
-/// 13 times on the faster ones and 8 to 19 times on the hosted ones. That
-/// includes a resume past the server's own 30 s deadline. The 400k
-/// qualification keeps 25 s; its slowest resume there took 21.2 s.
-const RESUME_BUDGET_500K: Duration = Duration::from_secs(60);
+/// What it no longer catches: a regression that takes a 400k or 500k resume
+/// to between 25 and 60 s. For 500k that is one of 4 to 10 times on the
+/// slower runners, 5 to 13 times on the faster ones and 8 to 19 times on the
+/// hosted ones. It includes a resume past the server's own 30 s deadline:
+/// with both at 60 s, no qualification at this scale holds a resume under
+/// that deadline. The 5k qualification keeps 25 s.
+const RESUME_BUDGET_AT_SCALE: Duration = Duration::from_secs(60);
 
 async fn qualify(n: u64, resume_budget: Duration) -> Result<()> {
     let _ = tracing_subscriber::fmt()
@@ -262,11 +265,11 @@ async fn actual_refresh_and_shared_cross_frontend_resume() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "explicit 400k real runtime qualification on a disposable PostgreSQL16 primary"]
 async fn actual_400k_refresh_and_cross_frontend_resume() -> Result<()> {
-    qualify(400_000, RESUME_BUDGET).await
+    qualify(400_000, RESUME_BUDGET_AT_SCALE).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "explicit 500k real runtime headroom qualification on a disposable PostgreSQL16 primary"]
 async fn actual_500k_refresh_and_cross_frontend_resume() -> Result<()> {
-    qualify(500_000, RESUME_BUDGET_500K).await
+    qualify(500_000, RESUME_BUDGET_AT_SCALE).await
 }
