@@ -2306,7 +2306,11 @@ pub async fn run_listener<B: MiningBackend>(
 /// unless the withdrawal rests on a definite fault (the own log behind, or a
 /// database that answered that it is not this node's writable one): then
 /// they stop, each after the request in hand, which can still land, and read
-/// no other; what is left after a short drain is aborted.
+/// no other; what is left after a short drain is aborted. A bind of the
+/// address, to hold it after a withdrawal or to listen at an admission, that
+/// fails for want of descriptors or kernel memory leaves it unbound, still
+/// refusing connections, and is tried again after a pause; the listener keeps
+/// its sessions meanwhile (#916).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_gated_listener<B: MiningBackend>(
     address: crate::listen::ReservedAddress,
@@ -2378,6 +2382,9 @@ async fn gated_listener<B: MiningBackend>(
     let mut drains = JoinSet::new();
     // The listener has just stopped listening: say so, once.
     let mut withdrawn = false;
+    // Admitted, but the address could not be bound for want of descriptors
+    // or kernel memory (#916): said once per admission.
+    let mut unbound = false;
     // The health publisher holds the sender for the life of the process; if
     // it is gone nothing can admit again, so the listener stays closed.
     let mut decisions = true;
@@ -2388,6 +2395,7 @@ async fn gated_listener<B: MiningBackend>(
         let decision = *admission.borrow_and_update();
         let admits = decisions && decision.admits_at(tokio::time::Instant::now(), stale_after);
         if !admits {
+            unbound = false;
             // A definite fault closes the sessions already accepted too,
             // whether it withdrew an admitting frontend or found one that a
             // not-ready withdrawal had left them on.
@@ -2415,21 +2423,59 @@ async fn gated_listener<B: MiningBackend>(
                 metrics.publish_stratum_listener_accepting(&config.listener_name, false);
                 tracing::warn!(listener = %config.listener_name, address = %address.local_addr(), "Stratum listener refusing connections: the frontend withdrew");
             }
+            // An address a bind left unheld for want of descriptors or
+            // kernel memory is bound again after a pause (#916).
+            let hold_retry_at = address.hold_retry_at();
             tokio::select! {
                 changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { break; } }
                 _ = connections.join_next(), if !connections.is_empty() => {}
                 _ = drains.join_next(), if !drains.is_empty() => {}
                 changed = admission.changed(), if decisions => decisions = changed.is_ok(),
+                () = tokio::time::sleep_until(hold_retry_at.unwrap_or_else(tokio::time::Instant::now)), if hold_retry_at.is_some() => {
+                    address.retry_hold(&config.listener_name).with_context(|| {
+                        format!(
+                            "hold the {} Stratum address {} again",
+                            config.listener_name,
+                            address.local_addr()
+                        )
+                    })?;
+                }
             }
             continue;
         }
-        let listener = address.listen(config.listen_backlog).with_context(|| {
-            format!(
-                "listen on the {} Stratum address {}",
-                config.listener_name,
-                address.local_addr()
-            )
-        })?;
+        let Some(listener) = address
+            .listen(config.listen_backlog, &config.listener_name)
+            .with_context(|| {
+                format!(
+                    "listen on the {} Stratum address {}",
+                    config.listener_name,
+                    address.local_addr()
+                )
+            })?
+        else {
+            // Admitted, but the address could not be bound for want of
+            // descriptors or kernel memory (#916): the listener stays closed,
+            // still serving shutdown, decisions and its sessions, and binds
+            // again after the pause.
+            if !unbound {
+                unbound = true;
+                withdrawn = false;
+                metrics.publish_stratum_listener_accepting(&config.listener_name, false);
+                tracing::warn!(listener = %config.listener_name, address = %address.local_addr(), "Stratum listener cannot listen yet: the frontend admits miners, but its address could not be bound; the bind is tried again after a pause");
+            }
+            let retry_at = address
+                .hold_retry_at()
+                .unwrap_or_else(tokio::time::Instant::now);
+            tokio::select! {
+                changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { break; } }
+                _ = connections.join_next(), if !connections.is_empty() => {}
+                _ = drains.join_next(), if !drains.is_empty() => {}
+                changed = admission.changed(), if decisions => decisions = changed.is_ok(),
+                () = tokio::time::sleep_until(retry_at) => {}
+            }
+            continue;
+        };
+        unbound = false;
         metrics.publish_stratum_listener_accepting(&config.listener_name, true);
         tracing::info!(listener = %config.listener_name, address = %address.local_addr(), "Stratum listener accepting: the frontend admits miners");
         loop {
@@ -2471,7 +2517,7 @@ async fn gated_listener<B: MiningBackend>(
         }
         drop(listener);
         acceptor.closed();
-        address.reserve().with_context(|| {
+        address.reserve(&config.listener_name).with_context(|| {
             format!(
                 "hold the {} Stratum address {} after closing its listener",
                 config.listener_name,

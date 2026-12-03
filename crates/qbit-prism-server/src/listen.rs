@@ -103,10 +103,33 @@ pub fn listen_conflict(a: SocketAddr, b: SocketAddr) -> bool {
 /// is itself reserved does not fail this bind; whichever listens second
 /// fails then. The frontend refuses its own addresses that would clash so at
 /// startup ([`listen_conflict`]).
+///
+/// Binding the address again takes a new descriptor. A bind that fails for
+/// want of a descriptor or of kernel memory (`EMFILE`, `ENFILE`, `ENOBUFS`,
+/// `ENOMEM`), or a listen that fails so, leaves the address unheld, refusing
+/// connections as it does held since nothing listens on it, and is tried
+/// again after [`ACCEPT_RETRY_PAUSE`] ([`Self::hold_retry_at`],
+/// [`Self::listen`]); any other error is returned, as every one was before
+/// 3.1.3 (#916).
 #[derive(Debug)]
 pub struct ReservedAddress {
     addr: SocketAddr,
-    socket: Option<TcpSocket>,
+    hold: Hold,
+    /// The failed binds' log lines.
+    binds: BindReport,
+}
+
+/// What a [`ReservedAddress`] holds.
+#[derive(Debug)]
+enum Hold {
+    /// The address, bound and not listening.
+    Held(TcpSocket),
+    /// Nothing: the listener [`ReservedAddress::listen`] returned owns the
+    /// bound socket.
+    Listening,
+    /// Nothing: the last bind failed for want of a descriptor or of kernel
+    /// memory. The next is tried no earlier than `retry_at`.
+    Unheld { retry_at: Instant },
 }
 
 /// Bind `addr` without listening. Every resolved address is tried in order,
@@ -120,7 +143,8 @@ pub async fn reserve_address(addr: impl ToSocketAddrs) -> io::Result<ReservedAdd
             Ok(socket) => {
                 return Ok(ReservedAddress {
                     addr: socket.local_addr()?,
-                    socket: Some(socket),
+                    hold: Hold::Held(socket),
+                    binds: BindReport::default(),
                 })
             }
             Err(error) => last = Some(error),
@@ -141,22 +165,231 @@ impl ReservedAddress {
     }
 
     /// Start listening with `backlog`. The listener owns the bound socket:
-    /// once it is dropped, [`Self::reserve`] binds the address again.
-    pub fn listen(&mut self, backlog: u32) -> io::Result<TcpListener> {
-        let socket = match self.socket.take() {
-            Some(socket) => socket,
-            None => bind_on(self.addr)?,
+    /// once it is dropped, [`Self::reserve`] binds the address again. An
+    /// unheld address is bound first, once its pause has passed: `Ok(None)`
+    /// before that, or when that bind or the listen fails for want of a
+    /// descriptor or of kernel memory, and the address is unheld until a
+    /// later call binds it. Any other error is returned; the bound socket is
+    /// gone with a failed listen. `listener` names the Stratum listener in
+    /// the log.
+    pub fn listen(&mut self, backlog: u32, listener: &str) -> io::Result<Option<TcpListener>> {
+        let socket = match std::mem::replace(&mut self.hold, Hold::Listening) {
+            Hold::Held(socket) => socket,
+            Hold::Unheld { retry_at } if Instant::now() < retry_at => {
+                self.hold = Hold::Unheld { retry_at };
+                return Ok(None);
+            }
+            Hold::Unheld { .. } | Hold::Listening => match self.bind(listener, "listen")? {
+                Some(socket) => socket,
+                None => return Ok(None),
+            },
         };
-        socket.listen(backlog)
+        let listening = socket.listen(backlog);
+        self.listened(listening, listener)
+    }
+
+    /// What `listen(2)`, and the listener's registration with the runtime's
+    /// poller, made of the bound socket they consumed. The registration can
+    /// fail for want of kernel memory (`ENOMEM` from `epoll_ctl`): that, as
+    /// any error [`hold_error`] names, leaves the address unheld until the
+    /// pause has passed, and is `Ok(None)`; any other error is returned.
+    fn listened(
+        &mut self,
+        listening: io::Result<TcpListener>,
+        listener: &str,
+    ) -> io::Result<Option<TcpListener>> {
+        match listening {
+            Ok(listening) => {
+                self.binds.bound(listener, self.addr);
+                Ok(Some(listening))
+            }
+            Err(error) => self.unheld(error, listener, "listen").map(|()| None),
+        }
     }
 
     /// Hold the address again, not listening, after the listener [`Self::listen`]
-    /// returned has been dropped.
-    pub fn reserve(&mut self) -> io::Result<()> {
-        if self.socket.is_none() {
-            self.socket = Some(bind_on(self.addr)?);
+    /// returned has been dropped. A bind that fails for want of a descriptor
+    /// or of kernel memory leaves it unheld, to be bound again at
+    /// [`Self::hold_retry_at`]; any other error is returned.
+    pub fn reserve(&mut self, listener: &str) -> io::Result<()> {
+        if matches!(self.hold, Hold::Listening) {
+            self.hold_now(listener)?;
         }
         Ok(())
+    }
+
+    /// When an unheld address is due to be bound again by
+    /// [`Self::retry_hold`]: `None` while it is held or listening.
+    pub fn hold_retry_at(&self) -> Option<Instant> {
+        match self.hold {
+            Hold::Unheld { retry_at } => Some(retry_at),
+            Hold::Held(_) | Hold::Listening => None,
+        }
+    }
+
+    /// Bind an unheld address again, as [`Self::reserve`] does, once its
+    /// pause has passed; otherwise nothing. An address that is held or
+    /// listening is never bound: beside its own listener the bind would fail.
+    pub fn retry_hold(&mut self, listener: &str) -> io::Result<()> {
+        if self
+            .hold_retry_at()
+            .is_some_and(|retry_at| retry_at <= Instant::now())
+        {
+            self.hold_now(listener)?;
+        }
+        Ok(())
+    }
+
+    fn hold_now(&mut self, listener: &str) -> io::Result<()> {
+        if let Some(socket) = self.bind(listener, "hold")? {
+            self.binds.bound(listener, self.addr);
+            self.hold = Hold::Held(socket);
+        }
+        Ok(())
+    }
+
+    /// Bind the address, not listening. A bind that fails for want of a
+    /// descriptor or of kernel memory leaves the address unheld until the
+    /// pause has passed, and is `Ok(None)`; any other error is returned.
+    fn bind(&mut self, listener: &str, bind: &'static str) -> io::Result<Option<TcpSocket>> {
+        match bind_on(self.addr) {
+            Ok(socket) => Ok(Some(socket)),
+            Err(error) => self.unheld(error, listener, bind).map(|()| None),
+        }
+    }
+
+    /// A failed bind or listen, at the step `bind` names: an error
+    /// [`hold_error`] names leaves the address unheld until the pause has
+    /// passed and is reported; any other is returned.
+    fn unheld(&mut self, error: io::Error, listener: &str, bind: &'static str) -> io::Result<()> {
+        let Some(kind) = hold_error(&error) else {
+            return Err(error);
+        };
+        self.hold = Hold::Unheld {
+            retry_at: Instant::now() + ACCEPT_RETRY_PAUSE,
+        };
+        self.binds.failed(listener, self.addr, bind, kind, &error);
+        Ok(())
+    }
+}
+
+/// A bind of a Stratum address that is tried again after
+/// [`ACCEPT_RETRY_PAUSE`], by its errno's name: for want of a descriptor
+/// (`EMFILE`, `ENFILE`) or of kernel memory (`ENOBUFS`, `ENOMEM`), which
+/// passes. `None`, for every other error, ends the listener as before 3.1.3:
+/// `EADDRINUSE` (another socket listens on the address), `EADDRNOTAVAIL` (the
+/// address is gone), `EACCES` and the rest, and an error with no errno. Not
+/// [`accept_error`]: it rides out an `EADDRINUSE`, which a bind must not, or
+/// a frontend whose port another process took would admit miners forever
+/// without listening. Linux reports a bind that could not allocate the
+/// port's bind bucket as `EADDRINUSE` too; that one cannot be told apart,
+/// and stays fatal.
+fn hold_error(error: &io::Error) -> Option<&'static str> {
+    let errno = error.raw_os_error()?;
+    #[cfg(target_os = "linux")]
+    {
+        match errno {
+            libc::EMFILE => Some("EMFILE"),
+            libc::ENFILE => Some("ENFILE"),
+            libc::ENOBUFS => Some("ENOBUFS"),
+            libc::ENOMEM => Some("ENOMEM"),
+            _ => None,
+        }
+    }
+    // Off Linux (development builds only) every bind error ends the
+    // listener, as before 3.1.3.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = errno;
+        None
+    }
+}
+
+/// A [`ReservedAddress`]'s failed binds, reported as [`Acceptor`] reports
+/// failed accepts: at most one line per `ACCEPT_FAILURE_REPORT_INTERVAL`, a
+/// warning at a failure; at the first bind after a warned run, a line saying
+/// the address is bound again; otherwise at the first bind once the interval
+/// has passed. Each line's `failed_binds` counts the failures since the
+/// previous line, its own included, so the lines add up to every failure.
+#[derive(Debug, Default)]
+struct BindReport {
+    /// When the last line was logged.
+    reported_at: Option<Instant>,
+    /// Failed binds no line has reported yet.
+    unreported: u64,
+    /// The failures since the last bind that succeeded.
+    run: Option<FailedRun>,
+}
+
+impl BindReport {
+    fn due(&self, now: Instant) -> bool {
+        self.reported_at
+            .is_none_or(|at| now.duration_since(at) >= ACCEPT_FAILURE_REPORT_INTERVAL)
+    }
+
+    fn reported(&mut self, now: Instant) {
+        self.reported_at = Some(now);
+        self.unreported = 0;
+    }
+
+    fn failed(
+        &mut self,
+        listener: &str,
+        address: SocketAddr,
+        bind: &'static str,
+        kind: &'static str,
+        error: &io::Error,
+    ) {
+        let now = Instant::now();
+        self.unreported += 1;
+        let warn = self.due(now);
+        let run = self.run.get_or_insert(FailedRun {
+            since: now,
+            warned: false,
+        });
+        if warn {
+            run.warned = true;
+            tracing::warn!(
+                listener,
+                %address,
+                bind,
+                kind,
+                %error,
+                failed_binds = self.unreported,
+                pause_ms = ACCEPT_RETRY_PAUSE.as_millis() as u64,
+                "Stratum address could not be bound or listened on for want of descriptors or kernel memory: it refuses connections, and the bind is tried again after a pause"
+            );
+            self.reported(now);
+        }
+    }
+
+    fn bound(&mut self, listener: &str, address: SocketAddr) {
+        if self.run.is_none() && self.unreported == 0 {
+            return;
+        }
+        let now = Instant::now();
+        match self.run.take() {
+            Some(run) if run.warned => {
+                tracing::info!(
+                    listener,
+                    %address,
+                    failed_binds = self.unreported,
+                    failing_ms = now.duration_since(run.since).as_millis() as u64,
+                    "Stratum address bound again after failed binds"
+                );
+                self.reported(now);
+            }
+            _ if self.unreported > 0 && self.due(now) => {
+                tracing::info!(
+                    listener,
+                    %address,
+                    failed_binds = self.unreported,
+                    "Stratum address bound; failed binds since the last report"
+                );
+                self.reported(now);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -558,16 +791,16 @@ mod tests {
         assert!(listen_conflict(first.local_addr(), same.local_addr()));
         assert!(listen_conflict(first.local_addr(), wildcard.local_addr()));
         assert!(!listen_conflict(first.local_addr(), other.local_addr()));
-        let _listening = first.listen(16).unwrap();
+        let _listening = first.listen(16, "test").unwrap().unwrap();
         assert_eq!(
-            same.listen(16).unwrap_err().kind(),
+            same.listen(16, "test").unwrap_err().kind(),
             io::ErrorKind::AddrInUse
         );
         assert_eq!(
-            wildcard.listen(16).unwrap_err().kind(),
+            wildcard.listen(16, "test").unwrap_err().kind(),
             io::ErrorKind::AddrInUse
         );
-        let _other = other.listen(16).unwrap();
+        let _other = other.listen(16, "test").unwrap().unwrap();
         // Ports apart never conflict; IPv6's unspecified address covers IPv4,
         // a mapped IPv4 address is that address, and IPv4's unspecified one
         // leaves IPv6 alone.
@@ -614,12 +847,12 @@ mod tests {
         assert_ne!(addr.port(), 0, "the zero port is assigned at the bind");
         assert!(refused(addr).await, "a reserved address must refuse");
 
-        let listener = reserved.listen(16).unwrap();
+        let listener = reserved.listen(16, "test").unwrap().unwrap();
         let mut accepted = TcpStream::connect(addr).await.unwrap();
         let (_server, _) = listener.accept().await.unwrap();
         let queued = TcpStream::connect(addr).await.unwrap();
         drop(listener);
-        reserved.reserve().unwrap();
+        reserved.reserve("test").unwrap();
         assert_eq!(reserved.local_addr(), addr);
         assert!(refused(addr).await, "a closed listener must refuse again");
         // The queued handshake completed but was never accepted: closing the
@@ -642,8 +875,127 @@ mod tests {
             .await
             .unwrap();
 
-        let listener = reserved.listen(16).unwrap();
+        let listener = reserved.listen(16, "test").unwrap().unwrap();
         TcpStream::connect(addr).await.unwrap();
         assert_eq!(listener.local_addr().unwrap(), addr);
+    }
+
+    /// Only a bind that failed for want of a descriptor or of kernel memory
+    /// is tried again (#916): a port another socket listens on, an address
+    /// that is gone, a refused permission, any other errno and an error with
+    /// none end the listener, as every bind error did before. `accept_error`
+    /// would ride out `EADDRINUSE` and every unnamed error.
+    #[test]
+    fn only_a_want_of_descriptors_or_kernel_memory_leaves_an_address_unheld() {
+        let errno = io::Error::from_raw_os_error;
+        for (code, name) in [
+            (libc::EMFILE, "EMFILE"),
+            (libc::ENFILE, "ENFILE"),
+            (libc::ENOBUFS, "ENOBUFS"),
+            (libc::ENOMEM, "ENOMEM"),
+        ] {
+            assert_eq!(hold_error(&errno(code)), Some(name), "{name}");
+        }
+        for (code, name) in [
+            (libc::EADDRINUSE, "EADDRINUSE"),
+            (libc::EADDRNOTAVAIL, "EADDRNOTAVAIL"),
+            (libc::EACCES, "EACCES"),
+            (libc::EPERM, "EPERM"),
+            (libc::EINVAL, "EINVAL"),
+            (libc::EAFNOSUPPORT, "EAFNOSUPPORT"),
+            (libc::EXDEV, "EXDEV"),
+        ] {
+            assert_eq!(hold_error(&errno(code)), None, "{name}");
+        }
+        assert_eq!(hold_error(&io::Error::other("not an OS error")), None);
+    }
+
+    /// An unheld address, as a bind that failed for want of a descriptor
+    /// leaves it, binds again when it listens or is retried once its pause
+    /// has passed, and neither before; a retry never binds an address that
+    /// is listening, where the bind would fail beside its own listener, or
+    /// one already held.
+    #[tokio::test]
+    async fn an_unheld_address_binds_again_when_it_listens_or_is_retried() {
+        let mut reserved = reserve_address(("127.0.0.1", 0)).await.unwrap();
+        let addr = reserved.local_addr();
+        // A second reservation keeps the port bound while the first is
+        // unheld, so no other test's zero-port bind is given it meanwhile;
+        // not listening, it stands in the way of neither bind nor listen.
+        let _port = reserve_address(addr).await.unwrap();
+        let pause_ahead = Instant::now() + Duration::from_secs(60);
+        reserved.hold = Hold::Unheld {
+            retry_at: pause_ahead,
+        };
+        assert_eq!(reserved.hold_retry_at(), Some(pause_ahead));
+        assert!(
+            reserved.listen(16, "test").unwrap().is_none(),
+            "listened before the pause"
+        );
+        reserved.retry_hold("test").unwrap();
+        assert_eq!(reserved.hold_retry_at(), Some(pause_ahead));
+        assert!(refused(addr).await, "an unheld address must refuse");
+
+        reserved.hold = Hold::Unheld {
+            retry_at: Instant::now(),
+        };
+        let listener = reserved
+            .listen(16, "test")
+            .unwrap()
+            .expect("an unheld address listens once its pause has passed");
+        assert_eq!(listener.local_addr().unwrap(), addr);
+        assert_eq!(reserved.hold_retry_at(), None);
+        reserved.retry_hold("test").unwrap();
+        TcpStream::connect(addr).await.unwrap();
+        listener.accept().await.unwrap();
+
+        drop(listener);
+        reserved.hold = Hold::Unheld {
+            retry_at: Instant::now(),
+        };
+        reserved.retry_hold("test").unwrap();
+        assert!(matches!(reserved.hold, Hold::Held(_)), "{reserved:?}");
+        assert_eq!(reserved.hold_retry_at(), None);
+        reserved.retry_hold("test").unwrap();
+        reserved.reserve("test").unwrap();
+        assert!(refused(addr).await, "a held address must refuse");
+        let listener = reserved.listen(16, "test").unwrap().unwrap();
+        TcpStream::connect(addr).await.unwrap();
+        assert_eq!(listener.local_addr().unwrap(), addr);
+    }
+
+    /// `listen(2)` and the runtime's registration consume the bound socket.
+    /// One that fails for want of kernel memory, as `epoll_ctl` can, leaves
+    /// the address unheld, to be bound and listened on after the pause, as
+    /// a failed bind does; any other error is returned. No limit makes the
+    /// registration fail on demand, so the error is handed in.
+    #[tokio::test]
+    async fn a_listen_that_fails_for_want_of_kernel_memory_leaves_the_address_unheld() {
+        let mut reserved = reserve_address(("127.0.0.1", 0)).await.unwrap();
+        let addr = reserved.local_addr();
+        let _port = reserve_address(addr).await.unwrap();
+        reserved.hold = Hold::Listening;
+        let before = Instant::now();
+        assert!(reserved
+            .listened(Err(io::Error::from_raw_os_error(libc::ENOMEM)), "test")
+            .unwrap()
+            .is_none());
+        assert!(reserved
+            .hold_retry_at()
+            .is_some_and(|retry_at| retry_at >= before + ACCEPT_RETRY_PAUSE));
+        assert!(refused(addr).await, "an unheld address must refuse");
+
+        reserved.hold = Hold::Listening;
+        let error = reserved
+            .listened(Err(io::Error::from_raw_os_error(libc::EADDRINUSE)), "test")
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+
+        reserved.hold = Hold::Unheld {
+            retry_at: Instant::now(),
+        };
+        let listener = reserved.listen(16, "test").unwrap().unwrap();
+        TcpStream::connect(addr).await.unwrap();
+        listener.accept().await.unwrap();
     }
 }
