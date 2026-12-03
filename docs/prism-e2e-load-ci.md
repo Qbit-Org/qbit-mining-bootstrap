@@ -47,6 +47,7 @@ where it always has.
 | `ci-deleted-test-map-owner-issues` | `deleted-test-map-owner-issues` | `blacksmith-2vcpu-ubuntu-2404` |
 | `ci-ckpool-rejects-observability` | `ckpool-rejects-observability` | `blacksmith-2vcpu-ubuntu-2404` |
 | `ci-docker-builds` | `docker-builds` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-prism-native-postgres` | `prism-native-postgres` (4 shards) | `blacksmith-2vcpu-ubuntu-2404`; `ubuntu-24.04` under a pass-marker skip, either way |
 | `ci-checks` | `checks` (the required "Lint, compile, and test") | `blacksmith-2vcpu-ubuntu-2404` |
 | `ci-prism-integration-proof` | `prism-integration-proof` | `blacksmith-2vcpu-ubuntu-2404` |
 
@@ -65,14 +66,17 @@ workflow file on `main`, so those runs use the self-hosted runners only once
 A job may wait for a self-hosted runner. `checks` and
 `prism-integration-proof` start only once the jobs they need have finished,
 and each load workflow's `changes` and the nightly's `plan` decide what their
-run does, so their wait adds to a run's wall-clock time.
+run does, so their wait adds to a run's wall-clock time. So does the
+`prism-native-postgres` shards' wait: the slowest shard sets that time.
 
 Not moved: the pass-marker jobs (they decide whether a run skips, or record
-its result); `prism-native-postgres`, `prism-dual-writer` and the nightly's
-live and dual-writer jobs (their tests start PostgreSQL clusters with
-`initdb`, which refuses to run as root); `qbit-runtime-image` and L6 (a
-cold `qbitd` source build at `-j"$(nproc)"`); `lint-compile-compose` (its
-single-threaded PromQL check takes about twice as long there); the load
+its result); `prism-dual-writer` and the nightly's live and dual-writer jobs
+(they run on 8 vCPU runners, because their failover bounds measure the pair
+under test and not two starved cores; `live-nightly` also mounts with
+`fuse2fs`, and there is no `/dev/fuse` there; and none of them has been tried
+there the way `prism-native-postgres` runs, below); `qbit-runtime-image` and
+L6 (a cold `qbitd` source build at `-j"$(nproc)"`); `lint-compile-compose`
+(its single-threaded PromQL check takes about twice as long there); the load
 lanes, which measure their runner class; L3's `plan` (it looks the pass
 marker up), and its `collate` and `promote`, which run only with the suite or
 for a tag and have not been run on the self-hosted runners; and every job with
@@ -114,6 +118,25 @@ Blacksmith's, so its first night there starts from the checked-in seeds. It
 uses the runner actions of the `ref` it fuzzes, so a dispatch of a `ref` from
 before #928 fails there: send the job back for such a run.
 
+`prism-native-postgres` runs differently there in four ways (#948):
+
+- Its tests run as an unprivileged user, `runner`, because `initdb`, `pg_ctl`
+  and `postgres` refuse root. `.github/scripts/run-as-test-user.sh` creates
+  the user and gives it the checkout, Cargo's and rustup's homes and the gate
+  manifest.
+- `postgresql-16` comes from PostgreSQL's own apt repository, because Ubuntu
+  26.04 does not carry it. `.github/scripts/prepare-postgresql-16.sh` adds the
+  repository (key `.github/apt/apt.postgresql.org.asc`) and lets in
+  PostgreSQL's message catalogs, which a minimized Ubuntu leaves out and a
+  test of a German server needs. Blacksmith's image takes `postgresql-16` from
+  the same repository.
+- `/tmp`, where the tests keep `qbitd`'s data and their disposable clusters,
+  is a tmpfs of at most 8 GB, because a slower runner's disk can stall long
+  enough to fail a test. The tests used at most 2.1 GB of it.
+- Rust's test threads stay at 2, as on Blacksmith's 2 vCPU runners, because
+  `pool-runner`'s 8 are more than `ledger_postgres`, `share_archive` and the
+  lib suite take against one PostgreSQL server.
+
 ## L0: existing CI
 
 **Runs:** `ci.yml` on every PR, as its merge result, and on pushes to the
@@ -131,7 +154,7 @@ baseline on a real node: two frontends mining, failover, audit and a reorg;
 CTV maturity; CPFP recovery. No gated test can skip silently.
 
 **Does not prove:** anything about rate, latency or memory at scale. The
-runners have 2 vCPU and the builds are debug.
+shards run their tests two at a time and the builds are debug.
 
 ## L1: end-to-end smoke
 
@@ -153,8 +176,8 @@ Every session gets work on every tip. The ledger reconciles exactly with what
 the clients were acknowledged, against both the fake node and a real node. The
 weighted payouts are paid and spent on chain.
 
-**Does not prove:** throughput or latency budgets. The build is debug, the
-runner has 2 vCPU, and the gates are about correctness, not speed.
+**Does not prove:** throughput or latency budgets. The build is debug, other
+tests run beside these, and the gates are about correctness, not speed.
 
 ## L2: nightly load
 

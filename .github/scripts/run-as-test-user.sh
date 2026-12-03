@@ -78,20 +78,21 @@ setup() {
 }
 
 run() {
-  local home summary status=0
+  local home group summary status=0
   [[ $# -ge 1 ]] || usage
-  home="$(test_home)"
+  home="$(test_home || true)"
   if [[ -z "${home}" ]]; then
     printf '::error::run-as-test-user: no user %s; run "run-as-test-user.sh setup" first\n' "${TEST_USER}" >&2
     exit 1
   fi
+  group="$(id -gn "${TEST_USER}")"
   if [[ -z "${GITHUB_STEP_SUMMARY:-}" ]]; then
-    exec setpriv --reuid="${TEST_USER}" --regid="${TEST_USER}" --init-groups \
+    exec setpriv --reuid="${TEST_USER}" --regid="${group}" --init-groups \
       env HOME="${home}" USER="${TEST_USER}" LOGNAME="${TEST_USER}" "$@"
   fi
   summary="$(mktemp)"
-  chown "${TEST_USER}:$(id -gn "${TEST_USER}")" "${summary}"
-  setpriv --reuid="${TEST_USER}" --regid="${TEST_USER}" --init-groups \
+  chown "${TEST_USER}:${group}" "${summary}"
+  setpriv --reuid="${TEST_USER}" --regid="${group}" --init-groups \
     env HOME="${home}" USER="${TEST_USER}" LOGNAME="${TEST_USER}" GITHUB_STEP_SUMMARY="${summary}" "$@" ||
     status=$?
   cat -- "${summary}" >> "${GITHUB_STEP_SUMMARY}"

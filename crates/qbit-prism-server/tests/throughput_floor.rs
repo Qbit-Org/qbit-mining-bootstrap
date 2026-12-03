@@ -145,6 +145,13 @@ const ORDER_LOCK_OBJSUBID: i32 = 1;
 /// and only that pass decides: a stall of a few seconds misses once, a
 /// collapse twice.
 ///
+/// Since #948 the job runs on the organization's self-hosted runners, with two
+/// test threads as before. In #948's trial the slowest level was 673, 1,008 and
+/// 1,341 shares/s in three runs on the slower runners and 1,195 to 2,226 in
+/// seven on the faster ones, and no first pass was below the floor. 250 stays:
+/// it is about 37% of the slowest there too. On the faster runners alone it is
+/// about 21%, so a collapse there must be about fivefold to fail.
+///
 /// Re-derive it from the same summary lines, counting their
 /// `first_passes_below_floor` too, if the runner, the PostgreSQL service or
 /// the append path changes. On any other host,

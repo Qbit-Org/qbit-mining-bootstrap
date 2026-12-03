@@ -14,9 +14,9 @@ set -euo pipefail
 #   repository ever signs with another key, `apt-get update` fails rather
 #   than installing anything unverified; replace the file with the new key
 #   after checking its fingerprint on www.postgresql.org.
-# - PostgreSQL 16's message catalogs. The image is a minimized one whose dpkg
-#   settings leave out every /usr/share/locale/*/LC_MESSAGES/*.mo; a test
-#   starts a cluster whose messages are German (table_locks'
+# - PostgreSQL 16's message catalogs. A minimized Ubuntu's dpkg settings
+#   leave out every /usr/share/locale/*/LC_MESSAGES/*.mo, and a test starts a
+#   cluster whose messages are German (table_locks'
 #   on_a_server_whose_messages_are_german_a_timeout_is_still_told_from_a_cancel).
 # - No default cluster: the packages' scripts would otherwise create a "main"
 #   cluster and try to start it on port 5432, where the job's PostgreSQL
