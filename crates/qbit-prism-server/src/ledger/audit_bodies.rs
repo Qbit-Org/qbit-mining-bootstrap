@@ -72,9 +72,9 @@ const ROW_ATTEMPTS: u32 = 3;
 const SWEEPS: u32 = 3;
 /// The conversion's own write waits this long for a row lock, then reads the
 /// row again: it never queues behind a landing.
-const WRITE_LOCK_TIMEOUT: &str = "5s";
+const WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// A write and its read-back, as a whole legacy body may take.
-const WRITE_STATEMENT_TIMEOUT: &str = "600s";
+const WRITE_STATEMENT_TIMEOUT: Duration = Duration::from_secs(600);
 /// The write transaction's `idle_in_transaction_session_timeout`: how long
 /// the server waits on this client between the transaction's statements.
 /// That covers receiving the UPDATE with its new value (a whole body for
@@ -83,13 +83,15 @@ const WRITE_STATEMENT_TIMEOUT: &str = "600s";
 /// read-back (seconds for the largest body). A client that hangs or loses
 /// its network there has its session ended within this long, and with it
 /// the row lock and the advisory lock.
-const WRITE_IDLE_TIMEOUT: &str = "600s";
+const WRITE_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long a conversion waits for each database reply before it gives its
 /// connection up (#913). The ledger's connections have no TCP keepalive or
 /// user timeout (#886 is the general fix), so a primary powered off or
 /// partitioned away mid-statement sends no reset, and a wait without a
-/// bound would never return. Each bound is one that no legitimate statement
-/// of its kind reaches; past it the run ends with [`NoReply`] and its
+/// bound would never return. Each bound is one that a statement of its kind
+/// reaches only when no reply is coming, or when it waits behind another
+/// session's lock on the table (a `VACUUM FULL`, say), which ends the run
+/// the same way; past it the run ends with [`NoReply`] and its
 /// summary, as on any other lost connection, and the connection is dropped
 /// without being used again: a row whose write was abandoned was never
 /// committed and is as it was, unless the reply lost was its `COMMIT`'s,
@@ -97,8 +99,8 @@ const WRITE_IDLE_TIMEOUT: &str = "600s";
 /// production bounds; tests shorten them to see one pass.
 #[derive(Clone, Copy, Debug)]
 pub struct ReplyBounds {
-    /// A statement that reads no value or one value of at most 1 MiB, or
-    /// only a few rows of catalog: opening the run's session, the standby
+    /// A statement that reads no whole value but one of at most 1 MiB, only
+    /// first bytes, or a few rows of catalog: opening the run's session, the standby
     /// check, the advisory lock and its release, the oldest-transaction
     /// read, the WAL backlog read, a look's page of headers and its
     /// first-bytes read, `compress`'s page of headers (first bytes only of
@@ -112,8 +114,8 @@ pub struct ReplyBounds {
     /// A statement that carries one body: reading a row's value (up to
     /// 1 GiB, this session has no statement timeout), the write's `UPDATE`
     /// (which sends the new value), its read-back and its `COMMIT`. The
-    /// server ends a write statement within `WRITE_STATEMENT_TIMEOUT` and a
-    /// wait on this client within `WRITE_IDLE_TIMEOUT`; this is both and a
+    /// server ends a write statement within [`WRITE_STATEMENT_TIMEOUT`] and a
+    /// wait on this client within [`WRITE_IDLE_TIMEOUT`]; this is both and a
     /// minute more, 1260 s, and a body read gets as long as a body sent.
     pub body: Duration,
 }
@@ -123,7 +125,7 @@ impl Default for ReplyBounds {
         Self {
             small: Duration::from_secs(120),
             exact_page: Duration::from_secs(3600),
-            body: Duration::from_secs(600 + 600 + 60),
+            body: WRITE_STATEMENT_TIMEOUT + WRITE_IDLE_TIMEOUT + Duration::from_secs(60),
         }
     }
 }
@@ -230,15 +232,36 @@ async fn page(connection: &mut PgConnection, after: &str, exact: bool) -> Result
         .collect()
 }
 
+/// How often the server checks, while one of this session's statements runs
+/// (a page waiting behind a table lock, say), that the client is still
+/// there.
+const CONNECTION_CHECK: Duration = Duration::from_secs(10);
+
 /// A connection of its own, never returned to the pool, with no statement
 /// or lock timeout and no idle-session limit (a conversion's write
-/// transaction sets its own, [`WRITE_IDLE_TIMEOUT`]): dropping it ends the
-/// session and releases the session lock even on an error or a cancellation.
+/// transaction sets its own, [`WRITE_IDLE_TIMEOUT`]). Dropping it closes the
+/// client's end; the server ends the session, and with it the session lock,
+/// when it sees that. So that it sees it in minutes, the session also asks
+/// for TCP keepalives (a probe after 60 s idle, every 10 s, 6 unanswered
+/// ones end it) and a TCP user timeout of 120 s for data it sent that is
+/// never acknowledged: a client that vanished without closing is noticed
+/// within about 2 minutes. While a statement runs, the server checks every
+/// [`CONNECTION_CHECK`] that the client is there, so a statement abandoned
+/// behind a lock ends within that long of the close, or of those 2 minutes.
+/// The TCP settings do nothing over a Unix socket, where a close is always
+/// seen. The check is best effort: a server before PostgreSQL 14, or off
+/// Linux, refuses it, and a statement abandoned behind a lock then runs
+/// until the lock is released.
 async fn own_connection(ledger: &Ledger) -> Result<PgConnection> {
     let mut connection = ledger.acquire().await?.detach();
-    sqlx::query("SELECT set_config('statement_timeout','0',false),set_config('lock_timeout','0',false),set_config('idle_session_timeout','0',false),set_config('idle_in_transaction_session_timeout','0',false)")
+    sqlx::query("SELECT set_config('statement_timeout','0',false),set_config('lock_timeout','0',false),set_config('idle_session_timeout','0',false),set_config('idle_in_transaction_session_timeout','0',false),\
+         set_config('tcp_keepalives_idle','60',false),set_config('tcp_keepalives_interval','10',false),set_config('tcp_keepalives_count','6',false),set_config('tcp_user_timeout','120000',false)")
         .execute(&mut connection)
         .await?;
+    let _ = sqlx::query("SELECT set_config('client_connection_check_interval',$1,false)")
+        .bind(CONNECTION_CHECK.as_millis().to_string())
+        .execute(&mut connection)
+        .await;
     Ok(connection)
 }
 
@@ -939,9 +962,9 @@ async fn convert_row(
                 "SELECT set_config('lock_timeout',$1,true),set_config('statement_timeout',$2,true),\
                  set_config('idle_in_transaction_session_timeout',$3,true)",
             )
-            .bind(WRITE_LOCK_TIMEOUT)
-            .bind(WRITE_STATEMENT_TIMEOUT)
-            .bind(WRITE_IDLE_TIMEOUT)
+            .bind(WRITE_LOCK_TIMEOUT.as_millis().to_string())
+            .bind(WRITE_STATEMENT_TIMEOUT.as_millis().to_string())
+            .bind(WRITE_IDLE_TIMEOUT.as_millis().to_string())
             .execute(&mut *tx),
         )
         .await??;
@@ -1020,7 +1043,14 @@ async fn convert_row(
                 new_stored
             }
         };
-        replied(bounds.body, "committing a row's write", tx.commit()).await??;
+        replied(bounds.body, "committing a row's write", tx.commit())
+            .await
+            .and_then(|committed| committed.map_err(Into::into))
+            .with_context(|| {
+                format!(
+                    "block {block_hash}'s write may or may not have committed; a rerun classifies it by its bytes"
+                )
+            })?;
         return Ok(Converted::Done {
             decoded,
             new_stored: u64::try_from(new_stored).unwrap_or(0),
@@ -1492,7 +1522,7 @@ pub async fn convert(
     .await??;
     ensure!(
         locked,
-        "another audit-bodies compress or decompress is running against this database"
+        "another audit-bodies compress or decompress is running against this database, or the session of an earlier run that gave its connection up after no reply still holds the lock: the server ends such a session within about 2 minutes of losing its client, or, before PostgreSQL 14 or off Linux, once a table lock it waits behind is released; rerun then"
     );
     // The oldest transaction still running as the run begins: every row a
     // seal or an import writes from here on has a version at least this new.
@@ -1532,7 +1562,7 @@ pub async fn convert(
         // and with it the transaction and the advisory lock.
         drop(connection);
     } else {
-        let _ = replied(
+        let unlocked = replied(
             small,
             "releasing the conversion lock",
             sqlx::query("SELECT pg_advisory_unlock($1)")
@@ -1540,7 +1570,21 @@ pub async fn convert(
                 .execute(&mut connection),
         )
         .await;
-        let _ = replied(small, "closing the run's session", connection.close()).await;
+        match unlocked {
+            Err(no_reply) => {
+                // Never used again either; the lock goes with the session
+                // (see own_connection).
+                audit_bodies_progress(&json!({
+                    "lock": "not released",
+                    "error": format!("{no_reply:#}"),
+                    "note": "the server releases it when it ends this run's session, within about 2 minutes",
+                }));
+                drop(connection);
+            }
+            Ok(_) => {
+                let _ = replied(small, "closing the run's session", connection.close()).await;
+            }
+        }
     }
     let totals = &run.totals;
     let outcome = match (&ended, &run.halt) {
