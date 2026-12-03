@@ -24,6 +24,12 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+# The module also runs as a script, from tests/, where `scripts` is not importable.
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.generate_prism_alerts import (instant_target_selectors, scrape_carried,  # noqa: E402
+                                           scrape_carry_window, scrape_uncarried)
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 
 ALERTS = "scripts/generate_prism_alerts.py"
@@ -263,6 +269,55 @@ class GeneratedArtifactCheckTests(unittest.TestCase):
             # surfaces as a deployment patch whose digest no longer matches.
             self.assertIn("AssertionError: deployment patch must be regenerated", result.stderr)
 
+    def test_a_rule_quiet_on_no_data_that_reads_a_frontend_at_an_instant_fails_the_check(self) -> None:
+        """#909: one failed scrape would restart its dwell where the frontend is its only series."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            clean = copy_inputs(root, ALERTS)
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+            path = root / "docs/prism-native-alert-rules.json"
+            spec = json.loads(path.read_text())
+            (rule,) = [rule for rule in spec["rules"] if rule["title"] == "PrismShareAppendFailures"]
+            self.assertEqual(rule["no_data_state"], "OK")
+            rule["expr"] += ' and on(job, instance, network) (up{job="qbit-prism",network="__NETWORK__"} == 1)'
+            path.write_text(json.dumps(spec, indent=2) + "\n")
+            result = run_check(root, ALERTS)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('PrismShareAppendFailures reads up{job="qbit-prism",network="__NETWORK__"} at an instant',
+                          result.stderr)
+            self.assertIn("add it to SCRAPE_CARRIED_TITLES (#909)", result.stderr)
+
+    def test_a_carried_rule_read_at_an_instant_is_carried_again(self) -> None:
+        """#909: the generator owns the carry, so a selector unwrapped by hand comes back carried."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            clean = copy_inputs(root, ALERTS)
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+            path = root / "docs/prism-native-alert-rules.json"
+            committed = path.read_text()
+            spec = json.loads(committed)
+            (rule,) = [rule for rule in spec["rules"] if rule["title"] == "PrismWorkRefreshStalledCritical"]
+            instant = 'qbit_prism_work_refresh_stalled_seconds{job="qbit-prism",network="__NETWORK__"}'
+            self.assertEqual(rule["expr"].count(f"last_over_time({instant}[1m])"), 1)
+            rule["expr"] = rule["expr"].replace(f"last_over_time({instant}[1m])", instant)
+            path.write_text(json.dumps(spec, indent=2) + "\n")
+            self.assertNotEqual(path.read_text(), committed)
+            result = run_check(root, ALERTS)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("stale generated artifact: docs/prism-native-alert-rules.json", result.stderr)
+            regenerate = subprocess.run([sys.executable, str(root / ALERTS)], cwd=root,
+                                        capture_output=True, text=True, check=False)
+            self.assertEqual(regenerate.returncode, 0, regenerate.stderr)
+            self.assertEqual(path.read_text(), committed)
+
+    def test_connected_clients_keeps_the_floor_and_text_qbit_tools_replaces(self) -> None:
+        """qbit-tools renders the vendored rule with its own floor in place of `) < bool 10) and on() (`
+        and of "below ten for three minutes", and refuses to render it without either."""
+        spec = json.loads((ROOT / "docs/prism-native-alert-rules.json").read_text())
+        (rule,) = [rule for rule in spec["rules"] if rule["title"] == "PRISM Connected Clients"]
+        self.assertEqual(rule["expr"].count(") < bool 10) and on() ("), 1)
+        self.assertIn("below ten for three minutes", rule["description"])
+
     def test_a_hand_edited_metric_inventory_fails_the_check(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -275,6 +330,74 @@ class GeneratedArtifactCheckTests(unittest.TestCase):
             result = run_check(root, METRICS)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("stale", result.stderr)
+
+
+class ScrapeCarryTests(unittest.TestCase):
+    """#909: the guard reads every spelling of a coordinator selector, and the carry refuses what it cannot carry."""
+
+    TARGET = 'job="qbit-prism",network="__NETWORK__"'
+
+    def test_the_guard_reads_every_spelling_of_the_coordinator_job(self) -> None:
+        for expr in ('foo{network="x", job="qbit-prism"} > 0', 'foo{ job="qbit-prism" } > 0',
+                     'foo{job=~"qbit-prism"} > 0', '{__name__="up",job="qbit-prism"} == 1',
+                     'foo{network="x"} > 0', 'foo{job="qbit-prism"} offset 5m > 0'):
+            with self.subTest(expr=expr):
+                self.assertTrue(instant_target_selectors(expr))
+        for expr in ('foo{job="qbit-prism-public-read"} > 0', 'foo{job=~"qbit-prism-.*"} > 0',
+                     'rate(foo{job="qbit-prism"} [5m]) > 0', 'last_over_time(foo{job="qbit-prism"}[1m]) > 0'):
+            with self.subTest(expr=expr):
+                self.assertEqual(instant_target_selectors(expr), [])
+
+    def test_the_carry_refuses_a_window_or_modifier_it_cannot_carry(self) -> None:
+        target = self.TARGET
+        for expr in (f"(last_over_time(foo{{{target}}}[10m]) > bool 1)", f"(max_over_time(up{{{target}}}[5m]) == 1)",
+                     f"foo{{{target}}} offset 5m > 0", f"timestamp(foo{{{target}}}) > 0", f"absent(foo{{{target}}})",
+                     f"(up{{{target}}} == 0)", f"foo{{{target}}} OFFSET 5m > 0", f"timestamp (foo{{{target}}}) > 0"):
+            with self.subTest(expr=expr), self.assertRaises(SystemExit):
+                scrape_carried(expr)
+
+    def test_the_carry_reads_a_gauge_as_its_last_sample_and_up_as_a_successful_scrape(self) -> None:
+        target, window = self.TARGET, scrape_carry_window()
+        expr = f"(foo{{{target}}} >= bool 1) and on(job, instance, network) (up{{{target}}} == 1)"
+        carried = scrape_carried(expr)
+        self.assertEqual(carried, f"(last_over_time(foo{{{target}}}[{window}]) >= bool 1) and on(job, instance, network) "
+                                  f"(max_over_time(up{{{target}}}[{window}]) == 1)")
+        self.assertEqual(scrape_carried(carried), carried)
+        self.assertEqual(scrape_uncarried(carried), expr)
+
+    def test_the_carry_reads_selectors_outside_quoted_label_values(self) -> None:
+        target, window = self.TARGET, scrape_carry_window()
+        # A brace in a regex matcher's value is not a selector of its own.
+        expr = f'(foo{{{target},instance=~"fe-\\\\d{{2}}"}} > bool 1)'
+        carried = scrape_carried(expr)
+        self.assertEqual(carried, f'(last_over_time(foo{{{target},instance=~"fe-\\\\d{{2}}"}}[{window}]) > bool 1)')
+        self.assertEqual(scrape_carried(carried), carried)
+        # A selector naming its metric by __name__ carries and reads back alike.
+        named = '{__name__="qbit_prism_foo",' + target + "} > 0"
+        self.assertEqual(scrape_carried(scrape_carried(named)), scrape_carried(named))
+        self.assertEqual(scrape_uncarried(scrape_carried(named)), named)
+
+    def test_the_guard_and_the_carry_fail_closed_on_spellings_they_cannot_read(self) -> None:
+        target, window = self.TARGET, scrape_carry_window()
+        # Any quoting: a brace in a single-quoted value, and a single-quoted
+        # or escaped job matcher, read as PromQL reads them.
+        quoted = f"(foo{{{target},instance=~'x}}'}} > 0)"
+        self.assertEqual(scrape_carried(quoted), f"(last_over_time(foo{{{target},instance=~'x}}'}}[{window}]) > 0)")
+        self.assertEqual(instant_target_selectors("foo{job!='qbit-prism'} > 0"), [])
+        self.assertTrue(instant_target_selectors('foo{job=~"qbit\\\\-prism"} > 0'))
+        # A job regex Python cannot compile is checked, not skipped.
+        self.assertTrue(instant_target_selectors('foo{job=~"(?<n>qbit-prism)"} > 0'))
+        # A metric named without braces, or a space before them.
+        self.assertTrue(instant_target_selectors("qbit_prism_block_candidates_pending >= bool 2"))
+        with self.assertRaises(SystemExit):
+            scrape_carried("(qbit_prism_block_candidates_pending >= bool 2)")
+        spaced = f"(up {{{target}}} == 1)"
+        self.assertEqual(scrape_carried(spaced), f"(max_over_time(up {{{target}}}[{window}]) == 1)")
+        # absent or timestamp anywhere, and a carry written another way.
+        for expr in (f"absent((foo{{{target}}}))", f"absent(sum(foo{{{target}}}))"):
+            with self.subTest(expr=expr), self.assertRaises(SystemExit):
+                scrape_carried(expr)
+        self.assertEqual(scrape_uncarried(f"last_over_time(foo{{{target}}}[60s]) > 0"), f"foo{{{target}}} > 0")
 
 
 if __name__ == "__main__":
