@@ -75,7 +75,7 @@ impl Pair {
     /// and wait until it streams again.
     async fn lag_replication(&self, delay: Duration) -> Result<()> {
         self.replication.set_delay(delay);
-        self.replication.fence();
+        self.replication.fence().await?;
         self.replication.route_to(self.primary.port);
         let admin = PgPool::connect(&self.url(self.primary.port)).await?;
         until("standby streaming through the lagging link", 60, || async {
@@ -233,7 +233,7 @@ async fn cut_after_found(
     // The found block reaches the node: cut replication at once, inside the
     // link's delay, as a primary lost right after its block was offered.
     let block = node.first_arrival(Duration::from_secs(60)).await?;
-    pair.replication.fence();
+    pair.replication.fence().await?;
     timeline.mark("held and replication cut");
     let row_state =
         format!("SELECT state FROM {schema}.qbit_block_candidate_outbox WHERE block_hash=$1");
@@ -277,7 +277,7 @@ async fn cut_after_found(
 
     // Lose the old primary: fence every writer, stop it, promote the standby
     // and move the endpoint, then let the held attempt's answer through.
-    pair.writer.fence();
+    pair.writer.fence().await?;
     timeline.mark("writers fenced");
     for miner in &mut f.miners {
         miner.stop();

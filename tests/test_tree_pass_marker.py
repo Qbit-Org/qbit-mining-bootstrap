@@ -1743,9 +1743,10 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertEqual(field(self.jobs[name], "if"), expected)
 
     def test_matrix_jobs_skip_every_step_and_their_service_on_a_github_hosted_runner(self) -> None:
-        # python-tests runs on the self-hosted runners unless CI_POOL_OFF, the
-        # event or a fork sends it back (docs/prism-e2e-load-ci.md, "Runners");
-        # a marker skip still goes to the GitHub-hosted runner first.
+        # python-tests and prism-native-postgres run on the self-hosted runners
+        # unless CI_POOL_OFF, the event or a fork sends them back
+        # (docs/prism-e2e-load-ci.md, "Runners"); a marker skip still goes to
+        # the GitHub-hosted runner first.
         pool_or_today = (
             "(vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',ci-python-tests,') "
             "|| !contains(fromJSON('[\"push\",\"pull_request\",\"schedule\",\"workflow_dispatch\",\"merge_group\"]'), "
@@ -1755,7 +1756,8 @@ class CiWorkflowTests(unittest.TestCase):
             "&& 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('[\"self-hosted\",\"linux\",\"x64\",\"qbit-trusted-ci\"]')")
         runners = {
             "python-tests": f"${{{{ ({MARKED}) && 'ubuntu-24.04' || ({pool_or_today}) }}}}",
-            "prism-native-postgres": f"${{{{ ({MARKED}) && 'ubuntu-24.04' || 'blacksmith-2vcpu-ubuntu-2404' }}}}",
+            "prism-native-postgres": f"${{{{ ({MARKED}) && 'ubuntu-24.04' || "
+                                     f"({pool_or_today.replace(',ci-python-tests,', ',ci-prism-native-postgres,')}) }}}}",
         }
         for name, runner in runners.items():
             job = self.jobs[name]

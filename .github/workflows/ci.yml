@@ -617,9 +617,12 @@ jobs:
         uses: ./.github/actions/apt-install
         with:
           packages: postgresql-16
-      # The native shards save this cache; this job only reads it, and the
-      # install script verifies the digest of whatever it uses.
+      # Blacksmith's cache, which the load workflows' jobs restore this from
+      # too, is its own: the native shards run on the self-hosted runners and
+      # save to GitHub's, so this job saves it here. The install script
+      # verifies the digest of whatever it uses.
       - name: Restore the pinned qbit release from the cache
+        id: prism-qbit-cache
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/prism-qbit
@@ -629,6 +632,12 @@ jobs:
           set -euo pipefail
           PRISM_QBIT_CACHE_DIR="${HOME}/.cache/prism-qbit" \
             bash .github/scripts/install-prism-qbit.sh "${RUNNER_TEMP}/prism-qbit"
+      - name: Save the pinned qbit release to the cache
+        if: steps.prism-qbit-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/prism-qbit
+          key: prism-qbit-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-prism-qbit.sh') }}
       # R1, the pre-migrate (crates/qbit-prism-dual-sim): 3.0.0-rc.6's
       # frontends and rc.6's own migrate run beside this branch's migrate.
       # Built once per pin and cached; it exports PRISM_TEST_RC6_SERVER_BIN.
@@ -672,18 +681,33 @@ jobs:
 
   # A matrix job, so a marker skip skips its steps and its service, not the
   # job, on a GitHub-hosted runner (see python-tests).
+  #
+  # On the organization's self-hosted runners (docs/prism-e2e-load-ci.md,
+  # "Runners"; CI_POOL_OFF key ci-prism-native-postgres) four things differ,
+  # each only there (#948). Steps run as root, so the tests run as the
+  # unprivileged user `runner`: initdb, pg_ctl and postgres refuse root, and
+  # share_archive takes a permission away from itself, which root ignores.
+  # Ubuntu 26.04 has no postgresql-16, so it comes from PostgreSQL's own apt
+  # repository, as on Blacksmith's image. /tmp, where the tests keep qbitd's
+  # data and their disposable clusters, is a tmpfs: in a spell of disk-write
+  # stalls on a slower runner, nine tests that drive qbitd timed out. And
+  # Rust's test threads stay at 2.
   prism-native-postgres:
     name: Rust PRISM PostgreSQL and multi-instance contracts (shard ${{ matrix.shard }})
     needs: tree-marker
     if: ${{ !cancelled() }}
-    runs-on: ${{ (needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') && 'ubuntu-24.04' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    runs-on: ${{ (needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') && 'ubuntu-24.04'
+      || ((vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',ci-prism-native-postgres,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]')) }}
     strategy:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3]
-    # Interim for #647: shards ran 25-35 min on slow runners against a 30 min
-    # cap. scripts/run_rust_test_shard.py now balances them to about 17 min of
-    # tests each; lower this again once the job summaries confirm that.
+    # The longest shard that passed took 31.5 min in #948's 40 trial jobs on
+    # the self-hosted runners, and 42.7 min in 121 runs on Blacksmith, where
+    # the jobs run when they are sent back.
     timeout-minutes: 45
     services:
       postgres:
@@ -696,7 +720,8 @@ jobs:
         # floating postgres:16 tag moved to 16.16 while the runner's tools
         # were 16.15, that restore failed on a column option the older server
         # doesn't know (`unrecognized parameter "pg_attver"`). Raise this pin
-        # only once the "Install tools" step's log shows that minor or newer.
+        # only once the "Install tools" step's log shows that minor or newer,
+        # on the self-hosted runners and on Blacksmith.
         image: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') && 'postgres:16.15' || '' }}
         env:
           POSTGRES_DB: prism_test
@@ -708,10 +733,11 @@ jobs:
         # and synchronous_commit stay on (the ledger refuses a server without
         # the first two, and the fixtures check all three), but a flush costs
         # nothing, so its commits no longer queue behind Cargo's writeback or
-        # a neighbour's disk on the shared host. The disposable clusters some
-        # tests start from PRISM_TEST_PG_BIN_DIR stay on disk. Measured over
-        # all four shards, the container peaked at 0.8 GB of memory, tmpfs
-        # included; the cap is half of the runner's 8 GB.
+        # a busy disk on the host. The disposable clusters some tests start
+        # from PRISM_TEST_PG_BIN_DIR stay on disk on Blacksmith, and are on
+        # the /tmp tmpfs mounted below on the self-hosted runners. Measured
+        # over all four shards, the container peaked at 0.8 GB of memory,
+        # tmpfs included; the cap is half of a Blacksmith runner's 8 GB.
         options: >-
           --health-cmd "pg_isready -U prism_test -d prism_test"
           --health-interval 5s --health-timeout 5s --health-retries 20
@@ -723,11 +749,11 @@ jobs:
       # (Ledger::connect reads it). Production keeps its 15 s default, and so
       # do the servers and operator tools the tests spawn, which drop
       # inherited PRISM_ settings (authorization_rpc forwards this one to the
-      # re-run of its own test binary). These 2 vCPU runners run the heaviest
-      # statements (a migration's catalog fingerprint, a 300,000-recipient
-      # balance snapshot) in 1 to 4 s, and in a slow spell on a busy host past
-      # 15 s, failing tests that changed nothing near them. Tests of timeout
-      # behaviour set their own values.
+      # re-run of its own test binary). Blacksmith's 2 vCPU runners run the
+      # heaviest statements (a migration's catalog fingerprint, a
+      # 300,000-recipient balance snapshot) in 1 to 4 s, and in a slow spell
+      # on a busy host past 15 s, failing tests that changed nothing near
+      # them. Tests of timeout behaviour set their own values.
       PRISM_DATABASE_STATEMENT_TIMEOUT_MS: "60000"
       # Every gated test must execute across these shards: a missing
       # input fails the test instead of skipping it (the shared gate also keys
@@ -739,6 +765,10 @@ jobs:
       - name: Check out repository
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
         uses: actions/checkout@v7
+      - name: Say which runner this is
+        id: pool
+        if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
+        uses: ./.github/actions/pool-runner
       - name: Name the gate manifest and the test log
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
         env:
@@ -746,6 +776,13 @@ jobs:
         run: |
           printf 'PRISM_TEST_GATE_MANIFEST=%s/prism-gate-manifest-%s.txt\n' "${RUNNER_TEMP}" "${SHARD_INDEX}" >> "${GITHUB_ENV}"
           printf 'PRISM_TEST_LOG=%s/prism-native-tests-%s.log\n' "${RUNNER_TEMP}" "${SHARD_INDEX}" >> "${GITHUB_ENV}"
+      # pool-runner's 8 are more than ledger_postgres, share_archive and the
+      # lib suite take against one PostgreSQL server, and at 4 the lib suite
+      # hit a lock timeout on a slower runner (#948). 2 is what Rust itself
+      # takes on Blacksmith's 2 vCPU runners.
+      - name: Hold Rust's test threads at 2 on the self-hosted runners
+        if: steps.pool.outputs.pool == 'true' && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true')
+        run: printf 'RUST_TEST_THREADS=2\n' >> "${GITHUB_ENV}"
       # The runner prints the service's log when the job ends; with these
       # settings a statement that nears the timeout, and the lock it waited
       # on, name themselves there. Diagnostics only, so it never fails a shard.
@@ -764,6 +801,9 @@ jobs:
       - name: Set up Rust
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
         uses: ./.github/actions/rust-toolchain
+      - name: Prepare the self-hosted runners for postgresql-16
+        if: steps.pool.outputs.pool == 'true' && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true')
+        run: bash .github/scripts/prepare-postgresql-16.sh
       - name: Install tools for disposable primary and standby failover test
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
         uses: ./.github/actions/apt-install
@@ -795,6 +835,19 @@ jobs:
         with:
           path: ~/.cache/prism-qbit
           key: prism-qbit-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-prism-qbit.sh') }}
+      - name: Run the tests as an unprivileged user on the self-hosted runners
+        if: steps.pool.outputs.pool == 'true' && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true')
+        run: bash .github/scripts/run-as-test-user.sh setup
+      # The tests held at most 2.1 GB there in #948's trial. If the mount is
+      # refused, they run on disk, as on Blacksmith.
+      - name: Keep the tests' temporary files in memory on the self-hosted runners
+        if: steps.pool.outputs.pool == 'true' && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true')
+        run: |
+          if ! mount -t tmpfs -o size=8g,mode=1777,nosuid,nodev tmpfs /tmp; then
+            printf '::warning::could not mount a tmpfs on /tmp; the tests keep their temporary files on disk\n'
+          fi
+      # run-as-test-user.sh runs the shard as `runner` where the steps run as
+      # root, and changes nothing anywhere else.
       - name: Run workspace test shard in required integration mode
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
         env:
@@ -802,7 +855,8 @@ jobs:
           SHARD_COUNT: ${{ strategy.job-total }}
         run: |
           set -euo pipefail
-          python3 scripts/run_rust_test_shard.py \
+          bash .github/scripts/run-as-test-user.sh run \
+            python3 scripts/run_rust_test_shard.py \
             --shard-index "$SHARD_INDEX" --shard-count "$SHARD_COUNT" \
             2>&1 | tee "${PRISM_TEST_LOG}"
       # The Python shards run the import admission gate's hermetic tests. Its SQL against a
@@ -811,8 +865,10 @@ jobs:
         if: matrix.shard == 3 && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true')
         run: |
           set -euo pipefail
-          cargo build --locked -p qbit-prism-server --bin qbit-prism-server
+          bash .github/scripts/run-as-test-user.sh run \
+            cargo build --locked -p qbit-prism-server --bin qbit-prism-server
           PRISM_ADMISSION_GATE_SERVER_BIN="${GITHUB_WORKSPACE}/target/debug/qbit-prism-server" \
+            bash .github/scripts/run-as-test-user.sh run \
             python3 -m unittest -v tests.test_prism_legacy_import_admission_gate.RealSchemaTests
       - name: Upload the shard gate manifest and test log
         if: ${{ !cancelled() && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
