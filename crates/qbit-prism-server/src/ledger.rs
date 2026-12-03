@@ -22,6 +22,12 @@ pub use blocks::{BlockObservation, FanoutClaim, PoolBlock, VerifiedLanding};
 /// Share ledger retention: the operator commands behind `share-archive`.
 pub mod archive;
 mod audit;
+/// `qbit-prism-server audit-bodies`: status, verify, compress, decompress
+/// and benchmark of the stored canonical audit bodies (#913).
+pub mod audit_bodies;
+/// What `canonical_audit_bytes` holds: raw canonical bytes or a zstd
+/// envelope of them (#913), and the one decoder every reader uses.
+pub mod audit_body;
 pub use audit::{
     audit_canonical_bytes, audit_canonical_bytes_admitted, audit_completeness,
     decode_canonical_audit_body, materialize_audit_row, AuditCompleteness, AuditReaddressed,

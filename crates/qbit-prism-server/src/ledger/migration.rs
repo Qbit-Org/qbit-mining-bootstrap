@@ -4113,7 +4113,13 @@ impl Ledger {
             }
             let started = std::time::Instant::now();
             // Decode only one historical window at a time, even when importing
-            // years of inline JSON and canonical sidecars.
+            // years of inline JSON and canonical sidecars. For that one row it
+            // first holds the fetched row (a legacy row's inline JSON
+            // included) with the parsed bundle and the canonical bytes; once
+            // the bundle is dropped, storing the bytes as a zstd envelope
+            // holds them and the fetched row with the compressor's tables
+            // and the frame, then, once the tables are freed, with the
+            // envelope and a copy decoded from it to check it.
             let row = sqlx::query("SELECT block_hash,body_uri,audit_bundle,audit_bundle_sha256,coinbase_tx_hex FROM qbit_pool_audit_bundles WHERE canonical_audit_bytes IS NULL AND share_snapshot_sha256 IS NULL AND block_hash>$1 ORDER BY block_hash LIMIT 1")
                 .bind(&cursor).fetch_optional(&mut *self.acquire().await?).await?;
             let Some(row) = row else { break };
@@ -4132,6 +4138,7 @@ impl Ledger {
             let source_hash = hash.clone();
             let source_digest = expected_digest;
             let key = ledger_key.to_owned();
+            let codec = options.body_codec;
             let prepared = tokio::task::spawn_blocking(move || -> Result<EncodedImport> {
                 let sidecar = legacy_canonical_sidecar(
                     root.as_deref(),
@@ -4201,7 +4208,10 @@ impl Ledger {
                 // is encoded, off the runtime threads and before the
                 // write transaction opens.
                 drop(bundle);
-                metadata.encode(source_hash, source_uri, source_digest, canonical_bytes)
+                // #913: raw, or an envelope decoded again and found to give
+                // back the bytes just proved.
+                let stored = codec.store(canonical_bytes)?;
+                metadata.encode(source_hash, source_uri, source_digest, stored)
             });
             let Some(prepared) = until_stopped(&mut stop, prepared).await else {
                 return Err(ImportStopped { imported }.into());
@@ -4545,6 +4555,9 @@ pub struct ImportAuditsOptions {
     /// abandoning (rolling back) a row that has not been granted
     /// SETTLEMENT_LOCK yet. A row that holds the lock finishes.
     pub stop: Option<tokio::sync::watch::Receiver<bool>>,
+    /// How each row's canonical bytes are stored (#913):
+    /// `PRISM_AUDIT_BODY_CODEC`, raw by default.
+    pub body_codec: super::audit_body::AuditBodyCodec,
 }
 
 impl ImportAuditsOptions {
@@ -4558,6 +4571,7 @@ impl Default for ImportAuditsOptions {
             write_timeout: Self::DEFAULT_WRITE_TIMEOUT,
             lock_timeout: Self::DEFAULT_LOCK_TIMEOUT,
             stop: None,
+            body_codec: super::audit_body::AuditBodyCodec::Raw,
         }
     }
 }

@@ -25,6 +25,7 @@
 //! order in [`PAGE_ROWS`] pages, so one page and not one partition is the peak
 //! memory of an archive, a verify or a restore, and each page is one statement
 //! inside the connection's `statement_timeout`.
+use super::audit_body::AuditBodyCodec;
 use super::*;
 use chrono::SecondsFormat;
 use sqlx::PgConnection;
@@ -1487,16 +1488,37 @@ async fn partition_plan(
 /// [`maintenance_connection`] and not through the pool: a seal that timed
 /// out on every attempt would leave `sealed_at` unset and the partition
 /// impossible to detach.
+///
+/// The bytes are stored raw, as every release before #913 stored them; see
+/// [`seal_with`] for an envelope.
 pub async fn seal(ledger: &Ledger, partition_name: &str) -> Result<Value> {
+    seal_with(ledger, partition_name, AuditBodyCodec::Raw).await
+}
+
+/// [`seal`], storing each artifact as `codec` says (#913): raw, or as a zstd
+/// envelope that has been decoded again and found to give back the bytes the
+/// rebuild proved, on the same blocking thread, before it is written. NULL
+/// still means unsealed, so `plan`, the detach and drop checks and every
+/// other reader of the column treat an envelope as sealed.
+pub async fn seal_with(
+    ledger: &Ledger,
+    partition_name: &str,
+    codec: AuditBodyCodec,
+) -> Result<Value> {
     check_partition_name(partition_name)?;
     let record = catalog_row(&mut *ledger.acquire().await?, partition_name).await?;
     let mut sealed = 0i64;
     let mut sealed_bytes = 0i64;
+    let mut written_value_bytes = 0i64;
     let mut cursor = String::new();
     let mut connection = maintenance_connection(ledger).await?;
     loop {
         // One artifact at a time: a production window is hundreds of
-        // megabytes, and nothing here may hold two of them.
+        // megabytes. The rebuild holds the body as a JSON value with every
+        // share, the typed bundle and the canonical bytes at once; storing
+        // the bytes as a zstd envelope then holds them with the compressor's
+        // tables and the frame, and, once the tables are freed, with the
+        // envelope and a copy decoded from it to check it.
         let row = sqlx::query(
             "SELECT a.block_hash,a.audit_bundle_sha256 FROM qbit_pool_audit_bundles a \
              JOIN qbit_prism_audit_snapshots s ON s.snapshot_sha256=a.share_snapshot_sha256 \
@@ -1522,18 +1544,25 @@ pub async fn seal(ledger: &Ledger, partition_name: &str) -> Result<Value> {
                 format!("block {block_hash} has neither stored canonical bytes nor a share snapshot to rebuild from; import its legacy body first")
             })?;
         let length = i64::try_from(bytes.len())?;
+        let stored = tokio::task::spawn_blocking(move || codec.store(bytes))
+            .await?
+            .with_context(|| {
+                format!("storing the canonical audit of block {block_hash} as {codec}")
+            })?;
+        let stored_length = i64::try_from(stored.len())?;
         let updated = sqlx::query(
             "UPDATE qbit_pool_audit_bundles SET canonical_audit_bytes=$3 WHERE block_hash=$1 AND canonical_audit_bytes IS NULL AND audit_bundle_sha256=$2",
         )
         .bind(&block_hash)
         .bind(&digest)
-        .bind(bytes)
+        .bind(stored)
         .execute(&mut *connection)
         .await?
         .rows_affected();
         if updated == 1 {
             sealed += 1;
             sealed_bytes += length;
+            written_value_bytes += stored_length;
         }
     }
     drop(connection);
@@ -1560,6 +1589,10 @@ pub async fn seal(ledger: &Ledger, partition_name: &str) -> Result<Value> {
         "intersecting_audits": intersecting,
         "sealed_now": sealed,
         "sealed_bytes": sealed_bytes,
+        // #913: the length of the values written, raw or envelopes, and how;
+        // not what PostgreSQL stores them in (`audit-bodies status`).
+        "written_value_bytes": written_value_bytes,
+        "codec": codec.name(),
         "unsealed_remaining": unsealed,
         "sealed_at": recorded,
     }))

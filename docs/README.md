@@ -45,6 +45,11 @@ This is useful for reviewers and operators who need implementation detail:
   the design record for share ledger partitioning and retention (#144): the
   online horizon, the sealing rule, the conversion, the archive format, and
   every native reader against the partition key.
+- [prism-audit-body-compression.md](prism-audit-body-compression.md): the
+  design record and operator procedure for stored canonical audit bodies as
+  zstd envelopes (#913): the format, the codec measurements, the readers and
+  writers, the rollout and rollback order, the conversion and how disk space
+  comes back.
 - [prism-native-metrics.md](prism-native-metrics.md): native cutover metric
   inventory, measurement boundaries, and failure semantics.
 - [prism-overload-alerts.md](prism-overload-alerts.md): specification for

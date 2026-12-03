@@ -72,8 +72,14 @@ new executable and the existing database:
 ```sh
 qbit-prism-server check-config
 qbit-prism-server migrate
-qbit-prism-server import-audits --root /var/lib/qbit-prism/audit
+PRISM_AUDIT_BODY_CODEC=raw qbit-prism-server import-audits --root /var/lib/qbit-prism/audit
 ```
+
+The import stores raw bytes whatever the operator environment sets: the
+recovery evidence compared below must equal the source's record for record,
+and a row stored as a zstd envelope exports a different line (#913).
+Compress later, once every reader is deployed, with `audit-bodies compress`
+([prism-audit-body-compression.md](prism-audit-body-compression.md)).
 
 4. Before admitting native traffic, compare the source and migrated recovery
    evidence using the numbered procedure below, before running
@@ -909,7 +915,10 @@ bundle hash, then stores the logical body in PostgreSQL. Original files and
 published hashes are retained. Canonical gzip sidecars are verified against
 their uncompressed hash and stored byte-for-byte in the database. Content-addressed
 HTTP responses preserve these exact bytes. This makes history available on every frontend
-without a shared filesystem.
+without a shared filesystem. With `PRISM_AUDIT_BODY_CODEC=zstd` (#913) the bytes
+are stored as a zstd envelope that decodes to exactly them, checked before the
+write; set it only once every reader runs a release that reads envelopes
+([prism-audit-body-compression.md](prism-audit-body-compression.md)).
 
 `--root` resolves relative body paths and restricts imports to that directory;
 it does **not** rewrite an absolute URI to a different root. Mount old absolute
@@ -2661,7 +2670,7 @@ boundary is their first ACK, as on any served database
 
    ```sh
    time qbit-prism-server migrate --offline-indexes
-   time qbit-prism-server import-audits --root /var/lib/qbit-prism/audit
+   time env PRISM_AUDIT_BODY_CODEC=raw qbit-prism-server import-audits --root /var/lib/qbit-prism/audit
    PGSERVICE=prism-restore psql -XqAt -v ON_ERROR_STOP=1 -v FETCH_COUNT=10000 \
      -f scripts/prism-recovery-evidence.sql > migrated.rows.jsonl
    python3 scripts/prism-recovery-evidence.py migrated.rows.jsonl > migrated.summary.json
@@ -2758,7 +2767,8 @@ database but the one it creates:
    (`scripts/prism-recovery-evidence.{sql,py}`) and the invariants below.
 3. It runs `check-config`, `migrate` and `import-audits --root <AUDIT_ROOT>`
    with this build's `qbit-prism-server`, exactly as
-   [Drain and migrate](#drain-and-migrate) runs them, timing each and
+   [Drain and migrate](#drain-and-migrate) runs them (the import with
+   `PRISM_AUDIT_BODY_CODEC=raw`, whatever `ENV_FILE` sets), timing each and
    sampling `pg_locks` for the statements they run.
 4. It takes the evidence and the invariants again and compares them with the
    source's. Then it starts one frontend on the migrated ledger and checks
