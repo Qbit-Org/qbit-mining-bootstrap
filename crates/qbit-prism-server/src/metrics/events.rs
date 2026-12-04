@@ -143,6 +143,17 @@ impl Metrics {
             .unwrap_or_else(|e| e.into_inner())
             .increment(Family::BlockAckCapped, Labels::One(("path", path.as_str())));
     }
+    /// #932: one found block that ended with nothing recorded, so that
+    /// nothing will offer it, by why it stopped.
+    pub fn record_found_block_not_recorded(&self, stopped: FoundBlockStop) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .increment(
+                Family::FoundBlocksNotRecorded,
+                Labels::One(("stopped", stopped.as_str())),
+            );
+    }
     /// #529: one found block's standby flush wait, ended just before its offer.
     /// #630: a post-offer write's payout-revision race, retried in place or
     /// with its retry budget spent.
