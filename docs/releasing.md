@@ -60,6 +60,13 @@ merged 3.1.0's promotion back, so the promotion gives `main` `3.x.x`'s tree
 at `987027fe` plus the release date, the fix PRs' numbers in the notes and
 this record.
 
+3.1.2, a patch release of 3.1.1, was prepared on `3.x.x` (#943, `80110898`)
+and is tagged on the promoted `main` commit, as 3.1.1 was: its notes were
+undated at #943's squash. `3.x.x` already carried everything `main` had,
+since #875 and #918 merged `main` back after 3.1.1, so the promotion gives
+`main` `3.x.x`'s tree at `80110898` plus the release date, the version
+bump's CI and L3 results in the notes and this record.
+
 Merge the intended development cutoff into the promotion branch and retain
 fixes already made during promotion review. The repository squash-merges
 every pull request but a synchronization, and every commit on `main` needs a
@@ -538,6 +545,11 @@ For 3.1.1 this step merges the released `main` back into `3.x.x`. It brings
 only the promotion's edits: the release date and the fix PRs' numbers in the
 3.1.1 notes, and this guide's 3.1.1 record. `3.0.x` takes nothing from it, since 3.1.1 is a 3.1
 release.
+
+For 3.1.2 this step merges the released `main` back into `3.x.x`. It brings
+only the promotion's edits: the release date and the version bump's CI and
+L3 results in the 3.1.2 notes, and this guide's 3.1.2 record. `3.0.x` takes
+nothing from it.
 
 #826, the 3.1.1 synchronization, was squashed like the earlier ones, so
 `3.x.x`'s merge base with `main` stayed at `v1.1.0`. Merge commit
