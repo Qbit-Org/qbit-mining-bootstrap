@@ -7,15 +7,16 @@ generated from registry descriptors or the inventory document. The census
 compares every family name and type, requires one HELP and TYPE per family, and
 compares every sample name and complete label tuple. Duplicate samples fail.
 
-The current bound is **64 families and 679 series**, including histogram
-`_bucket`, `_sum`, `_count` and `le="+Inf"` series. Startup has **244 series**:
-first-offer, advisory-lock and refresh metadata exist, but their 434 derived
-series remain absent until observations occur, and the hashrate rollup lag declares metadata
+The current bound is **108 families and 1125 series**, including histogram
+`_bucket`, `_sum`, `_count` and `le="+Inf"` series. Startup has **329 series**:
+histogram metadata exists, but derived series remain absent until observations
+occur (476 for the first-offer, advisory-lock and refresh histograms alone),
+and the hashrate rollup lag declares metadata
 without a sample until its loop starts, which it never does while
 `PRISM_HASHRATE_ROLLUP_ENABLED=0`. The three node gauges are registered unknown
-at startup and carry no labels. All 14 rejection reasons, two ACK outcomes,
-two pool outcomes, six lock/outcome pairs, two collectors, ten task kinds, six
-connection refusal reasons, four stale-job causes and three revision-work results are covered. Bucket bounds
+at startup and carry no labels. All 15 rejection reasons, two ACK outcomes,
+two pool outcomes, six lock/outcome pairs, two collectors, ten task kinds, seven
+connection refusal reasons, five stale-job causes and three revision-work results are covered. Bucket bounds
 are independently pinned, including ACK's 15/20-second buckets and CTV chunk
 rows' one-row bucket and the landing ladder from 0.25 through 600 seconds.
 
@@ -40,6 +41,28 @@ privacy assertion is `landing_metrics::lost_offer_reply_starts_at_active_proof_a
 the `qbit_prism_landing_malloc_trim_resident_bytes` gauge (-1 at startup) and
 the `qbit_prism_landing_malloc_trim_seconds` histogram, declared at startup and
 sampled from the first trim: 2 startup series and 16 populated ones.
+#816's payout-revision listener adds two unlabeled families present from
+startup: the `qbit_prism_payout_revision_listener_up` gauge (0 at startup) and
+the `qbit_prism_payout_revision_announcements_heard_total` counter (zero at
+startup), 2 startup and 2 populated series. The announcement's payload, a
+payout revision, never enters the exposition.
+#829's share append stages add one histogram family,
+`qbit_prism_share_append_stage_seconds{stage,outcome}`, declared at startup
+without samples. Its seven closed stage/outcome pairs (`submit_checks` with
+`passed`; `admission` with `admitted`, `cancelled` or `closed`; `locked_call`
+with `replied`; `commit` with `committed` or `failed`) are reserved at startup
+and render 16 series each on the `ORDER_LOCK` hold ladder once observed: 0
+startup and 112 populated series. No share, worker, job or block identity
+enters them.
+#856's difficulty-hint writer adds one counter family,
+`qbit_prism_stratum_difficulty_hints_total{outcome}`, whose eight closed
+outcomes are present at zero from startup: 8 startup and 8 populated series.
+A hint's worker, username and difficulty never enter the exposition.
+#933 adds one closed value to an existing family,
+`qbit_prism_stratum_connection_refusals_total{reason="payout_validation_busy"}`,
+present at zero from startup: 1 startup and 1 populated series, for 329 and
+1125 in all and still 108 families. The refused session's username and payout
+address enter neither the exposition nor the WARN that reports the refusals.
 Adjacent node/rollup additions are outside this branch's census and must be
 combined explicitly when integrating another metrics change.
 

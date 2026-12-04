@@ -1,0 +1,44 @@
+name: Say which runner this job got
+description: >-
+  Print the runner this job got and whether it is one of the organization's
+  self-hosted runners (labels self-hosted, linux, x64, qbit-trusted-ci;
+  docs/prism-e2e-load-ci.md, "Runners"). Those set QBIT_RUNNER_ISOLATED=1 in
+  every step's environment but not in the `env` context, so a step's `if`
+  reads the `pool` output ('true' or 'false'). A job there sees every core of
+  its machine while other jobs run beside it, so this also caps, for the rest
+  of the job, the tools that start one worker per core at 8: Cargo's build
+  jobs, Rust's test threads, Python's os.cpu_count() and coreutils nproc. On
+  any other runner it changes nothing.
+
+outputs:
+  pool:
+    description: "'true' on the self-hosted runners, 'false' on any other runner."
+    value: ${{ steps.detect.outputs.pool }}
+
+runs:
+  using: composite
+  steps:
+    - name: Detect the self-hosted runners
+      id: detect
+      shell: bash
+      run: |
+        set -euo pipefail
+        pool=false
+        if [[ "${QBIT_RUNNER_ISOLATED:-}" == 1 ]]; then
+          pool=true
+        fi
+        printf 'pool=%s\n' "${pool}" >> "${GITHUB_OUTPUT}"
+        os="$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-unknown}")"
+        printf 'self-hosted %s: %s, uid %s, %s CPUs online\n' \
+          "${pool}" "${os}" "$(id -u)" "$(getconf _NPROCESSORS_ONLN)"
+        if [[ "${pool}" == true ]]; then
+          # nproc answers OMP_NUM_THREADS when it is set; Python 3.13 and
+          # later answer os.cpu_count() with PYTHON_CPU_COUNT.
+          {
+            printf 'CARGO_BUILD_JOBS=8\n'
+            printf 'RUST_TEST_THREADS=8\n'
+            printf 'PYTHON_CPU_COUNT=8\n'
+            printf 'OMP_NUM_THREADS=8\n'
+          } >> "${GITHUB_ENV}"
+          printf 'capped CARGO_BUILD_JOBS, RUST_TEST_THREADS, PYTHON_CPU_COUNT and OMP_NUM_THREADS at 8\n'
+        fi

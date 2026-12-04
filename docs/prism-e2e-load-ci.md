@@ -30,6 +30,90 @@ to a lane lands on `3.x.x` first and is then mirrored to `main`. The schedules
 build and test `3.x.x`. None of the lanes in `prism-load-nightly.yml` or
 `prism-load-l3.yml` is a required check.
 
+## Runners
+
+The jobs below run on the organization's self-hosted runners
+(`runs-on: [self-hosted, linux, x64, qbit-trusted-ci]`). Every other job runs
+where it always has.
+
+| Key | `ci.yml` job | Its runner when sent back |
+|---|---|---|
+| `ci-python-tests` | `python-tests` (4 shards) | `blacksmith-2vcpu-ubuntu-2404`; `ubuntu-24.04` under a pass-marker skip, either way |
+| `ci-rust-tests` | `rust-tests` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-rust-fmt` | `rust-fmt` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-rust-clippy` | `rust-clippy` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-cargo-deny` | `cargo-deny` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-dockerfile-lint` | `dockerfile-lint` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-deleted-test-map-owner-issues` | `deleted-test-map-owner-issues` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-ckpool-rejects-observability` | `ckpool-rejects-observability` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-docker-builds` | `docker-builds` | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-checks` | `checks` (the required "Lint, compile, and test") | `blacksmith-2vcpu-ubuntu-2404` |
+| `ci-prism-integration-proof` | `prism-integration-proof` | `blacksmith-2vcpu-ubuntu-2404` |
+
+| Key | Load workflow job | Its runner when sent back |
+|---|---|---|
+| `prism-load-l3-changes` | `prism-load-l3.yml`: `changes` | `blacksmith-2vcpu-ubuntu-2404` |
+| `prism-load-nightly-changes` | `prism-load-nightly.yml`: `changes` (L6's path filter) | `blacksmith-2vcpu-ubuntu-2404` |
+| `prism-load-nightly-plan` | `prism-load-nightly.yml`: `plan` | `blacksmith-2vcpu-ubuntu-2404` |
+| `prism-load-nightly-evidence-preview` | `prism-load-nightly.yml`: `evidence-preview` | `blacksmith-2vcpu-ubuntu-2404` |
+| `prism-load-nightly-stratum-fuzz` | `prism-load-nightly.yml`: `stratum-fuzz` | `blacksmith-8vcpu-ubuntu-2404` |
+
+The load workflows' scheduled runs, and a dispatch without `--ref`, read the
+workflow file on `main`, so those runs use the self-hosted runners only once
+`3.x.x` is released to `main`.
+
+A job may wait for a self-hosted runner. `checks` and
+`prism-integration-proof` start only once the jobs they need have finished,
+and each load workflow's `changes` and the nightly's `plan` decide what their
+run does, so their wait adds to a run's wall-clock time.
+
+Not moved: the pass-marker jobs (they decide whether a run skips, or record
+its result); `prism-native-postgres`, `prism-dual-writer` and the nightly's
+live and dual-writer jobs (their tests start PostgreSQL clusters with
+`initdb`, which refuses to run as root); `qbit-runtime-image` and L6 (a
+cold `qbitd` source build at `-j"$(nproc)"`); `lint-compile-compose` (its
+single-threaded PromQL check takes about twice as long there); the load
+lanes, which measure their runner class; L3's `plan` (it looks the pass
+marker up), and its `collate` and `promote`, which run only with the suite or
+for a tag and have not been run on the self-hosted runners; and every job with
+write access or a `pull_request_target` trigger.
+
+A listed job uses the self-hosted runners only for a `push`, `schedule`,
+`workflow_dispatch` or `merge_group` event, or a pull request from a branch of
+this repository; a fork's pull request and every other event use the runner
+in the table. A fork can edit that in its own pull request, so what keeps fork
+code off the self-hosted runners is the repository setting that makes a
+fork's pull request wait for approval.
+
+**Sending jobs back.** Set the variable `CI_POOL_OFF` (for this repository, or
+for the organization; a repository variable wins over an organization
+variable of the same name) to `all`, or to a comma-separated list of keys with
+no spaces. A key matches only whole; any other value changes nothing.
+
+```sh
+gh variable set CI_POOL_OFF --repo Qbit-Org/qbit-mining-bootstrap --body 'ci-rust-tests,ci-docker-builds'
+gh variable set CI_POOL_OFF --repo Qbit-Org/qbit-mining-bootstrap --body all
+gh variable delete CI_POOL_OFF --repo Qbit-Org/qbit-mining-bootstrap
+```
+
+A run reads the variable when it starts. A job already waiting for a
+self-hosted runner keeps waiting: cancel that run and run it again.
+
+**What differs there.** Each job gets a fresh Ubuntu 26.04 container with its
+own Docker daemon (Compose and Buildx included) and runs its steps as root,
+with no sudo or systemd. Its image is not GitHub's or Blacksmith's: Python
+3.14 is `python3`, coreutils are uutils, and there is no rustup, which
+`.github/actions/rust-toolchain` installs there (a pinned `rustup-init`). A
+job sees every core of its machine while other jobs run beside it, so
+`.github/actions/pool-runner` caps Cargo's build jobs, Rust's test threads,
+Python's `os.cpu_count()` and `nproc` at 8 there, and `docker-builds` uses a
+standard Buildx builder held to 8 CPUs, with no layer cache, instead of
+Blacksmith's. `stratum-fuzz` builds its targets with at most 8 Cargo jobs
+there, and keeps its corpus in GitHub's Actions cache rather than
+Blacksmith's, so its first night there starts from the checked-in seeds. It
+uses the runner actions of the `ref` it fuzzes, so a dispatch of a `ref` from
+before #928 fails there: send the job back for such a run.
+
 ## L0: existing CI
 
 **Runs:** `ci.yml` on every PR, as its merge result, and on pushes to the
@@ -279,13 +363,16 @@ run-to-run and VM-to-VM spread, and the runner class chosen for each lane.
 | Suite | Presets | Repeats | Runner | When |
 |---|---|---|---|---|
 | `l3-full` | #447's matrix as #473 ran it: 200k fe1, 400k fe1/2/4 async, 400k fe2 sync, `throughput-400k-window-2fe-async-3-blocks`, `dense-cadence-400k-window-{1,2}fe-async`, 500k fe1/2/4 | 3 (33 jobs) | 32 vCPU | the version-bump PR, `release-candidate`, a `v*` tag, dispatch |
-| `l3-reduced` | 400k at 1, 2 and 4 frontends, async; `session-point-{5000,10000}-sessions-400k-2fe-async` (#555); `mainnet-shape-{130,650,2600}-addresses` and `rental-churn-bursts-and-storms` (#521) | 1 (9 jobs) | 32 vCPU | Monday 06:13 UTC on `3.x.x`, dispatch |
+| `l3-reduced` | 400k at 1, 2 and 4 frontends, async; `session-point-{5000,10000}-sessions-400k-2fe-async` (#555); `mainnet-shape-{130,650,2600}-addresses` and `rental-churn-bursts-and-storms` (#521); `mainnet-shape-2600-addresses` report-only (#695) | 1 (9 jobs) | 32 vCPU | Monday 06:13 UTC on `3.x.x`, dispatch |
 
 The runner is the 32 vCPU class until #542 picks one per lane. The triggers:
 
 - **The version bump:** a PR into `3.x.x` or `main` that changes `VERSION`,
   from this repository, on every push. The `changes` job checks the PR's file
-  list. A trigger-level `paths` filter would also swallow the label event.
+  list. A trigger-level `paths` filter would also swallow the label event. A
+  push whose tree already passed the full suite in that PR (the maintainer's
+  signed squash) skips the build, the presets and the collation when a tag
+  would promote that passing run ([ci-same-tree-skip.md](ci-same-tree-skip.md)).
 - **`release-candidate`:** a maintainer applying the label to a PR into
   `3.x.x` or `main`, including a fork's. As with `run-load`, only the
   `labeled` event starts it.
@@ -315,11 +402,21 @@ p99 against the limit, `ORDER_LOCK` waiters, the D1 verdict). A table of each
 preset's own gates follows. The job also writes a verdict:
 
 - `complete`: every planned run reached its gate;
-- `passed`: every planned run passed it.
+- `passed`: every gated run passed it, and every report-only run held every
+  check but its capacity budgets and the commit deadline's refusals in a
+  phase short of its rate (#847).
 
-A planned run whose job left no artifact, whose report names another commit,
-or which ran a preset file other than the checked-in one is listed and fails
-the suite. It is never dropped. A failed build lists every run as never run
+Every run is gated unless its suite lists the preset in `report_only` (see
+below). `verdict.json` carries, per run, `gated`, `holds_suite` and
+`refusals_set_aside` (#847), and `gated_runs`, the count of gated runs,
+beside `planned`, `reached_gate` and `passed_gate`, which count every run. A
+plan entry without `gated` is gated, so plans and verdicts written before
+#695 read unchanged; a plan that gates no run, or gates some repeats of a
+preset and not others, is refused. A tag promotes only a verdict whose
+`gated_runs` equals `planned`. A planned run whose job left no artifact,
+whose report names another commit, or which ran a preset file other than the
+checked-in one is listed and fails the suite.
+It is never dropped. A failed build lists every run as never run
 and writes no verdict. Concurrency is per PR and label (a new push cancels
 the older push's run), per tag, and one group for the weekly run. The
 workflow is never a required check. Cost: `l3-full` is about 660 runner-minutes
@@ -359,6 +456,104 @@ on the same runner class in the same week. The cost is measured as window
 rebuild (the tip-to-last-notify p99) or payout revision (a landing to every
 session holding the new revision's work, median over landings). The trigger
 is evaluated once that point runs.
+
+**Report-only points (#695).** A suite may list some of its presets in
+`report_only`; `l3-reduced` lists one, `mainnet-shape-2600-addresses`, #521's
+20x growth shape. It runs past the share append's `ORDER_LOCK` ceiling on one
+primary: about 420 of its 1,000 shares/s mean in `steady_state`, and a
+tip-to-last-notify p99 above its 5 s budget, in every weekly run from
+2026-10-26. That is a capacity limit to record (#695, #291), not a regression,
+and gating the suite on it turned every weekly run red, so a new failure
+could not show. As a capacity-envelope point it is measured, not a verdict
+(#555 decision 5):
+
+- It still runs every week, through `prism-load-run.sh`, held to its own
+  gates. Its matrix entry carries `gated: false`, and only its "Run and gate
+  the preset" step is `continue-on-error`. A gate verdict of fail (gate exit
+  1) on a run the harness completed and reconciled (exit 0) leaves the step
+  red, a `::warning::` and a summary line saying it is not gated, and the job
+  green. Any other failure of the step (a harness exit other than 0, or a
+  gate with no verdict) fails the job through the next step, and a failed
+  checkout, install, download or upload, or a timeout, fails it as before.
+- **What it exempts:** its capacity budgets: shortfall, and every latency
+  budget the preset sets (tip-to-last-notify p99 and median, churn tip
+  delivery, new sessions' first job). #695's misses are the `warm_up` and
+  `steady_state` shortfall and the tip-to-last-notify p99. The collation
+  re-evaluates the run with those budgets opened (shortfall unbounded, a set
+  latency budget infinite) and every other budget as the preset has it,
+  except that it judges refused valid shares itself (see the #847 bullet
+  below); a budget added to the gate later is not opened until it is
+  listed, so it gates report-only runs by default.
+- **What it does not exempt:** everything else. The run must reach its gate
+  (an artifact of this build's run of this preset, from a clean tree, and a
+  gate exit of 0 or 1), and the harness must exit 0 (completed, reconciled
+  exactly). No durability finding, every gated phase ran, every tip measured
+  (a tip some session never got work on still fails), unanswered submits
+  within the preset's budget, and refused valid shares within it but for
+  the commit deadline's under overload (below). A report-only
+  run that loses or double-counts an acknowledged share, aborts, skips a
+  phase or leaves no report fails the suite like any other.
+- **Refused valid shares and unanswered submits (#847).** A report-only
+  preset must budget both: the matrix and the collation refuse one whose
+  `max_rejected_valid_shares` or `max_unanswered_submits` is null, since its
+  run would otherwise be gated on neither. The 20x shape budgets both at 0.
+  Unanswered submits were 0 in every run of it so far (#695's two dispatches
+  of 2026-10-06 and the weekly runs of 10-26, 11-02 and 11-09). Refused valid
+  shares in its gated phases (`warm_up`, `steady_state`, `reconnect`) were
+  not: 34,670 and 2 in the two 10-06 dispatches, 11,513 on 10-26, then 0 on
+  11-02 and 11-09. On 10-26 every one was the server's answer when a share's
+  commit deadline passes before COMMIT (`ledger-confirmation-failed`, `share
+  was not confirmed by the database`; the frontends logged `share commit
+  deadline passed before COMMIT was sent` for each, bar three lock
+  timeouts), which is how an append past its capacity sheds load. So the
+  collation sets aside exactly that answer, in a report-only run only, and
+  only in a phase whose shortfall exceeds the preset's budget, the evidence
+  that the phase ran past its capacity. It holds every other refused valid
+  share in a gated phase to the preset's budget: that answer in a phase that
+  kept its rate, `current chain state is unavailable` (the #716/#779 class),
+  `share outcome is not yet known`, `share was not committed because its
+  commit gate closed`, and any refusal the phase counts that its rejection
+  table does not explain. A phase that reports no shortfall, refusal count
+  or rejection table fails. The commit gate's
+  answer can also be a deadline (at a tip-change lease's hook), but it is
+  the answer to a refusal with no recorded cause too, and the 20x shape gave
+  it only twice, on 10-06, so it stays gated: a deep-overload week that
+  produces it fails the suite and is read, not hidden.
+- **What that set-aside cannot see.** The server sends the same answer for
+  any failed ledger write, and the client cannot tell a deadline's from
+  another's, so a ledger failure in a phase that is also short of its rate
+  is not gated on this point. The first 10-06 dispatch is the example: most
+  of its refusals were the payout-revision fence answered as a ledger
+  failure (#675, fixed by #698), in phases that were short of their rate. A
+  distinct server answer for the commit deadline would close this. Among
+  the gated presets in the same suite, only the three 400k points budget
+  refused valid shares (at 0, in `steady_state`); the other mainnet shapes,
+  the session points and the rental churn preset leave them unbudgeted, as
+  they did before #695. The set-aside refusals stay in the phase tables
+  and, against the preset's own budget of 0, in the gates table and the
+  run's `gate.md`. The collation's report-only line and its PASS verdict
+  say how many were set aside, and `verdict.json` carries the count per run
+  as `refusals_set_aside`. The shortfall is evidence of overload, not proof:
+  a ledger failure that holds sessions until the deadline also makes one.
+- The collation keeps it in every table, its preset cell, its runs-table
+  gate and its D1 column labelled `report-only, not gated`, its shortfall in
+  the phase tables and its failed checks in the gates table. A line above the
+  tables names it and counts its runs that reached their gate, held every
+  check but their capacity budgets, and passed their own gates. Its D1 cell
+  keeps its own text behind the label. It is never shown as a pass.
+- Run on its own (the nightly workflow's dispatch, or any selection other
+  than a suite), it carries no `gated` and its gates fail the run as before.
+- Every other preset in both suites gates. A suite must keep at least one
+  gated preset, and `report_only` may name only the suite's own presets,
+  never a soak preset (whose own gates the collation cannot repeat), a D1
+  cell, or a preset with no budget for refused valid shares or unanswered
+  submits. `l3-full`, the suite a tag runs or promotes, takes no
+  `report_only`.
+
+The `continue-on-error` is the workflow's, so the weekly run, which reads
+`main`'s copy of the file, applies it only once the change reaches `main`.
+Until then the `collate` job passes on a weekly run whose 20x job fails its
+budgets, but the run's overall conclusion stays failed.
 
 ## L4: real-node scenarios
 
@@ -544,7 +739,9 @@ gh workflow run prism-load-l3.yml -f ref=v3.0.0-rc.1 -f tag_dry_run=true
 ```
 
 To run `l3-full` on a PR, apply `release-candidate`. A PR that changes
-`VERSION` runs it on every push.
+`VERSION` runs it on every push, except a push whose tree already passed it in
+that PR ([ci-same-tree-skip.md](ci-same-tree-skip.md)). To run it anyway,
+apply `run-full-ci`, then push or re-run all jobs.
 
 ## Reading a job summary and `gate.md`
 
@@ -612,7 +809,7 @@ cargo build --locked --release -p qbit-prism-server -p qbit-prism-load
 # Only a real-node preset (--node qbitd) needs this. It exports nothing when
 # run like this, so set QBITD_BIN yourself.
 bash .github/scripts/install-prism-qbit.sh "$HOME/prism-qbit"
-export QBITD_BIN="$HOME/prism-qbit/qbit-1.0.0/bin/qbitd"   # the path it prints
+export QBITD_BIN="$HOME/prism-qbit/qbit-1.0.1/bin/qbitd"   # the path it prints
 PG_BIN_DIR=/usr/lib/postgresql/16/bin RUNNER_LABEL=local \
   .github/scripts/prism-load-run.sh short-plan-fake-node load-out
 ```

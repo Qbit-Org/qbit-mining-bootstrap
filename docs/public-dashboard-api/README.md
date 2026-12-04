@@ -88,18 +88,39 @@ series with `view=both` should size `PRISM_PUBLIC_CACHE_MAX_RESPONSE_BYTES`
 accordingly or the origin cache will deliberately skip oversized responses.
 
 The public read service also keeps a small in-process origin cache keyed by
-normalized path and query string, and coalesces concurrent misses for the same
-key. The `stale-while-revalidate` window applies in-process too, not only at
-CDNs: an entry that has expired inside the window is served immediately with
-its honest `Age` while a single background refresh recomputes it. Concurrent
-stale hits share that one refresh, and a failed refresh keeps the stale entry
-servable until the window ends. The in-process window is clamped so a
-stale-served `Age` never exceeds the route's staleness budget (below); past
-the window the next request blocks and recomputes as before. Error responses
-use `Cache-Control: no-store` and are not cached by that origin cache.
+normalized path and the query parameters that route reads, and coalesces
+concurrent misses for the same key. The `stale-while-revalidate` window
+applies in-process too, not only at CDNs: an entry that has expired inside the
+window is served immediately with its honest `Age` while a single background
+refresh recomputes it. Concurrent stale hits share that one refresh, and a
+failed refresh keeps the stale entry servable until the window ends. The
+in-process window is clamped so a stale-served `Age` never exceeds the
+route's staleness budget (below); past the window the next request blocks
+and recomputes as before. Error responses use `Cache-Control: no-store` and
+are not cached by that origin cache.
 Miner pages calculate reward-window aggregates directly in PostgreSQL and
 share the same response cache as the other public routes. The former Python
 `PRISM_PUBLIC_REWARD_WINDOW_CACHE_SECONDS` <!-- retired-setting: PRISM_PUBLIC_REWARD_WINDOW_CACHE_SECONDS --> inner-cache setting is obsolete.
+
+Each route reads only the parameters listed here, and only the first
+non-empty value of each:
+
+| Route | Parameters |
+| --- | --- |
+| `/public/v1/blocks` | `page`, `limit`, `chain_state` |
+| `/public/v1/leaderboard` | `page`, `limit`, `window`, `search`, `recipient_id` |
+| `/public/v1/hashrate-series` | `range`, `bucket`, `subject`, `view` |
+| `/public/v1/block-markers` | `range`, `bucket` |
+| `/public/v1/fanouts/pending` | `page`, `limit` |
+| `/public/v1/miners/{recipient_id}/earnings` and `/payouts` | `page`, `limit` |
+| `/public/v1/miners/{recipient_id}/workers` | `page`, `limit`, `search`, `hide_inactive` |
+| every other route | none |
+
+Any other parameter is ignored, as it always was: it changes neither the
+answer nor the status, and it no longer gets an origin cache entry of its
+own, so `?_=<timestamp>` cache-busting and tracking parameters share the
+route's entry. A CDN keys on the whole query string unless it is configured
+not to, so there such requests still miss and reach the origin.
 
 Every origin computation that takes a ledger read slot — the immutable
 artifact route included, on a cold request — runs under one per-request
@@ -133,6 +154,35 @@ worse than an honest one.
   content-addressed and immutable, so a body that hashes to the requested
   sha256 is correct at any age and this route never refuses for staleness.
 - `Age` — the observed age of the response actually served, as before.
+
+One input can be older than `Age` says. The pool summary, the reward
+leaderboard (`/public/v1/leaderboard?window=reward`) and the miner pages
+(`/public/v1/miners/{recipient_id}`) share one in-process answer from the node
+(#858). It is remembered for the shortest cache TTL and staleness budget among
+those three routes: 5 s by default, never more than 15 s, and not at all when
+the public cache is off or any of their TTLs is 0. That lifetime counts from
+when its node calls started, so a response built on a remembered answer
+carries chain state read up to that lifetime before the response asked for
+it, and a response that waited for a set of node calls already running
+carries chain state read when that set started. That comes on top of the
+response's `Age` and, as before, of the time the response took to build. It
+covers:
+
+- the pool summary's `network` object: `name`, `height`, `tip_hash`, `bits`,
+  `network_difficulty`, `initial_block_download` and `peers`, and
+  `network.hashrate_ths`, which the node answers by a call of its own,
+  remembered the same way but only when it answered with a usable value;
+- what that `network_difficulty` sizes or prices: the pool summary's
+  `pool.reward_window` and `pool.expected_time_to_block_seconds`, the reward
+  leaderboard's window and rows, and a miner page's `estimated_next_block`
+  and `reward_window_percent`.
+
+So by default a pool-summary response served at `Age` 60 (its 30 s TTL plus
+30 s of stale-while-revalidate) and built on a remembered answer can carry a
+`network.height` read up to 65 s before it is served, plus that build time.
+One that waited for a running set instead carries, in place of those 5 s,
+however long that set had been running when it joined: under 20 s, since the
+node client allows each call 10 s and the set makes two in a row.
 
 When a cached response exceeds the budget, a healthy service discards it and
 recomputes before answering. During a database outage it returns **503** with
@@ -315,7 +365,8 @@ Like the reorg counters, this is an additive field on
 non-fatal: if the node cannot answer, the response carries
 `"hashrate_ths": null` and never turns the failure into a 503. Pool-summary
 still returns 503 only when no valid compact bits are available, exactly as
-before.
+before. A usable answer is remembered with the node answer described under
+Staleness; a failed one is not, so the next pool-summary miss asks again.
 
 ## Block Markers
 

@@ -1175,35 +1175,49 @@ impl Ledger {
         Ok(())
     }
 
-    /// Return the reservation this live claim holds to `pending` after its
-    /// one `submitblock` call provably never ran on the node: the connection
-    /// the request would have been written to was never established
-    /// (`rpc::RpcNotSentError`, #522), or the node answered it from its
-    /// warmup (`RPC_IN_WARMUP`, #526). The reservation and every
-    /// offer column are cleared, because no offer was made, and `pending` is
-    /// again what it always means: never offered. The attempt is recorded in
-    /// `last_error` under [`OFFER_NOT_SENT_REASON_PREFIX`], the claim is
-    /// released, and the row backs off `min(60, attempt_count)` seconds like
-    /// any pending retry. The next claim runs the pre-offer phase again: an
-    /// ordinary candidate whose parent was superseded meanwhile is abandoned
-    /// there and never offered, and a leased candidate is offered without
-    /// that screen, as every leased candidate is (#350).
+    /// Return the reservation this live claim holds to `pending` when its
+    /// one `submitblock` call provably never ran on the node. The offering
+    /// attempt writes it when the node's answer proves that: no byte of the
+    /// request left the frontend (`rpc::RpcNotSentError`), because the
+    /// connection it would have been written to was never established (#522)
+    /// or the HTTP client handed it back unwritten (#816); the node answered
+    /// it from its warmup (`RPC_IN_WARMUP`, #526); or the node refused it
+    /// with one of its two pre-dispatch HTTP 503 replies
+    /// (`rpc::RpcNotDispatchedError`, 3.1.2). Since 3.1.2 the attempt's owner
+    /// writes it too (`coordinator::claim_release`), retrying it until the
+    /// database answers or the claim's lease ends, when the attempt failed
+    /// or was dropped holding a reservation it had not sent: after the
+    /// reservation committed and before the request could leave, or when
+    /// the attempt's own write of this return failed. The reservation and
+    /// every offer column are cleared, because no offer was made, and
+    /// `pending` is again what it always means: never offered. The attempt
+    /// is recorded in `last_error` under [`OFFER_NOT_SENT_REASON_PREFIX`],
+    /// the claim is released, and the row backs off `min(60, attempt_count)`
+    /// seconds like any pending retry. The next claim runs the pre-offer
+    /// phase again: an ordinary candidate whose parent was superseded
+    /// meanwhile is abandoned there and never offered, and a leased candidate
+    /// is offered without that screen, as every leased candidate is (#350).
     ///
     /// One transaction, fenced on the live token and on a reservation that
-    /// recorded no call. Nothing else returns a reservation but
-    /// [`Ledger::release_unmade_offer`], whose call was never made: a crash
-    /// or a lost claim between that answer and this commit leaves
-    /// `offer_reserved`, which recovery treats as delivery unknown and never
-    /// offers again, because nothing durable proves that the call was not
-    /// made.
+    /// recorded no call. Only this and [`Ledger::release_unmade_offer`]
+    /// return a reservation. A crash, an aborted or panicked submit-loop
+    /// task, a lost claim, or an owner whose return never got through before
+    /// the lease ended (logged as an `ALERT`) leaves `offer_reserved`, which
+    /// recovery treats as delivery unknown and never offers again, because
+    /// nothing durable proves that the call was not made.
     pub async fn release_unsent_offer(&self, claim: &CandidateClaim, reason: &str) -> Result<()> {
         self.release_unsent(claim, reason, true).await
     }
 
-    /// 3.1 dual writer: [`Ledger::release_unsent_offer`] for an offer this
-    /// frontend did not make, because the carry gate moved after its
-    /// reservation. The row is due again at once, not after a backoff:
-    /// nothing transient held it back, and a found block cannot wait.
+    /// [`Ledger::release_unsent_offer`] with the row due again at once, not
+    /// after a backoff. A 3.1 dual-writer attempt writes it for an offer it
+    /// did not make because the carry gate moved after its reservation:
+    /// nothing transient held it back, and a found block cannot wait. The
+    /// attempt's owner (`coordinator::claim_release`) writes it when such a
+    /// return failed, and for every return it makes while the frontend is
+    /// shutting down (the hand-back, and the releases once the submit loop is
+    /// stopping), so the row is claimable at once, as the ordinary shutdown
+    /// release keeps it.
     pub async fn release_unmade_offer(&self, claim: &CandidateClaim, reason: &str) -> Result<()> {
         self.release_unsent(claim, reason, false).await
     }

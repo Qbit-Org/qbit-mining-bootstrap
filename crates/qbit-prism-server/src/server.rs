@@ -204,6 +204,9 @@ pub async fn run(config: Config) -> Result<()> {
     // rather than accept shares until the lead runs out.
     let config = &coordinator.config;
     let (shutdown, shutdown_rx) = watch::channel(false);
+    // A found block's append run again after a failure before COMMIT starts
+    // no new attempt once the shutdown is signalled (`FoundBlockRetry`).
+    let _ = coordinator.shutdown_signal.set(shutdown_rx.clone());
     api_config.rpc_url = config.rpc_url.clone();
     api_config.rpc_user = config.rpc_user.clone();
     api_config.rpc_password = config.rpc_password.clone();
@@ -215,7 +218,8 @@ pub async fn run(config: Config) -> Result<()> {
         coordinator.ledger.pool.clone(),
         api_config,
         registry.clone(),
-    );
+    )
+    .with_shutdown(shutdown_rx.clone());
     let metrics = api_state.metrics();
     let runtime = metrics.runtime();
     // 3.1: admission is decided only where something reads it, so a single

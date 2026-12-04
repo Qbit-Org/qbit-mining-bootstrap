@@ -161,7 +161,7 @@ normally. **Cancellation is a separate qualification concern below.**
 | `synchronous_commit` | ACK guarantee with `synchronous_standby_names='FIRST 1 (prism_standby_1)'` | Standby down | Current PRISM writer session |
 | --- | --- | --- | --- |
 | `off` | No local WAL-flush guarantee; acknowledged shares can disappear after a primary crash. | Does not wait. | Replaced with `on`. |
-| `local` | Local WAL is durable; no replica durability guarantee. | Does not wait. | Replaced with `on`. |
+| `local` | Local WAL is durable; no replica durability guarantee. | Does not wait. | Replaced with `on`. A difficulty-hint transaction alone sets it for itself (#872, below). |
 | `remote_write` | Local WAL durable, standby OS has written WAL; standby OS/power failure can lose it. | Waits for the named standby. | Replaced with `on`. |
 | `on` | WAL flushed on primary and named standby; survives primary loss if the standby's storage survives. | Waits for the named standby. | Preserved. |
 | `remote_apply` | As `on`, plus the commit is replayed and visible to standby queries. | Waits for standby replay. | Preserved if set when the connection opens. |
@@ -177,6 +177,25 @@ sets `on`, and refuses `fsync=off` / `full_page_writes=off`. A role default of
 pool, so it observes the session value actually used, not just a server default.
 For `remote_apply`, set the writer role/database default before reconnecting all
 writer pools; existing connections do not retroactively receive a role default.
+
+**One exception: difficulty hints (#872).** The Stratum listener's
+vardiff resume-hint writes run in a transaction of their own that sets
+`SET LOCAL synchronous_commit = local`, so a hint's COMMIT waits for the local
+WAL flush only, never for a standby: a statement timeout cannot end that wait
+(#529, below), and the hint writer gives a hint 500 ms. The local flush itself is
+still bounded by no server-side timer; the writer's bound is its outer limit,
+and a bound that passes during COMMIT leaves the hint's outcome unknown (it
+counts `timed_out`). The setting is transaction-local
+and only lowers the session's `on` or `remote_apply`. The transaction writes
+one row of `qbit_worker_difficulty` and nothing else (its other statements
+read); no share, credit, payout, candidate, fanout or session reservation is
+ever committed this way, and the ACK guarantees above are unchanged for all of
+them. What a failover can lose is the last hint rows a synchronous standby had
+not confirmed, which only moves a reconnecting miner's resume difficulty (it
+starts from an older hint, or from the listener's startup difficulty). With
+the approved asynchronous standby (`synchronous_standby_names=''`) `local`
+waits exactly as `on` does, so this changes nothing in the reference
+deployment.
 
 ### Selected policy and optional synchronous qualification
 
@@ -359,7 +378,9 @@ explicit cancel (for example an operator watchdog that cancels backends whose
 `wait_event` is `SyncRep` past a limit) or by returning to async. For the same
 reason, `SET LOCAL synchronous_commit` for found blocks alone is not a safe
 alternative to the bounded wait above: it also needs a non-empty
-`synchronous_standby_names`, which changes D3.
+`synchronous_standby_names`, which changes D3. The difficulty-hint exception
+(#872, under D3) goes the other way: it lowers a hint's level to `local`,
+so a hint never enters this wait, and raises nothing.
 
 **Remaining limits:** a block-only ACK can follow a locally visible credit whose
 sync-rep wait was cancelled; its poll does not observe the crediting transaction's
@@ -488,14 +509,33 @@ primary/failover pair; the pair alone does not supply a partition-safe election.
    and confirm `pg_is_in_recovery() = false`. A timeout needs inspection, not a
    second competing promotion. Apply the approved no-standby ACK policy.
 5. Move `prism-writer.internal`/the managed writer endpoint to this sole primary.
-   Flush or drain existing database proxy connections and reconnect both PRISM
-   pools as needed; DNS changes do not retarget established sockets. Verify both
-   frontends use the same writer, matching keys/fingerprint and preserved share
-   history, then resume admission under the approved policy. A found block that
-   was mid-landing on a surviving frontend lands within seconds of the move:
-   that frontend retries its failed claim release until the new primary
-   answers (#529). A claim held by a frontend lost with the old primary waits
-   for its 120 s candidate lease.
+   Flush or drain existing database proxy connections; DNS changes do not
+   retarget established sockets. **Then restart both frontends,** unless the
+   move resets every connection the frontends had established to the old
+   primary (a proxy that closes its client connections, or an address move
+   that answers them with a reset). Restart them with the Compose files, env
+   files and project name the stack was deployed with, for the bundled HA
+   overlay above
+   `docker compose -f compose.yaml -f compose.prism-ha.yaml --profile prism restart --timeout 45 prism-coordinator prism-coordinator-2`,
+   and check that both containers restarted. This is a precaution for an
+   unclean loss whose fence leaves those connections silent, such as a
+   power-off or a rule that drops their packets without a reset. A frontend's
+   ledger connections set no TCP keepalive or user timeout, so one with a
+   request in flight then waits for the kernel's retransmissions to give up:
+   with Linux's default `net.ipv4.tcp_retries2` of 15, at least about
+   15 minutes (924.6 s, which the kernel documents as a lower bound). Until
+   then it holds its pool slot, and a share append its append slot, so shares
+   can be refused `ledger-confirmation-failed` and other ledger calls can fail
+   their 15 s pool acquire although the new primary serves. A frontend in that
+   state keeps running, so no restart policy restarts it; a restart closes the
+   old sockets. Verify both frontends use the same writer, matching
+   keys/fingerprint and preserved share history, then resume admission under
+   the approved policy. A found block that was mid-landing on a surviving
+   frontend lands once that frontend reaches the new primary: it retries its
+   failed claim release until the new primary answers (#529), within seconds
+   of a move that reset its connections. A claim held by a frontend lost with
+   the old primary, or by one restarted before it could release its claim,
+   waits for its 120 s candidate lease.
 6. **Reconcile found blocks offered without a standby copy.** Collect every
    `block offer standby wait unconfirmed` hash that either frontend logged
    before the primary was lost, at least back to the last time the standby was

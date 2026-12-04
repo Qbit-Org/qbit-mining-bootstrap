@@ -39,7 +39,12 @@ rebuilt from the ledger at read time.
 4. a landed block's audit still depends on it: an audit row whose share
    snapshot intersects the partition and that has no stored
    `canonical_audit_bytes` (see the next point);
-5. an unfinished block candidate or deferred share references it.
+5. an unfinished block candidate references it, or it holds a deferred
+   share that can still be credited again: one whose candidate is
+   unfinished, or whose block is not both `confirmed` and `mature` on this
+   node, or it holds the solving share of a pool block whose solver is not
+   stored on the block row, which `share-archive seal` stores (see
+   [Deferred shares and the fifth rule](#deferred-shares-and-the-fifth-rule)).
 
 Everything above is a property of a whole partition, checked by
 `share-archive plan`, and a partition leaves only when all five clear.
@@ -244,7 +249,8 @@ No revert script ships; recovery is the isolated-restore reconciliation of
 | `rollups.sql` batch | `share_seq > watermark` | pruned |
 | `dashboard_hashrate_rollups.sql` tail | `share_seq > watermark` | pruned; the boundary pass keeps its documented full index-only scan (a query change, not this one) |
 | replay comparison in `append_in`, block-only reconciliation probes, `share_accepted_at_ms` | `share_id = $1` | consult `qbit_prism_share_hashes` first, or carry `share_seq >= qbit_prism_share_probe_floor()`: at most three leaves |
-| `dashboard_leaderboard.sql`, `dashboard_pool_snapshot.sql`, `dashboard_miner_share_summary.sql`, `dashboard_miner_worker_rows.sql`, `dashboard_hashrate_series.sql` (raw fallback) | `accepted_at` range, 3 h to 24 h | one `accepted_recent_idx` / `miner_history_idx` descent per attached leaf, empty for every leaf outside the range: O(attached partitions) buffer reads per request, a few hundred at most with retention in place; shown not to need the key |
+| `dashboard_leaderboard.sql`, `dashboard_miner_share_summary.sql`, `dashboard_miner_worker_rows.sql`, `dashboard_hashrate_series.sql` (raw fallback), `dashboard_pool_hashrate.sql` (the pool summary's sums without the rollup schema, #857) | `accepted_at` range, 3 h to 24 h | one `accepted_recent_idx` / `miner_history_idx` descent per attached leaf, empty for every leaf outside the range: O(attached partitions) buffer reads per request, a few hundred at most with retention in place; shown not to need the key |
+| `dashboard_pool_hashrate_rollups.sql`, the pool summary's 1-, 3- and 24-hour sums and 3-hour participants since #857 (`dashboard_pool_snapshot.sql` no longer reads an `accepted_at` range) | 5-minute rollups for whole buckets; `accepted_at` range over the windows' partial buckets, at or below the watermark; `share_seq > watermark` for the tail; the newest share at or below the watermark, for readiness; the 24-hour `accepted_at` range instead while there is no watermark or that share is older than 24 hours | the partial buckets and the 24-hour fallback as the `accepted_at`-range readers above; the tail pruned; the readiness read an ordered append, pruned above the watermark, that stops at its first row. A detach changes the sums in one case: `--retention-days 0`, on a network whose payout window is under a day of shares (signet, regtest), can detach shares younger than 24 hours, and the sums and participants keep counting them through the rollups for whole buckets, as the hashrate charts do, where 3.1.1's raw scan stopped; the partial buckets, read raw, drop them. Until the sweep moves the watermark past the detached partition's newest share, the readiness check (the share at or below the watermark must be inside the 24 hours) can find no attached share there, and the query reads the raw 24 hours instead, which drops them too: the sums can stop counting those shares and count them again after the next sweep. With any retention of a day or more, a detached partition holds no share younger than 24 hours |
 | block solver lookups in blocks, leaderboard, reward leaderboard, pool snapshot | `lower(right(share_id, 64)) = block_hash` | no longer read the ledger: `qbit_pool_blocks.solver_*`, written at landing and backfilled by 016 |
 | `latest_evidence` lifetime counts | none | served from the permanent rollup tables plus the raw tail above the watermark |
 | `tools.rs` latest miner | ordered walk | newest leaf |
@@ -257,7 +263,7 @@ The design spike's nine Python consumers reconcile to these native ones:
 - **Block solver attribution** (four dashboard queries): moved onto
   `qbit_pool_blocks` by 016 and written at landing. Unaffected by detach.
 - **`accepted_share_count` and `distinct_miner_count`** in
-  `/audit/latest-evidence`: read from `qbit_hashrate_rollup_pool` and
+  `/audit/latest`: read from `qbit_hashrate_rollup_pool` and
   `qbit_hashrate_rollup_miner` at the daily grain plus the raw tail, which
   the rollup sweep folds before any partition can leave (rule 3 above).
   Unaffected by detach.
@@ -313,6 +319,148 @@ that fails a condition is brought back first; the refusal prints the
 reads the parent too and cannot fold rows it does not see, so a partition
 whose rows are not yet folded must never be detached by hand: the watermark
 passes them while they are hidden and nothing can show it afterwards.
+
+## Deferred shares and the fifth rule
+
+A found block's solving share is sometimes *deferred* (below-target
+credit, and the capture of #657): it is written to
+`qbit_prism_deferred_shares` with the candidate and enters the ledger only
+when the block confirms. 3.1.2 settles what that row pins, and until when.
+
+**What holds today.** A deferred share is credited by every confirmation
+of its block: the finish of its candidate as submitted
+(`finish_candidate_counted_at_revision` in `ledger/blocks.rs`), which the
+post-offer settlement, its reconciliation retries and `candidates recover`
+run; and the reorg reconciler (`reconcile_blocks_in`) whenever the block
+returns to `confirmed`, which a frontend's chain refresh, `self-check` and
+`fatal-state clear` all run. A repeat credit is the exact replay of the
+first only while the share's row is online, where the append finds and
+compares it. Once that row has left the online ledger, the append refuses
+the share (`duplicate-share: header already credited globally, and its
+share is archived`, in `ledger/window.rs`) and the confirmation's
+transaction fails. It fails the same way on every retry, on 3.1.1 as on
+3.1.2: a finish of the candidate leaves the row in reconciliation for
+good, with an `ALERT` per attempt, and a reconciler pass that confirms the
+block again fails every time. Nothing is credited twice, but nothing
+settles either. The only `INSERT` is the candidate's, and the only
+`DELETE` is a node's re-personalisation, which clears the table with the
+other local tables; nothing else removes a row. The table is local to each
+node and never copied by peer sync.
+
+**Why a mature block's deferred share cannot be credited again.** The
+reconciler credits only a block that is active and not `confirmed`, and a
+mature block is `confirmed` for good: every statement that changes a
+block's chain state, the 2.x SQL functions included, requires
+`maturity_state = 'immature'`, and a mature block that leaves the active
+chain sets the fatal state instead of being deactivated. That leaves the
+finish, which needs a live claim on an unfinished outbox row (`pending`,
+`offer_reserved`, `offered` or `reconciliation`), whatever the block's
+maturity: a candidate kept for reconciliation while the reconciler
+confirmed its block and the block matured is finished, and credited again,
+on its next retry. A terminal row (`submitted`, `abandoned`, `orphaned`)
+never reopens: every statement that writes an unfinished state requires an
+unfinished row (`reserve_offer` and `adopt_active_candidate` from
+`pending`, `record_offer` and both returns of an unsent reservation from
+`offer_reserved`, `reconcile_candidate` from an offer state, and migration
+011's quarantine from `pending`). No operator command or documented
+statement moves a terminal row back: `candidates abandon` abandons only a
+`pending` row, `candidates recover` claims only unfinished rows, and the
+documented outbox statements reset a schedule or a claim, never a state.
+
+**The rule.** A deferred share whose `share_id` the partition holds stops
+pinning it only when its block is `confirmed` and `mature` on this node
+**and** its candidate is terminal. The first half closes the reconciler,
+the second the finish: the stuck finish above is the reason for it, and
+the outbox half of the condition does not cover it, because a candidate
+with a deferred share names no `share_id` and its share is credited after
+its window, often in a later partition. Every other combination keeps the
+partition, and the refusal names the blocks, five and then a count, by
+case: the candidate is unfinished; the block is not yet mature; the block
+is immature and off the active chain; the block has no pool-block row on
+this node, or a state the rule does not recognise (both `unknown`, never
+`clear`). The operations guide quotes each refusal. Both facts that
+release a share only move one way, so a `plan` that found a partition
+clear of deferred shares stays right until `detach` runs its DDL, and
+`detach` evaluates every condition again under the lifecycle lock before
+it. On a dual writer each node judges its partitions by its own deferred
+shares, outbox rows and chain view: the peer's credited share and its
+pool-block row reach the node by sync, its deferred row never does. A
+3.1.1 binary on a database where 3.1.2 retired such a partition credits
+nothing there (the same two paths, the same guards), and its own `plan`
+keeps refusing every partition that holds any deferred share, as before.
+
+**A block's solver is stored before its partition leaves.** Migration
+016's landing trigger stores a block's solver (`solver_*` on
+`qbit_pool_blocks`) from the latest accepted share whose ID ends in the
+block's hash, and the dashboards fall back to that same lookup in the
+attached ledger while the columns are NULL. A block lands with them NULL
+whenever no such share is online at its landing, and nothing writes them
+later: a deferred share is credited at confirmation, after the landing;
+a bootstrap-window or block-only block's proof is no credited share; a
+2.x block whose share 016's batch found nowhere; and, on a dual writer, a
+peer's block that arrived before this node held its solving share (the
+sync carries the peer's columns as the peer had them and never updates
+the row, so each node stores its own). Only blocks whose solving share
+does enter the ledger, the deferred ones here or on the peer, have it in
+a partition; the others pin nothing and show no solver, as before.
+While a deferred share pinned its partition for good the fallback always
+found it; with that pin released, the blocks page and both leaderboards
+would have lost the solver with the partition. So the fifth condition
+also names every pool block whose solver is NULL and whose solving share
+the partition holds, by the dashboards' own suffix lookup, and refuses
+the partition until it is stored. `share-archive seal` stores it first,
+with migration 016's own attribution statement, at most 128 blocks per
+statement, idempotent on `solver_share_id IS NULL`. Seal is the step for it: it is the step that
+stores what must outlive the partition's rows (the audit bytes), it runs
+while those rows are online, it is idempotent and safe to repeat, and it
+keeps `plan` an exact prediction of `detach`, which writes nothing but
+the DDL and the catalog. Beside a serving frontend each batch is one
+short `REPEATABLE READ` transaction that first locks its rows
+(`FOR NO KEY UPDATE`) in the reorg reconciler's own order, `block_height`
+then `block_hash`, and then updates exactly those rows in the same
+snapshot, so it cannot deadlock with a reconciler pass; a row changed
+after the snapshot (a concurrent seal, a confirmation) fails the batch,
+which runs again in a new one. Only a writer of one of those rows (the
+reconciler's or a settlement's `FOR UPDATE` read, a confirmation, a
+deactivation) waits for it.
+
+**Open follow-ups.**
+
+- *Storing the solver when the deferred share is credited.*
+  `credit_deferred_share` could write the block's `solver_*` columns in
+  the same transaction as the append, so they never stay NULL and the
+  seal's attribution has nothing left to do. It is not in 3.1.2 because
+  it changes the confirmation's transaction, the landing and credit code
+  that the release has already run in production, and the seal covers
+  every block before its partition can leave.
+- *A peer's block row that arrives after its solving share's partition
+  left* (dual writer, not new here). The sync's shares and blocks streams
+  have separate cursors, so a node can hold the peer's credited deferred
+  share before the peer's block row, whose columns are NULL. The solver
+  check starts from this node's own block rows and does not see it, the
+  partition can leave, and the row that arrives later finds no share and
+  keeps NULL columns. It needs a retention gate on the blocks stream's
+  cursor, as the safe peer mark gates the shares stream.
+- *A credited share whose block is inactive for good.* It stays pinned:
+  nothing on this node proves that the block will never return. The
+  recommended rule: release it once the active chain has buried the
+  block's height by the maturity depth (1000 blocks) under another block,
+  the depth beyond which the pool already treats a reorganisation as an
+  operator incident (a mature block it disconnects sets the fatal state).
+  That needs the reconciler to record the tip height at which it last
+  observed the block inactive, and the credit-path change below, so that a
+  deeper reorganisation stops in the fatal state rather than in a
+  reconciler that fails every pass.
+- *The credit path.* Whether a repeat credit whose earlier row is archived
+  should be a no-op. The share's identity is fixed (the deferred row's
+  digest, and its header mapped to the same `share_id` in
+  `qbit_prism_share_hashes`), so `credit_deferred_share` could recognise it
+  as already credited without the row, while the general append keeps
+  refusing an archived duplicate. Until then the rule above keeps every
+  share a confirmation can still reach online.
+- *Retiring deferred-share rows.* Rows of mature blocks with settled
+  candidates are inert and small (about one per 1,100 found blocks on a
+  production dual-writer pair), so they are kept; no runbook deletes them.
 
 ## Archive format v1
 
