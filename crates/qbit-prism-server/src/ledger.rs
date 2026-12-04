@@ -39,8 +39,9 @@ pub use candidates::{
     coinbase_witness_reserved_value, header_bits_hex, Candidate, CandidateClaim, CandidateCtv,
     CandidateState, ClaimLifecycle, ClaimParts, LandedAudit, OfferOutcome, OfferRecord,
     RecoveryClaim, RecoveryReader, RecoveryRow, RecoveryTakeover, SignerKeys,
-    ADOPTED_OFFER_REPLY_PREFIX, LANDING_FAILED_REASON_PREFIX, OFFER_NOT_SENT_REASON_PREFIX,
-    ORPHANED_STATE, SIDE_CHAIN_REPLIES,
+    ADOPTED_OFFER_REPLY_PREFIX, LANDING_FAILED_REASON_PREFIX, LEFT_ACTIVE_CHAIN_REASON_PREFIX,
+    NOT_ACTIVE_AFTER_OFFER_REASON_PREFIX, OFFER_NOT_SENT_REASON_PREFIX, ORPHANED_STATE,
+    SIDE_CHAIN_REPLIES,
 };
 use candidates::{prepare_candidate_observed, prepare_fenced_candidate};
 pub use claim_observer::UNRECORDED_LEASE;
