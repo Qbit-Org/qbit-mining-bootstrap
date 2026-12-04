@@ -3269,10 +3269,12 @@ again, inside the task that ran it, under these rules:
 - **Only a failure proven to precede `COMMIT`.** For a share-pass append,
   its commit gate is still open: the pre-commit hook never let `COMMIT` be
   sent, and the transaction rolled back. For a block-only proof, the
-  duplicate probe failed (it writes nothing), or the enqueue failed without
-  a database connection, or with a severity-ERROR reply. An outcome that may
-  have committed (a gate at `Committing`, a lost `COMMIT` reply, a dropped
-  connection during the enqueue) keeps its existing answer and is followed,
+  duplicate probe failed (it writes nothing), or the enqueue failed while a
+  gate of its own, one per attempt, was still open (#932: whatever the
+  error, a connection terminated while the enqueue waited on `ORDER_LOCK`
+  included), or with a severity-ERROR reply. An outcome that may have
+  committed (a gate at `Committing`, a lost `COMMIT` reply, a dropped
+  connection during the `COMMIT`) keeps its existing answer and is followed,
   never run again.
 - **Only a passing database condition**: a pool timeout, a failed
   connection or TLS session, or SQLSTATE class 08 (but 08P01) or 53 (but
@@ -3284,11 +3286,21 @@ again, inside the task that ran it, under these rules:
   configuration fingerprint that is not this frontend's, a halted cluster, a
   live legacy writer, a duplicate or conflicting share or candidate, a
   candidate that fails its own checks. Neither is any other error: a closed
-  pool, a read-only database, a protocol error, or a cancelled statement
+  pool, a read-only database, or a protocol error. A cancelled statement
   (57014, which an operator's `pg_cancel_backend` and an expired
-  `statement_timeout` both send). `pg_terminate_backend` sends 57P01, as a
-  server shutting down does, so terminating a found block's append does not
-  end it: it runs again while its parent is the tip.
+  `statement_timeout` both send) is passing only when the attempt had run all
+  but a tenth of the ledger sessions' `statement_timeout` (#932): a storage
+  stall that outlasts the timeout is run again, as a lock wait past
+  `lock_timeout` is, while an operator's cancel sooner than that still ends
+  the append. A cancel after a long wait for a connection or a lock is taken
+  for the timeout too. With `PRISM_DATABASE_LOCK_TIMEOUT_MS` at or above
+  `PRISM_DATABASE_STATEMENT_TIMEOUT_MS`, a wait for `ORDER_LOCK` ends in
+  57014 and is run again by the same rule. Each attempt that runs out the
+  timeout under `ORDER_LOCK` holds that lock for the whole timeout, so a
+  block whose own statements stall can hold up other appends for several
+  timeouts inside the 60 s window. `pg_terminate_backend` sends
+  57P01, as a server shutting down does, so terminating a found block's
+  append does not end it: it runs again while its parent is the tip.
 - **Bounded.** Pauses of 0.25, 0.5, 1, 2, then 4 s between attempts; at most
   16 attempts; no pause that would end later than 60 s (one block interval)
   after the share's submit checks admitted it, enough for a lock stall, a
@@ -3305,7 +3317,14 @@ again, inside the task that ran it, under these rules:
   once the ledger pool has closed (its last step), or
   once the own log is lost (a `FrontendStop`) or behind; the shutdown signal
   and the pool's close also wake a pause at once. An attempt already running
-  finishes under its own timeouts, and its result stands.
+  finishes under its own timeouts, and its result stands, but a lost own log
+  is read again right before its `COMMIT` (#884): a share append, a found
+  block's or a plain one, and a block-only enqueue that were already past
+  their entry check when the frontend stopped roll back instead of
+  committing an own row into the database the stop declared untrustworthy.
+  The check is a read an instant before `COMMIT`, not a fence: an append
+  whose `COMMIT` was already sent, or that read the flag just before the stop
+  set it, can still commit.
 
 A retried attempt cannot credit the share twice or write a second outbox
 row: the attempt before it wrote nothing, a share-pass attempt probes the
@@ -3332,7 +3351,7 @@ Since #932 that ERROR is logged at every such end, the first attempt's
 included: a found block whose first attempt met a deliberate refusal
 (`refused`: a window this primary does not hold, #619, or a moved payout
 revision with capture off), a lost own log (`own-log`) or an error that is not
-a passing condition (`not-transient`: 57014, 25006, a protocol error) is still
+a passing condition (`not-transient`: 25006, a protocol error, a 57014 sooner than the statement timeout) is still
 not retried and keeps its answer, but now logs the line too. So does a COMMIT
 the server refused with a severity-ERROR reply, which rolled back
 (`not-transient`). A duplicate, whose share or header is already recorded with
@@ -3377,6 +3396,19 @@ one per block, with `stopped` as the line names it. No alert rule reads it
 yet, and it cannot replace the line: it is process-local, and a block lost
 while the frontend stops (`shutdown`, `aborted`) may be counted after the last
 scrape before the process exits.
+
+**A block recorded while its frontend stops can wait for that frontend's
+restart.** Once the shutdown is signalled its submit loop claims no new
+candidate. Another frontend on the same database claims the row as usual, but
+when the stopping frontend is the only one on its database, as each node's
+frontend is in a dual-writer pair (whose outbox is never copied), no other
+frontend can offer it. There, a found block whose append or enqueue
+commits during the stop (a submission still in hand, or an attempt already
+running) is offered only when that node's frontend starts again and its
+own-log check has passed; if a newer block has arrived on the network by
+then, its parent is no longer the tip and it is abandoned as superseded. To
+keep that window short, take a frontend out of the balancer and let its
+miners move before stopping it, and bring it back promptly.
 
 ### Deadlines
 

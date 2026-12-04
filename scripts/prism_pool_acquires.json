@@ -265,7 +265,7 @@
     "ledger/blocks.rs::claim_fanout#1::self .begin()": [1,"ledger"],
     "ledger/blocks.rs::finish_fanout#1::self .begin()": [1,"ledger"],
     "ledger/blocks.rs::block_rows_present#1::self .acquire()": [1,"ledger"],
-    "ledger/candidates.rs::enqueue_candidate_observed#1::self .begin()": [1,"ledger"],
+    "ledger/candidates.rs::enqueue_candidate_gated_observed#1::self .begin()": [1,"ledger"],
     "ledger/candidates.rs::claim_candidate#1::self .begin()": [1,"ledger"],
     "ledger/candidates.rs::park_invalid_candidate#1::self .begin()": [1,"ledger"],
     "ledger/candidates.rs::landed_audit#1::self .acquire()": [1,"ledger"],
