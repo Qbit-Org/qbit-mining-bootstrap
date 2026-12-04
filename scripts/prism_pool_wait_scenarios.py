@@ -1,11 +1,15 @@
 """Disposable PromQL regressions for #336; no database or deployment access."""
 
+from generate_prism_alerts import scrape_carry_window
+
 TITLE = "PrismDatabasePoolWaitHigh"
 HISTOGRAM = "qbit_prism_database_pool_acquire_seconds"
 BUCKETS = ("0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30", "+Inf")
 IDENTITY = {"job": "qbit-prism", "instance": "one", "network": "mainnet"}
+# #909: a successful scrape within the carry, one standard evaluation
+# interval, so one failed scrape does not restart the dwell.
 SCRAPE_GATE = (' and on(job, instance, network) '
-               '(up{job="qbit-prism",network="mainnet"} == 1)')
+               f'(max_over_time(up{{job="qbit-prism",network="mainnet"}}[{scrape_carry_window()}]) == 1)')
 SNAPSHOT_GATE = (' and on(job, instance, network) '
                  '((qbit_prism_metrics_snapshot_available{job="qbit-prism",network="mainnet"} == 1) '
                  'and on(job, instance, network) '
@@ -159,8 +163,9 @@ def pool_wait_tests(rule, expression):
     frozen = scenario("frozen histogram ages out", target(count="0+1x360 360+0x539"), high, [IDENTITY])
     frozen["promql_expr_test"].append(expr_check(expression, [], "11m"))
     frozen["alert_rule_test"].append(alert_check([], "11m"))
-    # A failed scrape clears firing state even while the preceding observations
-    # remain inside the rate window. A successful scrape earns a new dwell.
+    # Scrapes that keep failing for a minute (#909; up is 0 from 6m01s) clear
+    # firing state even while the preceding observations remain inside the
+    # rate window. A successful scrape earns a new dwell.
     restored = scenario("scrape recovery restarts dwell", target(up="1+0x360 0+0x118 1+0x420",
                         count="0+1x360 360+0x118 361+1x420"), high, [IDENTITY])
     restored["promql_expr_test"] += [expr_check(expression, [], "7m"), expr_check(expression, high, "8m")]

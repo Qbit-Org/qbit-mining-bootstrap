@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 
+from prism_failed_scrape_scenarios import check_failed_scrape_scenarios
 from prism_pool_wait_scenarios import (
     NEGATIVE_CONTROL_SCENARIOS, TITLE as POOL_WAIT_TITLE,
     old_pool_wait_expression, pool_wait_tests,
@@ -99,9 +100,12 @@ def main():
         subprocess.run([args.promtool, "test", "rules", str(path / "tests.yml")], check=True)
         check_pool_wait_negative_control(args.promtool, path, pool_alert,
                                          expressions[POOL_WAIT_TITLE], pool_tests)
+        # #909: every rule quiet on no data rides over a failed scrape.
+        failed_scrape, controls = check_failed_scrape_scenarios(args.promtool, path / "failed-scrape", rules)
     print(f"{len(rules)} expressions; {len(tests)} scenarios; "
           f"{sum(len(test['promql_expr_test']) for test in tests)} expression assertions; "
-          f"{sum(len(test.get('alert_rule_test', [])) for test in tests)} alert assertions passed")
+          f"{sum(len(test.get('alert_rule_test', [])) for test in tests)} alert assertions passed; "
+          f"{failed_scrape} failed-scrape scenarios passed and {controls} negative-control runs failed as expected")
 
 
 if __name__ == "__main__":
