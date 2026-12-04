@@ -122,20 +122,36 @@ pub struct TemplateSession {
     /// `backend_start`, so a copy ends exactly this session and never one
     /// that reused its PID.
     pub started: String,
-    pub backend_type: String,
+    /// None when this role may not see it: see `holds_template`.
+    pub backend_type: Option<String>,
     pub application_name: String,
     pub state: String,
     pub query: String,
 }
 
 impl TemplateSession {
-    /// Whether CREATE DATABASE ... TEMPLATE refuses while this session is on
-    /// the template. CREATE DATABASE ends an autovacuum worker on its
-    /// template itself: PostgreSQL's CountOtherDBBackends sends one SIGTERM,
-    /// and waits up to 5 s for every other session. So a copy neither waits
-    /// for nor ends an autovacuum worker, which also only a superuser may end.
+    /// Whether the copy waits for this session and, after the grace, ends
+    /// it. It leaves two kinds to CREATE DATABASE ... TEMPLATE, neither
+    /// waited for nor ended:
+    /// - An autovacuum worker. PostgreSQL's CountOtherDBBackends, which waits
+    ///   up to 5 s for every other session in 50 passes 100 ms apart, sends
+    ///   SIGTERM to each autovacuum worker on the template on every pass.
+    ///   Only a superuser may end one from SQL, too.
+    /// - A session whose backend type this role may not see: without
+    ///   superuser or pg_read_all_stats, `pg_stat_activity` shows no backend
+    ///   type, start or state for other roles' sessions or for any
+    ///   autovacuum worker. If it is a client, CREATE DATABASE refuses with
+    ///   55006 and the copy sends it again until its limit.
     fn holds_template(&self) -> bool {
-        self.backend_type != "autovacuum worker"
+        self.backend_type
+            .as_deref()
+            .is_some_and(|kind| kind != "autovacuum worker")
+    }
+
+    fn backend_type(&self) -> &str {
+        self.backend_type
+            .as_deref()
+            .unwrap_or("backend type not visible to this role")
     }
 
     fn is(&self, other: &Self) -> bool {
@@ -145,7 +161,7 @@ impl TemplateSession {
 
 impl fmt::Display for TemplateSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "pid {} ({}", self.pid, self.backend_type)?;
+        write!(f, "pid {} ({}", self.pid, self.backend_type())?;
         if !self.application_name.is_empty() {
             write!(f, " {:?}", self.application_name)?;
         }
@@ -164,20 +180,20 @@ pub enum TemplateCopyStep {
     /// Nothing CREATE DATABASE refuses for is on the template: send it.
     Create,
     /// Sessions hold the template, but the grace has not passed, or this
-    /// copy has ended each of them and they are still leaving.
+    /// copy has tried to end each of them and they are still listed.
     Wait,
     /// End these: they hold the template past the grace, and this copy has
-    /// not ended them yet.
+    /// not tried to end them yet.
     End(Vec<TemplateSession>),
     /// The limit has passed.
     GiveUp,
 }
 
 /// A copy's next step, from the sessions `listed` on its template, the ones
-/// it has `ended`, and the time since it began.
+/// it has `tried` to end, and the time since it began.
 pub fn template_copy_step(
     listed: &[TemplateSession],
-    ended: &[TemplateSession],
+    tried: &[TemplateSession],
     elapsed: Duration,
     grace: Duration,
     limit: Duration,
@@ -194,7 +210,7 @@ pub fn template_copy_step(
     }
     let fresh: Vec<TemplateSession> = holding
         .into_iter()
-        .filter(|session| !ended.iter().any(|done| done.is(session)))
+        .filter(|session| !tried.iter().any(|done| done.is(session)))
         .cloned()
         .collect();
     if fresh.is_empty() {
@@ -223,6 +239,8 @@ pub fn template_copy_refusal(
             .map(|session| {
                 let note = if ended.iter().any(|done| done.is(session)) {
                     " [ended by this copy, not gone yet]"
+                } else if session.backend_type.is_none() {
+                    " [left to CREATE DATABASE: this role cannot see its backend type]"
                 } else if !session.holds_template() {
                     " [left to CREATE DATABASE, which ends it]"
                 } else {
@@ -238,7 +256,7 @@ pub fn template_copy_refusal(
     } else {
         ended
             .iter()
-            .map(|session| format!("pid {} ({})", session.pid, session.backend_type))
+            .map(|session| format!("pid {} ({})", session.pid, session.backend_type()))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -311,6 +329,10 @@ impl TemplateCopy<'_> {
         copy: &str,
         statement: &str,
     ) -> Result<(), CreateFailure> {
+        // The sessions sent an end, and those it reached. Each is sent one
+        // once, so a row the end does not match is not sent another every
+        // 100 ms.
+        let mut tried: Vec<TemplateSession> = Vec::new();
         let mut ended: Vec<TemplateSession> = Vec::new();
         let mut refused: Option<String> = None;
         loop {
@@ -319,7 +341,7 @@ impl TemplateCopy<'_> {
                 .await
                 .map_err(CreateFailure::known)?;
             let elapsed = self.started.elapsed();
-            match template_copy_step(&listed, &ended, elapsed, self.grace, self.limit) {
+            match template_copy_step(&listed, &tried, elapsed, self.grace, self.limit) {
                 TemplateCopyStep::Create => match self
                     .create_template_copy_once(connection, statement)
                     .await?
@@ -342,11 +364,12 @@ impl TemplateCopy<'_> {
                         .end_template_sessions(connection, &sessions)
                         .await
                         .map_err(CreateFailure::known)?;
-                    ended.extend(
-                        sessions
-                            .into_iter()
-                            .filter(|session| signalled.contains(&session.pid)),
-                    );
+                    for session in sessions {
+                        if signalled.contains(&session.pid) {
+                            ended.push(session.clone());
+                        }
+                        tried.push(session);
+                    }
                 }
                 TemplateCopyStep::Wait => {}
                 TemplateCopyStep::GiveUp => {
@@ -378,19 +401,39 @@ impl TemplateCopy<'_> {
             .execute(&mut *connection)
             .await
             .map_err(CreateFailure::known)?;
-        let created = sqlx::raw_sql(statement).execute(&mut *connection).await;
-        // The admin connection drops the database later, with no limit.
-        let reset = sqlx::raw_sql("RESET statement_timeout")
-            .execute(&mut *connection)
-            .await;
-        let refusal = match created {
+        let refusal = match sqlx::raw_sql(statement).execute(&mut *connection).await {
             Ok(_) => None,
             Err(error) => match create_refusal(&error) {
                 Some(refusal) => Some(refusal),
-                None => return Err(CreateFailure::Statement(error)),
+                None => {
+                    // After a server error the session still answers, so it
+                    // is reset for the drop that follows; a failed reset only
+                    // sends that drop to a fresh session. Without a server
+                    // reply nothing more is sent on it.
+                    if error.as_database_error().is_some() {
+                        let _ = sqlx::raw_sql("RESET statement_timeout")
+                            .execute(&mut *connection)
+                            .await;
+                    }
+                    return Err(CreateFailure::Statement(error));
+                }
             },
         };
-        reset.map_err(CreateFailure::known)?;
+        // The admin connection drops the database later, with no limit.
+        if let Err(error) = sqlx::raw_sql("RESET statement_timeout")
+            .execute(&mut *connection)
+            .await
+        {
+            let error = anyhow::Error::from(error);
+            return Err(CreateFailure::Known(match refusal {
+                Some(refusal) => error.context(format!(
+                    "resetting statement_timeout after CREATE DATABASE was refused: {refusal}"
+                )),
+                None => {
+                    error.context("resetting statement_timeout after CREATE DATABASE made the copy")
+                }
+            }));
+        }
         Ok(refusal)
     }
 
@@ -398,8 +441,8 @@ impl TemplateCopy<'_> {
         &self,
         connection: &mut PgConnection,
     ) -> sqlx::Result<Vec<TemplateSession>> {
-        let rows: Vec<(i32, String, String, String, String, String)> = sqlx::query_as(
-            "SELECT pid,coalesce(backend_start::text,''),coalesce(backend_type,''),\
+        let rows: Vec<(i32, String, Option<String>, String, String, String)> = sqlx::query_as(
+            "SELECT pid,coalesce(backend_start::text,''),backend_type,\
              coalesce(application_name,''),coalesce(state,''),left(coalesce(query,''),160) \
              FROM pg_stat_activity WHERE datname=$1 AND pid<>pg_backend_pid() ORDER BY pid",
         )
