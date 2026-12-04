@@ -18,7 +18,10 @@ from jinja2.meta import find_undeclared_variables
 import yaml
 
 from check_prism_alert_uids import GRAFANA_UID
-from generate_prism_alerts import ROOT, deployment_template, load, miners_now, miners_recently
+from generate_prism_alerts import (ROOT, LISTENER_DOWN_MINUTES, PAGING_EVALUATION_SECONDS,
+                                   STANDARD_EVALUATION_MINUTES, deployment_template, listener_down, load,
+                                   miners_now, miners_recently, promql_duration, submission_held,
+                                   submission_held_carry_seconds)
 
 
 def main():
@@ -65,6 +68,14 @@ def main():
                      qbit_monitoring_stack_prism_alert_preview_publication_critical_seconds="5",
                      qbit_monitoring_stack_prism_alert_lease_monitor_wake_recovery_threshold=0.5,
                      qbit_monitoring_stack_alert_rule_group_name="qbit-prism-alerts")
+    # #903: the generator's copies of qbit-tools' default intervals; the
+    # snapshot's templates name these variables but do not carry their values,
+    # so nothing here checks the deployed ones. Rendering the two differently
+    # shows which variable each group is evaluated at.
+    intervals = {"qbit_monitoring_stack_grafana_alert_standard_evaluation_interval": f"{STANDARD_EVALUATION_MINUTES}m",
+                 "qbit_monitoring_stack_grafana_alert_paging_evaluation_interval": f"{PAGING_EVALUATION_SECONDS}s"}
+    assert intervals.keys() <= variables.keys(), sorted(intervals.keys() - variables.keys())
+    variables.update(intervals)
     external = {row["uid"] for row in manifest["alerts"] if row["external"]}
     all_old = {row["uid"] for row in manifest["alerts"]}
     all_new = external | {row["uid"] for path in ["docs/prism-native-alert-rules.json",
@@ -101,7 +112,7 @@ def main():
         assert set(deletions) == (all_old - all_new) | (native_uids - after.keys()), overrides
         assert not after.keys() & set(deletions)
         if index == 0:
-            assert len(before) == 78 and len(after) == 79
+            assert len(before) == 78 and len(after) == 81
             assert len(deletions) == 26
             assert after["qbit-prism-candidate-oldest-critical"]["labels"]["severity"] == "critical"
             assert after["qbit-prism-candidate-oldest-critical"]["labels"].get("page") == "true"
@@ -137,14 +148,32 @@ def main():
             assert "collector=\\\"database\\\"" in database
             assert "qbit_prism_metrics_snapshot" not in database
             # #666: a frontend held by PRISM_BLOCK_SUBMIT_ENABLED pages a minute
-            # after it starts, on a successful scrape within two minutes: the
+            # after it starts, on a successful scrape within the carry: the
             # gauge is fixed at start, so neither a stale snapshot nor one
-            # failed scrape may hide it or restart its dwell.
+            # failed scrape may hide it or restart its dwell. #903: the carry
+            # is the listener rule's plus one paging interval, so a held
+            # frontend whose scrapes stop pages until PrismMetricsEndpointDown,
+            # in another group, fires for it.
             held = json.dumps(paging["qbit-prism-block-submission-held"])
             assert paging["qbit-prism-block-submission-held"]["for"] == "1m"
             assert "last_over_time(qbit_prism_block_submission_enabled{" in held and "!= bool 1" in held
             assert "max_over_time(up{" in held
             assert "qbit_prism_metrics_snapshot" not in held
+            assert json.dumps(submission_held().replace("__NETWORK__", "mainnet"))[1:-1] in held
+            assert held.count(f"[{promql_duration(submission_held_carry_seconds())}]") == 2
+            # #903: the held page is evaluated in the paging group and
+            # PrismMetricsEndpointDown in the standard group, each at its own
+            # interval variable and schedule, which is why the page's window
+            # adds a paging interval; the listener rule shares the endpoint's
+            # group and tick (#869).
+            group_of = {rule["uid"]: group for group in new["groups"] for rule in group["rules"]}
+            held_group = group_of["qbit-prism-block-submission-held"]
+            endpoint_group = group_of["qbit-prism-metrics-endpoint-down"]
+            assert held_group["name"] == "qbit-prism-alerts-paging"
+            assert held_group["interval"] == f"{PAGING_EVALUATION_SECONDS}s"
+            assert endpoint_group["name"] == "qbit-prism-alerts"
+            assert endpoint_group["interval"] == f"{STANDARD_EVALUATION_MINUTES}m"
+            assert group_of["qbit-prism-revision-listener-down"] is endpoint_group
             # #493: the tracking-unknown and unlanded warnings dwell and never page.
             for uid, dwell in [("qbit-prism-revision-work-unknown", "2m"),
                                ("qbit-prism-accepted-block-unlanded", "3m"),
@@ -165,6 +194,14 @@ def main():
             for uid in ["qbit-prism-revision-work-pending", "qbit-prism-revision-work-unknown"]:
                 warning = json.dumps(after[uid])
                 assert rendered(miners_recently()) in warning and rendered(miners_now()) not in warning, uid
+            # #843: a listener that stays down warns after its dwell, on the
+            # revision-work warnings' recent-miner gate, and never pages.
+            listener = after["qbit-prism-revision-listener-down"]
+            assert "qbit-prism-revision-listener-down" not in paging and listener["labels"].get("page") is None
+            assert listener["labels"]["severity"] == "warning" and listener["for"] == f"{LISTENER_DOWN_MINUTES}m"
+            assert listener["noDataState"] == listener["execErrState"] == "OK"
+            assert json.dumps(listener_down().replace("__NETWORK__", "mainnet"))[1:-1] in json.dumps(listener)
+            assert rendered(miners_recently()) in json.dumps(listener)
             # #529: a found block offered without a confirmed standby copy
             # warns at once, never pages, and is quiet on no data.
             standby = after["qbit-prism-offer-standby-unconfirmed"]
@@ -185,6 +222,14 @@ def main():
                 assert uid not in paging and after[uid]["labels"].get("page") is None, uid
                 assert after[uid]["labels"]["severity"] == severity and after[uid]["for"] == dwell, uid
                 assert after[uid]["noDataState"] == after[uid]["execErrState"] == "OK", uid
+            # #844: the append-slot queue warns after twice its window, never
+            # pages, and is quiet where the stage histogram is absent.
+            admission = after["qbit-prism-share-append-admission-wait"]
+            assert "qbit-prism-share-append-admission-wait" not in paging
+            assert admission["labels"]["severity"] == "warning" and admission["labels"].get("page") is None
+            assert admission["for"] == "10m"
+            assert admission["noDataState"] == admission["execErrState"] == "OK"
+            assert 'stage=\\"admission\\"' in json.dumps(admission), json.dumps(admission)
         if index == 1:
             assert len(new["groups"]) == 1 and len(after) == 2
         for rule in load("docs/prism-postgres-alert-rules.json")["rules"]:
@@ -201,7 +246,7 @@ def main():
     assert tuned_rules["qbit-prism-semantic-work-coverage"]["for"] == "11m"
     assert (args.snapshot / relative.name).read_bytes() == original
     print(f"Patch applies cleanly; {len(combinations)} Jinja gate combinations passed; "
-          "78 original / 79 proposed rules; 34 external definitions preserved; "
+          "78 original / 81 proposed rules; 34 external definitions preserved; "
           "26 baseline deletions plus every native UID disabled by its gate")
 
 

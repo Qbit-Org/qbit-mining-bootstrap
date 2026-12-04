@@ -102,10 +102,19 @@ labels!(RejectReason {
     LedgerOutcomeUnknown => "ledger-outcome-unknown", Unrecognised => "unrecognised"
 });
 // Admission limits and per-session budgets only; never a peer address or username.
+// #933: `payout_validation_busy` is a `mining.authorize` refused by the
+// frontend's payout address validation bound (#823).
 labels!(ConnectionRefusalReason {
     GlobalLimit => "global_limit", UsernameLimit => "username_limit", IpLimit => "ip_limit",
     MalformedFrameBudget => "malformed_frame_budget", UnknownJobBudget => "unknown_job_budget",
-    AuthorizeBudget => "authorize_budget"
+    AuthorizeBudget => "authorize_budget", PayoutValidationBusy => "payout_validation_busy"
+});
+// #856: what became of a vardiff resume hint a Stratum session handed to its
+// listener's difficulty-hint writer.
+labels!(DifficultyHintOutcome {
+    Written => "written", Failed => "failed", TimedOut => "timed_out", AgedOut => "aged_out",
+    Dropped => "dropped", Superseded => "superseded", Abandoned => "abandoned",
+    WriterPanicked => "writer_panicked"
 });
 // How a refresh snapshot acquired its payout window: the delta path advanced
 // the retired window, or the reason the newest-first full scan ran instead.
@@ -191,6 +200,32 @@ labels!(OrderLockHolder {
     Cleanup => "cleanup", FatalState => "fatal_state", Operator => "operator",
     PeerSync => "peer_sync"
 });
+// #829: the stages of a share's path to its append that the frontend times,
+// and how each ended. A stage records only the outcomes `outcomes` lists.
+labels!(AppendStage {
+    SubmitChecks => "submit_checks", Admission => "admission",
+    LockedCall => "locked_call", Commit => "commit"
+});
+labels!(AppendStageOutcome {
+    Passed => "passed", Admitted => "admitted", Cancelled => "cancelled", Closed => "closed",
+    Replied => "replied", Committed => "committed", Failed => "failed"
+});
+
+impl AppendStage {
+    /// The outcomes this stage records, so the family's series are fixed.
+    pub const fn outcomes(self) -> &'static [AppendStageOutcome] {
+        match self {
+            Self::SubmitChecks => &[AppendStageOutcome::Passed],
+            Self::Admission => &[
+                AppendStageOutcome::Admitted,
+                AppendStageOutcome::Cancelled,
+                AppendStageOutcome::Closed,
+            ],
+            Self::LockedCall => &[AppendStageOutcome::Replied],
+            Self::Commit => &[AppendStageOutcome::Committed, AppendStageOutcome::Failed],
+        }
+    }
+}
 // 3.1 dual writer (D1): the peer sync's streams, the path a pass took to the
 // peer's database, why it refused the peer, and the tables it copies.
 labels!(PeerSyncStream {

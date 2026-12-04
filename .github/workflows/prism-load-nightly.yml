@@ -155,8 +155,11 @@ on:
         description: >-
           Override every selected preset's tip-to-last-notify p99 budget, in
           ms. Empty keeps each preset's own (gates.tip_last_notify_p99_budget_ms:
-          2,500 for tip-delivery-2000-miners-400k-2fe-retarget*, 3,000 for mainnet-shape-130-addresses and mainnet-shape-650-addresses, 5,000 for
-          mainnet-shape-2600-addresses; ungated for the D1 presets, whose rule is #473's).
+          5,000 for tip-delivery-2000-miners-400k-2fe-retarget* and 6,000 for mainnet-shape-130-addresses
+          and mainnet-shape-650-addresses, each also gating its median tip at half that (#842); 3,000 for
+          rental-churn-bursts-and-storms's warm-up tips; 5,000 for mainnet-shape-2600-addresses; ungated
+          for the D1 presets, whose rule is #473's). Neither the medians nor the churn-tip budgets are
+          overridden.
         required: false
         default: ""
       max_shortfall:
@@ -308,7 +311,11 @@ jobs:
     name: Plan the preset matrix
     needs: guard
     if: ${{ needs.guard.outputs.skip != 'true' }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',prism-load-nightly-plan,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       sha: ${{ steps.plan.outputs.sha }}
@@ -980,7 +987,10 @@ jobs:
     name: Stratum fuzzing (20 min)
     needs: guard
     if: ${{ needs.guard.outputs.skip != 'true' && (github.event.schedule == '17 2 * * *' || inputs.fuzz) }}
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',prism-load-nightly-stratum-fuzz,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-8vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
     timeout-minutes: 45
     outputs:
       commit: ${{ steps.head.outputs.commit }}
@@ -994,21 +1004,54 @@ jobs:
       - name: Record the commit under test
         id: head
         run: printf 'commit=%s\n' "$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+      # The self-hosted runners (docs/prism-e2e-load-ci.md, "Runners") set
+      # QBIT_RUNNER_ISOLATED=1 in every step's environment. Only there does
+      # this job use the repository's runner actions, from the checked-out
+      # ref, so on Blacksmith a dispatch of any `ref` runs as before. There a
+      # job sees every core of its machine: .github/actions/pool-runner caps
+      # the fuzz build's Cargo jobs at 8 (the three fuzzers are one process
+      # each), and .github/actions/rust-toolchain installs rustup, which the
+      # script needs and those runners lack. actions/cache versions an entry
+      # by its path's text, and the runner's temporary directory differs from
+      # runner to runner there, so the corpus is kept at a path relative to
+      # the workspace there; on Blacksmith its path is unchanged.
+      - name: Detect the self-hosted runners and name the corpus directory
+        id: pool
+        env:
+          TEMP_CORPUS: ${{ runner.temp }}/stratum-fuzz-corpus
+        run: |
+          set -euo pipefail
+          if [[ "${QBIT_RUNNER_ISOLATED:-}" == 1 ]]; then
+            printf 'pool=true\ncorpus=stratum-fuzz-corpus\n' >> "${GITHUB_OUTPUT}"
+          else
+            printf 'pool=false\ncorpus=%s\n' "${TEMP_CORPUS}" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Say which runner this is
+        if: steps.pool.outputs.pool == 'true'
+        uses: ./.github/actions/pool-runner
+      - name: Install rustup on the self-hosted runners
+        if: steps.pool.outputs.pool == 'true'
+        uses: ./.github/actions/rust-toolchain
+      # GitHub's cache on the self-hosted runners and Blacksmith's on
+      # Blacksmith: each keeps its own corpus, and the first night on the
+      # self-hosted runners starts from the checked-in seeds alone.
       - name: Restore the kept corpus
         uses: actions/cache/restore@v6
         with:
-          path: ${{ runner.temp }}/stratum-fuzz-corpus
+          path: ${{ steps.pool.outputs.corpus }}
           key: prism-stratum-fuzz-corpus-v1-${{ github.run_id }}
           restore-keys: prism-stratum-fuzz-corpus-v1-
       - name: Run the fuzz targets and gate on no crash
+        env:
+          CORPUS: ${{ steps.pool.outputs.corpus }}
         run: |
           bash .github/scripts/prism-stratum-fuzz.sh \
-            "${RUNNER_TEMP}/stratum-fuzz-corpus" "${RUNNER_TEMP}/stratum-fuzz-out" 1200
+            "${CORPUS}" "${RUNNER_TEMP}/stratum-fuzz-out" 1200
       - name: Keep the corpus for the next night
         if: ${{ !cancelled() }}
         uses: actions/cache/save@v6
         with:
-          path: ${{ runner.temp }}/stratum-fuzz-corpus
+          path: ${{ steps.pool.outputs.corpus }}
           key: prism-stratum-fuzz-corpus-v1-${{ github.run_id }}
       - name: Upload the logs and any crashing inputs
         if: ${{ !cancelled() }}
@@ -1179,7 +1222,10 @@ jobs:
     name: Compare with the recorded trend (read-only)
     needs: [plan, run]
     if: ${{ !cancelled() && github.event_name != 'schedule' && needs.plan.result == 'success' }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',prism-load-nightly-evidence-preview,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
     timeout-minutes: 15
     permissions:
       actions: read
@@ -1229,7 +1275,11 @@ jobs:
       ${{ (github.event_name == 'pull_request' && github.event.action != 'labeled'
         && github.base_ref == '3.x.x')
       || github.event_name == 'push' }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',prism-load-nightly-changes,')
+      || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'blacksmith-2vcpu-ubuntu-2404' || fromJSON('["self-hosted","linux","x64","qbit-trusted-ci"]') }}
+    timeout-minutes: 10
     outputs:
       images: ${{ steps.match.outputs.images }}
     steps:

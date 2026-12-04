@@ -43,6 +43,7 @@ pub use candidates::{
     ORPHANED_STATE, SIDE_CHAIN_REPLIES,
 };
 use candidates::{prepare_candidate_observed, prepare_fenced_candidate};
+pub use claim_observer::UNRECORDED_LEASE;
 mod connect;
 pub(crate) use connect::shielded_begin;
 use connect::{check_writable, require_revision, writable, writable_unless_held, WRITABLE_COLUMNS};
@@ -92,7 +93,7 @@ pub use migration::{
 pub use migration::{ImportAuditRow, ImportAuditsOptions, ImportStopped};
 pub use migration::{ShareHashBackfillFinished, ShareHashBackfillPending, ShareHashThrottle};
 mod window;
-pub use difficulty::WorkerDifficulty;
+pub use difficulty::{hint_timed_out, HintDeadline, WorkerDifficulty};
 pub(crate) use window::blocking_drop::{BlockingDrop, ReadAdmission};
 pub use window::{
     probe_share_rows, probe_window_holding, put_balance_snapshot, read_range_paged, AppendResult,

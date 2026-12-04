@@ -1,5 +1,6 @@
 use super::read_models::*;
 use super::*;
+use futures_util::{future::BoxFuture, FutureExt};
 use num_bigint::BigUint;
 use num_traits::Zero;
 
@@ -39,7 +40,7 @@ pub(super) async fn dispatch(state: &ApiState, path: &str, q: &Query) -> ApiResu
                         ));
                     }
                     let id = id.map(recipient).transpose()?;
-                    let (network, _) = network(state).await?;
+                    let network = network(state).await?;
                     return reward_leaderboard(
                         state,
                         network["network_difficulty"].as_str().unwrap(),
@@ -140,6 +141,32 @@ pub(super) async fn dispatch(state: &ApiState, path: &str, q: &Query) -> ApiResu
     }
     Err(ApiError::missing("unknown public dashboard endpoint"))
 }
+/// The query parameters each public route reads: the only ones
+/// [`dispatch`] is given, and the only ones its origin cache key is made of
+/// (`response_cache::public_response`). Any other parameter is ignored, as
+/// before. A route that asked for a parameter missing here would see it
+/// absent, never another value's entry, and in a build with debug
+/// assertions panics in [`Query::get`], so the request fails.
+/// `parameter_tests` holds this list to what each route asks for and to the
+/// query parameters `docs/public-dashboard-api-v1.openapi.yaml` documents.
+pub(super) fn parameters(path: &str) -> &'static [&'static str] {
+    const PAGE: &[&str] = &["page", "limit"];
+    match path {
+        "/public/v1/blocks" => &["page", "limit", "chain_state"],
+        "/public/v1/leaderboard" => &["page", "limit", "search", "recipient_id", "window"],
+        "/public/v1/hashrate-series" => &["range", "bucket", "subject", "view"],
+        "/public/v1/block-markers" => &["range", "bucket"],
+        "/public/v1/fanouts/pending" => PAGE,
+        _ => match path
+            .strip_prefix("/public/v1/miners/")
+            .and_then(|miner| miner.split_once('/'))
+        {
+            Some((_, "earnings" | "payouts")) => PAGE,
+            Some((_, "workers")) => &["page", "limit", "search", "hide_inactive"],
+            _ => &[],
+        },
+    }
+}
 fn chart_range(q: &Query) -> ApiResult<(&str, &str)> {
     let range = q.get("range").unwrap_or("1m");
     if !matches!(range, "1w" | "1m" | "6m" | "all") {
@@ -199,7 +226,146 @@ pub(super) fn scaled_difficulty(bits: &str) -> Option<BigUint> {
             .max(BigUint::from(1u8)),
     )
 }
-async fn network(state: &ApiState) -> ApiResult<(Value, Value)> {
+/// `network()`'s answer, remembered for a few seconds and shared by the
+/// pool summary, the reward leaderboard and the miner pages (#858), so their
+/// cache misses stop asking the node for a block template each.
+///
+/// One set of node calls runs at a time, each call bounded by the node
+/// client's 10 s timeout as before and the whole set by the public read
+/// timeout, counted from when it started, and every miss that arrives during
+/// it waits for it, each under its own request deadline; a waiter that gives
+/// up, its client gone or its own deadline passed, leaves it running for the
+/// others until the set's own deadline. Its answer is then served for
+/// [`network_lifetime`], counted from when its calls started. Only a complete
+/// answer is remembered: a failure (no usable `getblockchaininfo` or compact
+/// bits, or the set's deadline passed) fails the requests that waited for it,
+/// and an answer that fell back as before on any field (the chain's bits, a
+/// default name, height, tip, IBD flag or peer count), because a call failed
+/// or left the field out, answers only those requests. Either way the next
+/// miss asks the node again, as every miss did before.
+///
+/// The pool summary's network hashrate (`getnetworkhashps`) is remembered
+/// the same way in a slot of its own, so that a pool-summary miss, however
+/// it came about, no longer asks the node for it each. Only a usable answer
+/// is remembered: a failed or unusable call answers `null`, as before, to
+/// the requests that waited for it, and the next miss asks again. It never
+/// marks the network answer incomplete, so a node that cannot answer it does
+/// not stop the other routes sharing theirs.
+#[derive(Default)]
+pub(super) struct NetworkMemo {
+    answer: Arc<super::response_cache::CacheSlot<NetworkAnswer>>,
+    hashrate: Arc<super::response_cache::CacheSlot<String>>,
+}
+/// One set of node calls' network object, and whether it fell back on any
+/// field.
+#[derive(Clone)]
+pub(super) struct NetworkAnswer {
+    network: Value,
+    degraded: bool,
+}
+/// The routes that read `network()`.
+const NETWORK_ROUTES: [&str; 3] = [
+    "/public/v1/pool-summary",
+    "/public/v1/leaderboard",
+    "/public/v1/miners/{recipient_id}",
+];
+/// How long `network()`'s answer, and the pool summary's network hashrate,
+/// are remembered, from when their node calls started: the shortest public
+/// cache lifetime and staleness budget among the routes that read
+/// `network()`, 5 s by default; zero, and every call asks the node as before,
+/// when any of them is not cached. A response that reads a remembered
+/// answer is dated, and cached, as before from when it was built: like the
+/// replica's lag, the answer's own age when the response asked for it, less
+/// than this lifetime (or, for a response that waited for a set of calls
+/// already running, the time since that set started), is an input's
+/// staleness its `Age` does not count.
+fn network_lifetime(config: &ApiConfig) -> Duration {
+    let seconds = NETWORK_ROUTES
+        .iter()
+        .map(|path| {
+            let budget = public_service::staleness_budget(path).unwrap_or(u64::MAX);
+            CachePolicy::for_path(path, config).ttl.min(budget)
+        })
+        .min()
+        .unwrap_or(0);
+    Duration::from_secs(seconds)
+}
+async fn network(state: &ApiState) -> ApiResult<Value> {
+    remembered_network(state, || network_from_node(state.clone()).boxed()).await
+}
+/// `network()` through its memo, with `calls` one set of node calls.
+async fn remembered_network(
+    state: &ApiState,
+    calls: impl FnOnce() -> BoxFuture<'static, ApiResult<NetworkAnswer>>,
+) -> ApiResult<Value> {
+    remembered_from_node(
+        state,
+        &state.network.answer,
+        "the network object",
+        calls,
+        |answer| !answer.degraded,
+    )
+    .await
+    .map(|answer| answer.network)
+}
+/// The pool summary's `network.hashrate_ths` through its memo; `None`, served
+/// as `null`, when the node did not answer it with a usable value.
+async fn remembered_hashrate(state: &ApiState) -> Option<String> {
+    remembered_from_node(
+        state,
+        &state.network.hashrate,
+        "the network hashrate",
+        || hashrate_from_node(state.clone()).boxed(),
+        |_| true,
+    )
+    .await
+    .ok()
+}
+/// `calls`, node calls for `what`, through `slot`, remembering an answer
+/// `keep` accepts. With the memo on, a set that runs past the public read
+/// timeout, counted from when it started, fails with `read_timeout` and is
+/// dropped, its calls with it, so it is not remembered and the next miss asks
+/// the node again instead of waiting on a stalled set (#858). Zero, no
+/// whole-request deadline, leaves only the node client's per-call timeout.
+/// With the memo off, the calls run in the request, under its own deadline,
+/// as before.
+async fn remembered_from_node<T: Clone + Send + Sync + 'static>(
+    state: &ApiState,
+    slot: &Arc<super::response_cache::CacheSlot<T>>,
+    what: &'static str,
+    calls: impl FnOnce() -> BoxFuture<'static, ApiResult<T>>,
+    keep: impl FnOnce(&T) -> bool + Send + 'static,
+) -> ApiResult<T> {
+    let lifetime = network_lifetime(&state.config);
+    if lifetime.is_zero() {
+        return calls().await;
+    }
+    let deadline = state.config.read_timeout;
+    slot.remembered(
+        lifetime,
+        move || {
+            let calls = calls();
+            if deadline.is_zero() {
+                return calls;
+            }
+            tokio::time::timeout(deadline, calls)
+                .map(move |answer| {
+                    answer.unwrap_or_else(|_| {
+                        tracing::warn!(
+                            calls = what,
+                            deadline_seconds = deadline.as_secs_f64(),
+                            "the node calls for {what} passed the public read timeout and were dropped"
+                        );
+                        Err(ApiError::read_timeout())
+                    })
+                })
+                .boxed()
+        },
+        keep,
+    )
+    .await
+}
+async fn network_from_node(state: ApiState) -> ApiResult<NetworkAnswer> {
     let chain = state.rpc("getblockchaininfo", json!([])).await?;
     if !chain.is_object() {
         return Err(ApiError::upstream(
@@ -228,30 +394,52 @@ async fn network(state: &ApiState) -> ApiResult<(Value, Value)> {
         v.as_u64()
             .or_else(|| v.as_str().and_then(|v| v.parse::<u64>().ok()))
     };
-    let height = counter(&chain["blocks"])
-        .or_else(|| counter(&chain["headers"]))
-        .unwrap_or(0);
-    Ok((
-        json!({"name":name,"height":height,"tip_hash":chain["bestblockhash"].as_str().unwrap_or(&"0".repeat(64)).to_ascii_lowercase(),"bits":bits,"network_difficulty":difficulty.to_string(),"initial_block_download":chain["initialblockdownload"].as_bool().unwrap_or(false),"peers":counter(&info["connections"]).unwrap_or(0)}),
-        template,
-    ))
+    let blocks = counter(&chain["blocks"]);
+    let height = blocks.or_else(|| counter(&chain["headers"])).unwrap_or(0);
+    let tip = chain["bestblockhash"].as_str();
+    let initial_block_download = chain["initialblockdownload"].as_bool();
+    let peers = counter(&info["connections"]);
+    // Any field that fell back below a complete answer: a template without
+    // usable bits (failed or not), or no chain name, block count, tip, IBD
+    // flag or peer count.
+    let template_bits = template
+        .get("bits")
+        .and_then(Value::as_str)
+        .is_some_and(|b| scaled_difficulty(b).is_some());
+    let degraded = !template_bits
+        || chain["chain"].as_str().is_none()
+        || blocks.is_none()
+        || tip.is_none()
+        || initial_block_download.is_none()
+        || peers.is_none();
+    Ok(NetworkAnswer {
+        network: json!({"name":name,"height":height,"tip_hash":tip.unwrap_or(&"0".repeat(64)).to_ascii_lowercase(),"bits":bits,"network_difficulty":difficulty.to_string(),"initial_block_download":initial_block_download.unwrap_or(false),"peers":peers.unwrap_or(0)}),
+        degraded,
+    })
+}
+/// One `getnetworkhashps` call: the node's network hashrate in TH/s, or an
+/// error when the call failed or its answer is unusable.
+async fn hashrate_from_node(state: ApiState) -> ApiResult<String> {
+    let value = state
+        .rpc("getnetworkhashps", json!([120, -1, "permissionless"]))
+        .await?;
+    network_hashrate(&value)
+        .ok_or_else(|| ApiError::upstream("qbit RPC getnetworkhashps returned an invalid payload"))
 }
 async fn pool_summary(state: &ApiState) -> ApiResult<Value> {
-    let (mut network, _) = network(state).await?;
-    network["hashrate_ths"] = state
-        .rpc("getnetworkhashps", json!([120, -1, "permissionless"]))
+    let mut network = network(state).await?;
+    network["hashrate_ths"] = remembered_hashrate(state)
         .await
-        .ok()
-        .and_then(|value| network_hashrate(&value))
         .map_or(Value::Null, Value::String);
     let value: Value = sqlx::query_scalar(include_str!("queries/dashboard_pool_snapshot.sql"))
         .bind(network["network_difficulty"].as_str().unwrap())
         .fetch_one(&state.pool)
         .await?;
-    let h3 = hashrate(&value["h3_difficulty"], 10800);
+    let sums = pool_hashrate_sums(state).await?;
+    let h3 = hashrate(&sums["h3_difficulty"], 10800);
     Ok(wrap(
         "pool-summary",
-        json!({"network":network,"pool":{"name":state.config.pool_name,"hashrate_ths":{"h1":hashrate(&value["h1_difficulty"],3600),"h3":h3,"h24":hashrate(&value["h24_difficulty"],86400)},"participants_3h":value["participants_3h"],"blocks_found_total":value["blocks_found_total"],"prism_blocks_total":value["prism_blocks_total"],"blocks_reversed_total":value["blocks_reversed_total"],"blocks_inactive_total":value["blocks_inactive_total"],"total_mined_bits":value["total_mined_bits"],"expected_time_to_block_seconds":eta(&h3,&network["network_difficulty"]),"latest_block":value["latest_block"],"reward_window":{"window_multiplier":8,"requested_window_weight":(big(&network["network_difficulty"])*8u8).to_string(),"oldest_share_accepted_at":value["oldest_share_accepted_at"],"newest_share_accepted_at":value["newest_share_accepted_at"],"included_share_count":value["included_share_count"]}}}),
+        json!({"network":network,"pool":{"name":state.config.pool_name,"hashrate_ths":{"h1":hashrate(&sums["h1_difficulty"],3600),"h3":h3,"h24":hashrate(&sums["h24_difficulty"],86400)},"participants_3h":sums["participants_3h"],"blocks_found_total":value["blocks_found_total"],"prism_blocks_total":value["prism_blocks_total"],"blocks_reversed_total":value["blocks_reversed_total"],"blocks_inactive_total":value["blocks_inactive_total"],"total_mined_bits":value["total_mined_bits"],"expected_time_to_block_seconds":eta(&h3,&network["network_difficulty"]),"latest_block":value["latest_block"],"reward_window":{"window_multiplier":8,"requested_window_weight":(big(&network["network_difficulty"])*8u8).to_string(),"oldest_share_accepted_at":value["oldest_share_accepted_at"],"newest_share_accepted_at":value["newest_share_accepted_at"],"included_share_count":value["included_share_count"]}}}),
     ))
 }
 fn mining_configuration(config: &ApiConfig) -> Value {
@@ -290,37 +478,22 @@ fn mining_configuration(config: &ApiConfig) -> Value {
     )
 }
 async fn miner(state: &ApiState, id: &str) -> ApiResult<Value> {
-    let (network, _) = network(state).await?;
+    let network = network(state).await?;
     let summary: Value =
         sqlx::query_scalar(include_str!("queries/dashboard_miner_share_summary.sql"))
             .bind(id)
             .fetch_one(&state.pool)
             .await?;
-    let reward = reward_leaderboard(
-        state,
-        network["network_difficulty"].as_str().unwrap(),
-        1,
-        1,
-        None,
-        Some(id),
-    )
-    .await?;
-    let share = reward["rows"]
-        .as_array()
-        .and_then(|rows| rows.first())
-        .map(|r| r["share_percent"].clone())
-        .unwrap_or(Value::Null);
+    let reward =
+        miner_reward_share(state, network["network_difficulty"].as_str().unwrap(), id).await?;
+    let share = reward["share_percent"].clone();
     let balance:Value=sqlx::query_scalar("SELECT jsonb_build_object('owed',COALESCE((SELECT sum(owed_balance_sats) FROM qbit_current_owed_balances() WHERE miner_id=$1),0),'lifetime',COALESCE((SELECT sum(c.gross_amount_sats) FROM qbit_payout_carry_forward c JOIN qbit_pool_blocks b USING(block_hash) WHERE c.miner_id=$1 AND c.maturity_state<>'reversed' AND b.chain_state='confirmed' AND b.maturity_state<>'reversed'),0),'pending',COALESCE((SELECT sum(GREATEST(c.onchain_amount_sats-c.settlement_fee_sats,0)) FROM qbit_payout_carry_forward c JOIN qbit_pool_blocks b USING(block_hash) WHERE c.miner_id=$1 AND c.action='onchain' AND c.maturity_state='immature' AND b.chain_state='confirmed' AND b.maturity_state='immature'),0))").bind(id).fetch_one(&state.pool).await?;
     let workers = workers(state, id, 1, 5, None, false).await?;
     let payouts = payouts(state, id, 1, 5, false).await?;
     let expected=sqlx::query_scalar::<_,Value>("SELECT COALESCE(to_jsonb(COALESCE(a.found_block_coinbase_value_sats,(a.audit_bundle#>>'{found_block,coinbase_value_sats}')::bigint)),'null'::jsonb) FROM qbit_pool_blocks b LEFT JOIN qbit_pool_audit_bundles a USING(block_hash) WHERE b.chain_state='confirmed' ORDER BY b.block_height DESC,b.found_at DESC LIMIT 1").fetch_optional(&state.pool).await?.filter(|v|big(v)>BigUint::zero()).unwrap_or(Value::Null);
     let estimated = if !share.is_null() && !expected.is_null() {
-        let part = reward["rows"]
-            .as_array()
-            .and_then(|r| r.first())
-            .map(|r| big(&r["counted_share_difficulty"]))
-            .unwrap_or_default();
-        let total = big(&reward["totals"]["pool_counted_share_difficulty"]);
+        let part = big(&reward["counted_share_difficulty"]);
+        let total = big(&reward["counted_window_weight"]);
         if total.is_zero() {
             Value::Null
         } else {
@@ -413,6 +586,22 @@ fn artifact_link(kind: &str, sha: &str, bytes: Option<usize>) -> Value {
     json!({"kind":kind,"sha256":sha,"url":format!("/public/v1/artifacts/{sha}"),"content_type":"application/json","byte_length":bytes})
 }
 
+/// `state` with every ledger read failing at once, as with no database, for
+/// the tests.
+#[cfg(test)]
+fn without_database(mut state: ApiState) -> ApiState {
+    let reads = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(10))
+        .connect_lazy("postgres://invalid@127.0.0.1:1/invalid")
+        .unwrap();
+    state.pool = reads.clone();
+    state.public_pool = reads;
+    state
+}
+#[cfg(test)]
+mod network_tests;
+#[cfg(test)]
+mod parameter_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

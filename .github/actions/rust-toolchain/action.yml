@@ -8,6 +8,33 @@ description: >-
 runs:
   using: composite
   steps:
+    # The self-hosted runners (docs/prism-e2e-load-ci.md, "Runners") have no
+    # rustup; Blacksmith's and GitHub's images do, and this does nothing there.
+    # rustup-init is pinned by its sha256 (rustup publishes rustup-init.sha256
+    # beside it). The pin is also the default toolchain, which cargo runs
+    # outside this checkout (tests that build a Cargo project in a temporary
+    # directory).
+    - name: Install rustup on the self-hosted runners
+      shell: bash
+      env:
+        RUSTUP_INIT_VERSION: 1.29.3
+        RUSTUP_INIT_SHA256: b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+      run: |
+        set -euo pipefail
+        if [[ "${QBIT_RUNNER_ISOLATED:-}" != 1 ]]; then
+          exit 0
+        fi
+        pin="$(python3 scripts/check_toolchain_pin.py --print-pin)"
+        init="${RUNNER_TEMP}/rustup-init"
+        curl --fail --location --silent --show-error --retry 5 --retry-delay 10 \
+          --output "${init}" \
+          "https://static.rust-lang.org/rustup/archive/${RUSTUP_INIT_VERSION}/x86_64-unknown-linux-gnu/rustup-init"
+        printf '%s  %s\n' "${RUSTUP_INIT_SHA256}" "${init}" | sha256sum --check
+        chmod 0755 "${init}"
+        "${init}" -y --no-modify-path --profile minimal --default-toolchain "${pin}"
+        rm -f "${init}"
+        printf '%s\n' "${CARGO_HOME:-${HOME}/.cargo}/bin" >> "${GITHUB_PATH}"
+
     - name: Install the toolchain named in rust-toolchain.toml
       shell: bash
       run: |
