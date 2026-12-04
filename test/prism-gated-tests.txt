@@ -903,6 +903,8 @@ qbit-prism-server::qbit_prism_server::ledger::difficulty::tests::postgres_a_cust
 qbit-prism-server::qbit_prism_server::ledger::difficulty::tests::postgres_a_hint_statement_sent_late_gets_only_what_is_left_of_the_write_bound
 qbit-prism-server::qbit_prism_server::ledger::difficulty::tests::postgres_a_hint_write_reaches_no_table_but_the_hint_rows
 qbit-prism-server::qbit_prism_server::ledger::difficulty::tests::postgres_a_refused_custom_begin_retires_its_connection
+qbit-prism-server::qbit_prism_server::ledger::difficulty::tests::postgres_a_stalled_hint_releases_its_row_to_the_next_hint
+qbit-prism-server::qbit_prism_server::ledger::difficulty::tests::postgres_a_stalled_hint_transaction_is_ended_by_the_server_and_lets_a_detach_finish
 qbit-prism-server::qbit_prism_server::ledger::difficulty::tests::postgres_a_statement_that_waits_while_it_is_prepared_gets_only_what_is_left_to_run
 qbit-prism-server::qbit_prism_server::ledger::difficulty::tests::postgres_a_write_whose_bound_is_spent_at_checkout_keeps_its_connection
 qbit-prism-server::qbit_prism_server::ledger::instances::live_instance_tests::heartbeat_sql_observes_empty_stale_and_missing_table
