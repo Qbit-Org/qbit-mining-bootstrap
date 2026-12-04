@@ -647,6 +647,7 @@ qbit-prism-server::ledger_single_execution::distinct_hashes_hold_independent_cla
 qbit-prism-server::ledger_single_execution::fanout_journal_timeout_executes_once
 qbit-prism-server::ledger_single_execution::restored_authority_requires_fresh_claim
 qbit-prism-server::ledger_single_execution::superseded_landing_reports_failure
+qbit-prism-server::ledger_wait_metrics::a_nondefault_session_timeout_reaches_the_ledger_sessions
 qbit-prism-server::ledger_wait_metrics::advisory_lock_and_pool_waits_are_recorded_by_outcome
 qbit-prism-server::ledger_wait_metrics::unattached_ledger_keeps_results_and_error_shape
 qbit-prism-server::live_regtest::compact_runtime_tests::real_large_template_first_insertion_resumes_and_mines_with_bounded_jsonb_and_wal
