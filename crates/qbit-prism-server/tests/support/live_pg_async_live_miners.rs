@@ -632,7 +632,7 @@ async fn promotion(f: &mut Fixture, pair: &mut Pair, timeline: &mut Timeline) ->
 
     // The unreplicated interval.
     phase.send_replace(Phase::Gap);
-    pair.replication.fence();
+    pair.replication.fence().await?;
     timeline.mark("replication cut");
     until("standby replay settled after the cut", 15, || async {
         Ok(sqlx::query_scalar::<_, bool>(
@@ -763,11 +763,14 @@ async fn promotion(f: &mut Fixture, pair: &mut Pair, timeline: &mut Timeline) ->
     let held = hold.held(&primary).await?;
     let before_fence = shares(&primary, &schema).await?;
     phase.send_replace(Phase::Fenced);
-    pair.writer.fence();
+    let fenced = pair.writer.fence().await;
     timeline.mark("writers fenced with COMMITs in flight");
-    // The held COMMITs were sent before the fence; they complete on the old
-    // primary for clients that are gone.
+    // The held COMMITs were sent before the fence, which closed every writer
+    // connection before it returned; they complete on the old primary for
+    // clients that are gone. A failed fence is reported once the hold is
+    // open, or the fixture's cleanup would wait for the held COMMITs.
     hold.open().await?;
+    fenced?;
     until(
         "no writer connection left on the old primary",
         15,

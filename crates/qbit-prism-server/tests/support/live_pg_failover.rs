@@ -239,7 +239,7 @@ async fn failover(
             Ok(shares(&standby, &schema).await?.is_superset(&pre_cut))
         })
         .await?;
-        pair.replication.fence();
+        pair.replication.fence().await?;
         timeline.mark("replication cut");
         let at_cut = acknowledged(f)?;
         acknowledged_at_cut = Some(at_cut);
@@ -287,7 +287,7 @@ async fn failover(
         .await?;
     }
     // Fence the old primary first: no writer can reach it from here on.
-    pair.writer.fence();
+    pair.writer.fence().await?;
     timeline.mark("writers fenced");
     for miner in &mut f.miners {
         miner.stop();
@@ -844,9 +844,18 @@ struct Relay {
     /// Milliseconds each target-to-client chunk is held, for connections
     /// accepted while it is non-zero: replication lag, for the #529 drills.
     delay_ms: Arc<AtomicU64>,
+    /// The fence's generation. Each connection's task holds a receiver until
+    /// it has closed the connection, so no receiver left means none open.
     severed: watch::Sender<u64>,
+    /// Write-locked, it holds every severing back, as a connection's task
+    /// that has not run yet does: the window [`Relay::fence`] waits out.
+    severing: Arc<tokio::sync::RwLock<()>>,
     task: JoinHandle<()>,
 }
+
+/// How long a fence may take to close its connections. Each task has only to
+/// run once, so a fence this late is a broken relay.
+const SEVERED_BOUND: Duration = Duration::from_secs(10);
 
 impl Relay {
     async fn open(target: u16) -> Result<Self> {
@@ -856,11 +865,13 @@ impl Relay {
         let fenced = Arc::new(AtomicBool::new(false));
         let delay_ms = Arc::new(AtomicU64::new(0));
         let (severed, _) = watch::channel(0u64);
+        let severing = Arc::new(tokio::sync::RwLock::new(()));
         let task = tokio::spawn({
-            let (target, fenced, severed, delay_ms) = (
+            let (target, fenced, severed, severing, delay_ms) = (
                 target.clone(),
                 fenced.clone(),
                 severed.clone(),
+                severing.clone(),
                 delay_ms.clone(),
             );
             async move {
@@ -873,10 +884,14 @@ impl Relay {
                     }
                     let target = target.load(Ordering::SeqCst);
                     let delay = Duration::from_millis(delay_ms.load(Ordering::SeqCst));
+                    let severing = severing.clone();
                     tokio::spawn(async move {
                         tokio::select! {
-                            _ = generation.changed() => {}
                             _ = async {
+                                let _ = generation.changed().await;
+                                drop(severing.read().await);
+                            } => {}
+                            _ = async move {
                                 if let Ok(mut upstream) =
                                     tokio::net::TcpStream::connect(("127.0.0.1", target)).await
                                 {
@@ -891,6 +906,10 @@ impl Relay {
                                 }
                             } => {}
                         }
+                        // The branch above owned both sockets and went with
+                        // the select, so they are closed before the receiver
+                        // `fence` waits for is dropped.
+                        drop(generation);
                     });
                 }
             }
@@ -901,13 +920,31 @@ impl Relay {
             fenced,
             delay_ms,
             severed,
+            severing,
             task,
         })
     }
 
-    fn fence(&self) {
+    /// Refuse new connections and tell every existing one to close. It may
+    /// still relay until its task next runs.
+    fn sever(&self) {
         self.fenced.store(true, Ordering::SeqCst);
         self.severed.send_modify(|generation| *generation += 1);
+    }
+
+    /// Fence the relay: returns only once every connection it had admitted
+    /// is closed, so nothing the target answers from here on reaches a
+    /// client.
+    async fn fence(&self) -> Result<()> {
+        self.sever();
+        tokio::time::timeout(SEVERED_BOUND, self.severed.closed())
+            .await
+            .with_context(|| {
+                format!(
+                    "{} relay connection(s) still open {SEVERED_BOUND:?} after the fence",
+                    self.severed.receiver_count()
+                )
+            })
     }
 
     fn route_to(&self, target: u16) {
@@ -918,9 +955,59 @@ impl Relay {
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        self.fence();
+        self.sever();
         self.task.abort();
     }
+}
+
+/// The race behind the async promotion drill's "a COMMIT held across the
+/// fence was answered as known" (#697). The drill releases a held COMMIT as
+/// soon as the fence returns, and the server answers accepted for a COMMIT
+/// the database confirmed (`classify_share_append`), so the fence must leave
+/// no connection that could still carry the confirmation. A severing held
+/// back stands in for a relay task the scheduler has not run yet: until it
+/// runs, a reply still crosses the fenced relay, and the fence must not have
+/// returned.
+#[tokio::test]
+async fn a_fence_returns_only_once_no_reply_can_cross_the_relay() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let database = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let relay = Relay::open(database.local_addr()?.port()).await?;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", relay.port)).await?;
+        let (mut backend, _) = database.accept().await?;
+        let held = relay.severing.clone().write_owned().await;
+
+        // Severed but not yet closed: the reply gets through.
+        relay.sever();
+        backend.write_all(b"C").await?;
+        ensure!(
+            client.read_u8().await? == b'C',
+            "the relay did not carry a reply before it closed the connection"
+        );
+        // So the fence is still waiting for it.
+        ensure!(
+            tokio::time::timeout(Duration::from_millis(200), relay.fence())
+                .await
+                .is_err(),
+            "the fence returned with a connection still open"
+        );
+
+        drop(held);
+        relay.fence().await?;
+        // Closed: whatever the database answers now, the client reads the
+        // end of its connection. The write may fail; the read must not see it.
+        let _ = backend.write_all(b"C").await;
+        let mut after = Vec::new();
+        let _ = client.read_to_end(&mut after).await;
+        ensure!(
+            after.is_empty(),
+            "a reply written after the fence reached the client"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("the relay did not answer within 60 seconds")?
 }
 
 /// A JSON-RPC relay in front of qbitd that counts every `submitblock` and,
