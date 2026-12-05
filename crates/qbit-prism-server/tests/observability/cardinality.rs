@@ -30,12 +30,16 @@ async fn every_http_family_and_closed_label_tuple_stays_bounded_under_varied_inp
     assert!(!startup_census
         .series
         .contains("qbit_prism_hashrate_rollup_watermark_lag_seconds"));
-    assert_eq!(startup_census.families.len(), 108);
+    // 111 with #933's accept and authorize failure counters and descriptor
+    // limit gauge.
+    assert_eq!(startup_census.families.len(), 111);
     // 318 with #630's post-offer revision races (2 phases x 2 outcomes), 320
     // with #816's payout-revision listener gauge and counter, 328 with #856's
     // eight difficulty-hint outcomes, 329 with #933's payout_validation_busy
-    // connection refusal reason.
-    assert_eq!(startup_census.series.len(), 329);
+    // connection refusal reason, 337 with #933's four accept failure kinds,
+    // three authorize failure reasons and descriptor limit.
+    assert_eq!(startup_census.series.len(), 337);
+    assert_eq!(sample(&startup, "qbit_prism_process_max_fds"), -1.);
     assert_eq!(sample(&startup, "qbit_prism_tip_poll_age_seconds"), -1.);
     assert_eq!(sample(&startup, "qbit_prism_node_peers"), -1.);
     assert_eq!(
@@ -81,6 +85,12 @@ async fn every_http_family_and_closed_label_tuple_stays_bounded_under_varied_inp
         }
         for reason in ConnectionRefusalReason::ALL {
             metrics.record_connection_refusal(*reason);
+        }
+        for kind in qbit_prism_server::metrics::AcceptFailureKind::ALL {
+            metrics.record_stratum_accept_failure(*kind);
+        }
+        for reason in qbit_prism_server::metrics::AuthorizeFailureReason::ALL {
+            metrics.record_stratum_authorize_failure(*reason);
         }
         for cause in StaleJobCause::ALL {
             metrics.record_stale_job_rejection(*cause);
@@ -158,6 +168,7 @@ async fn every_http_family_and_closed_label_tuple_stays_bounded_under_varied_inp
         metrics.publish_process(known.then_some(ProcessMetrics {
             resident_bytes: iteration,
             open_fds: Some(iteration),
+            max_fds: (iteration % 2 == 0).then_some(1024),
         }));
         // A trim whose resident set procfs could not read is still timed.
         metrics.observe_landing_trim(&qbit_prism_server::memory::Trim {
@@ -188,7 +199,7 @@ async fn every_http_family_and_closed_label_tuple_stays_bounded_under_varied_inp
         let body = running_scrape(router(state.clone()), &[]).await;
         contract::validate(&body, true).unwrap();
         let populated = contract::census(&body).unwrap();
-        assert_eq!(populated.families.len(), 108);
+        assert_eq!(populated.families.len(), 111);
         // 981 since the 3.1 dual writer's peer_sync ORDER_LOCK holder: one
         // more holder's hold histogram, 16 series; 998 with the carry owner
         // guard's state (14), alert (1) and peer check (2) series; 1002 with
@@ -196,8 +207,9 @@ async fn every_http_family_and_closed_label_tuple_stays_bounded_under_varied_inp
         // payout-revision listener gauge and counter; 1116 with #829's seven
         // share append stage histograms (16 each); 1124 with #856's eight
         // difficulty-hint outcomes; 1125 with #933's payout_validation_busy
-        // connection refusal reason.
-        assert_eq!(populated.series.len(), 1125);
+        // connection refusal reason; 1133 with #933's four accept failure
+        // kinds, three authorize failure reasons and descriptor limit.
+        assert_eq!(populated.series.len(), 1133);
         assert_eq!(
             sample(&body, "qbit_prism_tip_poll_age_seconds"),
             if known { elapsed.as_secs_f64() } else { -1. }

@@ -150,6 +150,7 @@ pub fn expected(populated: bool) -> Census {
         "share_ledger_partition_lead_rows",
         "process_resident_memory_bytes",
         "process_open_fds",
+        "process_max_fds",
         "runtime_lag_seconds",
         "metrics_snapshot_available",
         "metrics_snapshot_stale",
@@ -184,6 +185,23 @@ pub fn expected(populated: bool) -> Census {
         &labels(
             "reason",
             "global_limit,username_limit,ip_limit,malformed_frame_budget,unknown_job_budget,authorize_budget,payout_validation_busy",
+        ),
+        &[],
+    );
+    // #933: failures ridden out by the accept loops, and authorizations
+    // whose payout address validation did not complete.
+    result.family(
+        "stratum_accept_failures_total",
+        "counter",
+        &labels("kind", "descriptors,kernel_memory,aborted,other"),
+        &[],
+    );
+    result.family(
+        "stratum_authorize_failures_total",
+        "counter",
+        &labels(
+            "reason",
+            "node_unavailable,node_answer_invalid,session_deadline",
         ),
         &[],
     );

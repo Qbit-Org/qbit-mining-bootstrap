@@ -48,6 +48,8 @@ struct Backend {
     submit_error: Mutex<Option<StratumError>>,
     build_gate: Mutex<Option<Arc<observability::Gate>>>,
     hint_gate: Mutex<Option<Arc<observability::Gate>>>,
+    /// Holds the next `authorize` until released (#933).
+    authorize_gate: Mutex<Option<Arc<observability::Gate>>>,
     authorize_calls: AtomicU32,
     resume_calls: AtomicU32,
 }
@@ -111,6 +113,10 @@ impl MiningBackend for Backend {
     }
     async fn authorize(&self, username: &str) -> Result<Worker, StratumError> {
         self.authorize_calls.fetch_add(1, Ordering::SeqCst);
+        let gate = self.authorize_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
         if !username.starts_with("miner") {
             return Err(StratumError::new(
                 20,
@@ -2653,7 +2659,9 @@ async fn descriptor_exhaustion_child() {
     const FAILED: &str = "Stratum listener accept failed";
     const RECOVERED: &str = "Stratum listener accepting again";
 
-    let (address, _backend, _refresh, shutdown, task) = start(StratumConfig::default()).await;
+    let metrics = Arc::new(qbit_prism_server::metrics::Metrics::default());
+    let (address, _backend, _refresh, shutdown, task) =
+        start_with_metrics(StratumConfig::default(), metrics.clone()).await;
     let mut served = Client::connect(address).await;
     served
         .send(json!({"id":1,"method":"mining.subscribe","params":[]}))
@@ -2722,6 +2730,23 @@ async fn descriptor_exhaustion_child() {
     assert!(
         (1..=pauses + 1).contains(&failures),
         "{failures} failed accepts in {window:?}"
+    );
+    // #933: every one the lines report is counted as a want of descriptors,
+    // with any of a second run that no line has reported yet.
+    let counted = |kind: &str| {
+        let key = format!("qbit_prism_stratum_accept_failures_total{{kind=\"{kind}\"}} ");
+        metrics
+            .render()
+            .lines()
+            .find_map(|line| line.strip_prefix(&key).map(str::to_owned))
+            .unwrap_or_else(|| panic!("no {key}sample"))
+            .parse::<f64>()
+            .unwrap() as u64
+    };
+    let descriptors = counted("descriptors");
+    assert!(
+        descriptors >= failures,
+        "{descriptors} failed accepts counted, {failures} logged"
     );
 
     shutdown.send(true).unwrap();

@@ -40,6 +40,128 @@ pub(crate) async fn time_pool_acquire<T>(
     result
 }
 
+/// At most one log line about failed authorizations per this interval, the
+/// interval of the busy refusals' line and of a Stratum listener's failed
+/// accepts (#933).
+pub const AUTHORIZE_FAILURE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+/// The failed-authorization log line, one text for every line so they can be
+/// found and summed together.
+pub const AUTHORIZE_FAILURE_LINE: &str = "mining.authorize failed: payout address validation did not complete; failed counts the failures since the previous line, split by reason";
+
+/// Failed authorizations one line reports, indexed by
+/// [`AuthorizeFailureReason`].
+pub(super) type AuthorizeFailureCounts = [u64; AuthorizeFailureReason::ALL.len()];
+
+/// The log's account of failed authorizations (#933), by the scheme of the
+/// busy refusals' (`coordinator::payout_identity::BusyReport`): at most one
+/// line per [`AUTHORIZE_FAILURE_REPORT_INTERVAL`], each counting the
+/// failures since the previous line, its own included, by reason. A failure
+/// writes the line when one is due; otherwise a flush writes it once the
+/// interval has passed.
+#[derive(Debug, Default)]
+pub(super) struct AuthorizeFailureReport {
+    /// When the last line was logged.
+    reported_at: Option<tokio::time::Instant>,
+    /// Failures no line has reported yet.
+    unreported: AuthorizeFailureCounts,
+    /// Whether a flush is waiting to report them.
+    flushing: bool,
+}
+
+/// What a failure asks of the log.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AuthorizeFailureLine {
+    /// Write a line now for these failures, this one included.
+    Now(AuthorizeFailureCounts),
+    /// Not due: start the flush that reports this failure.
+    Flush,
+    /// Not due, and a flush already waits to report it.
+    Pending,
+}
+
+/// What a flush does next.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AuthorizeFailureFlush {
+    /// Write a line for these failures; the flush ends.
+    Line(AuthorizeFailureCounts),
+    /// Nothing left to report; the flush ends.
+    Done,
+    /// Wait until a line is due.
+    Until(tokio::time::Instant),
+}
+
+impl AuthorizeFailureReport {
+    /// One failure at `now`.
+    pub(super) fn failed(
+        &mut self,
+        reason: AuthorizeFailureReason,
+        now: tokio::time::Instant,
+    ) -> AuthorizeFailureLine {
+        self.unreported[reason as usize] += 1;
+        if self.due(now) {
+            AuthorizeFailureLine::Now(self.reported(now))
+        } else if std::mem::replace(&mut self.flushing, true) {
+            AuthorizeFailureLine::Pending
+        } else {
+            AuthorizeFailureLine::Flush
+        }
+    }
+
+    /// The flush's next step at `now`. It ends only when nothing is left
+    /// unreported, so every failure is reported at most one interval after
+    /// the line before it.
+    pub(super) fn flush(&mut self, now: tokio::time::Instant) -> AuthorizeFailureFlush {
+        if self.unreported.iter().all(|count| *count == 0) {
+            self.flushing = false;
+            return AuthorizeFailureFlush::Done;
+        }
+        match self
+            .reported_at
+            .map(|at| at + AUTHORIZE_FAILURE_REPORT_INTERVAL)
+        {
+            Some(due) if now < due => AuthorizeFailureFlush::Until(due),
+            _ => {
+                self.flushing = false;
+                AuthorizeFailureFlush::Line(self.reported(now))
+            }
+        }
+    }
+
+    /// No flush could be started: the next failure that finds a line due
+    /// reports these with it.
+    fn flush_abandoned(&mut self) {
+        self.flushing = false;
+    }
+
+    fn due(&self, now: tokio::time::Instant) -> bool {
+        self.reported_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= AUTHORIZE_FAILURE_REPORT_INTERVAL)
+    }
+
+    fn reported(&mut self, now: tokio::time::Instant) -> AuthorizeFailureCounts {
+        self.reported_at = Some(now);
+        std::mem::take(&mut self.unreported)
+    }
+}
+
+fn authorize_failure_report(
+    report: &Mutex<AuthorizeFailureReport>,
+) -> std::sync::MutexGuard<'_, AuthorizeFailureReport> {
+    report.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One line for `failed`; neither a username nor an address is in it.
+fn log_authorize_failures(failed: AuthorizeFailureCounts) {
+    let count = |reason: AuthorizeFailureReason| failed[reason as usize];
+    tracing::warn!(
+        failed = failed.iter().sum::<u64>(),
+        node_unavailable = count(AuthorizeFailureReason::NodeUnavailable),
+        node_answer_invalid = count(AuthorizeFailureReason::NodeAnswerInvalid),
+        session_deadline = count(AuthorizeFailureReason::SessionDeadline),
+        "{AUTHORIZE_FAILURE_LINE}"
+    );
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -245,6 +367,65 @@ impl Metrics {
                 Family::ConnectionRefusals,
                 Labels::One(("reason", reason.as_str())),
             );
+    }
+    /// Exactly once per `accept()` failure a Stratum listener rides out
+    /// (#933), whether or not a log line reports it; never one that stops it.
+    pub fn record_stratum_accept_failure(&self, kind: AcceptFailureKind) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .increment(Family::AcceptFailures, Labels::One(("kind", kind.as_str())));
+    }
+    /// Exactly once per `mining.authorize` answered because its payout
+    /// address validation did not complete (#933), at the branch that makes
+    /// that answer, which this neither changes nor delays. A WARN reports
+    /// these at most once per [`AUTHORIZE_FAILURE_REPORT_INTERVAL`], each line
+    /// counting the failures since the previous one, by reason, so the lines
+    /// add up to the counter. A failure that finds no line due leaves a task
+    /// to write it once one is, so the last of a run is not left unlogged
+    /// until another failure comes.
+    pub fn record_stratum_authorize_failure(&self, reason: AuthorizeFailureReason) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .increment(
+                Family::AuthorizeFailures,
+                Labels::One(("reason", reason.as_str())),
+            );
+        let line = authorize_failure_report(&self.authorize_failures)
+            .failed(reason, tokio::time::Instant::now());
+        match line {
+            AuthorizeFailureLine::Now(failed) => log_authorize_failures(failed),
+            AuthorizeFailureLine::Flush => {
+                let report = self.authorize_failures.clone();
+                let flush = async move {
+                    loop {
+                        let step =
+                            authorize_failure_report(&report).flush(tokio::time::Instant::now());
+                        match step {
+                            AuthorizeFailureFlush::Line(failed) => {
+                                return log_authorize_failures(failed)
+                            }
+                            AuthorizeFailureFlush::Done => return,
+                            AuthorizeFailureFlush::Until(due) => {
+                                tokio::time::sleep_until(due).await
+                            }
+                        }
+                    }
+                };
+                match tokio::runtime::Handle::try_current() {
+                    Ok(runtime) => {
+                        runtime.spawn(
+                            tracing::instrument::WithSubscriber::with_current_subscriber(flush),
+                        );
+                    }
+                    // No runtime to wait in: the next failure due writes the
+                    // line, these failures included.
+                    Err(_) => authorize_failure_report(&self.authorize_failures).flush_abandoned(),
+                }
+            }
+            AuthorizeFailureLine::Pending => {}
+        }
     }
     /// Exactly once per difficulty hint a session offered its listener's
     /// writer, when the hint's fate is known (#856); `count` hints at once

@@ -216,6 +216,17 @@ as typed (addresses the node refused, which resolved to the configured
 fallback, `PRISM_USERNAME_FALLBACK_ADDRESS`), then entries older than five
 minutes, and if it is still full, every entry.
 
+A validation that does not complete is answered `backend-rpc-unavailable` as
+before and counted, by reason, in
+`qbit_prism_stratum_authorize_failures_total` (#933): `node_unavailable` when
+the node's `validateaddress` call fails or gets no reply within
+`PRISM_RPC_TIMEOUT_SECONDS`, `node_answer_invalid` when its reply cannot be
+used, and `session_deadline` when `PRISM_STRATUM_INITIAL_JOB_TIMEOUT_SECONDS`
+passes first. A WARN beginning `mining.authorize failed: payout address
+validation did not complete` reports them at most once per 10 s, its `failed`
+field counting the failures since the previous such line and split by reason,
+so a node outage that fails every authorization costs one line per 10 s.
+
 The per-source cap keys on the address this listener observed, which is the
 last hop. Leave it at 0 unless the deployment preserves miner source addresses.
 This repository has no PROXY-protocol support, so behind a load balancer that

@@ -383,6 +383,34 @@ fn refusal_and_cause_labels_are_closed_and_do_not_touch_share_rejections() {
     assert_eq!(sample(&body, "qbit_prism_rejected_shares_total"), 0.);
 }
 
+/// #933: the accept and authorize failure counters are overlaid on the
+/// cached body at every scrape, as the share refusals are (#581): descriptors
+/// running out can stall the health publisher that refreshes that body.
+#[tokio::test]
+async fn failure_counters_move_while_the_cached_body_is_stale() {
+    let metrics = Arc::new(Metrics::default());
+    let state = state(metrics.clone());
+    state.publish_metrics(metrics.render()).unwrap();
+    metrics.record_stratum_accept_failure(metrics::AcceptFailureKind::Descriptors);
+    metrics.record_stratum_authorize_failure(metrics::AuthorizeFailureReason::NodeUnavailable);
+    // No publication since: only the live overlay can show them.
+    let body = scrape(&state).await;
+    assert_eq!(
+        sample(
+            &body,
+            "qbit_prism_stratum_accept_failures_total{kind=\"descriptors\"}"
+        ),
+        1.
+    );
+    assert_eq!(
+        sample(
+            &body,
+            "qbit_prism_stratum_authorize_failures_total{reason=\"node_unavailable\"}"
+        ),
+        1.
+    );
+}
+
 #[tokio::test]
 async fn process_collector_reads_real_input_and_distinguishes_failure_from_zero() {
     let directory = tempfile::tempdir().unwrap();
@@ -436,17 +464,49 @@ async fn process_collector_reads_real_input_and_distinguishes_failure_from_zero(
         4_194_304.
     );
     assert_eq!(sample(&no_fds, "qbit_prism_process_open_fds"), -1.);
-    // Readable again, then a failed collection: both gauges go unknown.
+    // #933: the descriptor limit is the soft one procfs gives, unknown with
+    // no limits file or no number in its row, and never zero for either.
+    assert_eq!(sample(&moved, "qbit_prism_process_max_fds"), -1.);
+    for (limits, expected) in [
+        (
+            "Limit                     Soft Limit           Hard Limit           Units     \n\
+             Max processes             153247               153247               processes \n\
+             Max open files            1024                 524288               files     \n",
+            1024.,
+        ),
+        (
+            "Max open files            unlimited            unlimited            files     \n",
+            -1.,
+        ),
+        (
+            "Max processes             1024                 1024                 processes \n",
+            -1.,
+        ),
+    ] {
+        std::fs::write(directory.path().join("limits"), limits).unwrap();
+        publish();
+        let body = scrape(&state).await;
+        assert_eq!(
+            sample(&body, "qbit_prism_process_max_fds"),
+            expected,
+            "{limits}"
+        );
+    }
+    std::fs::write(
+        directory.path().join("limits"),
+        "Max open files            1024                 524288               files     \n",
+    )
+    .unwrap();
+    // Readable again, then a failed collection: every gauge goes unknown.
     std::fs::rename(
         directory.path().join("fd.gone"),
         directory.path().join("fd"),
     )
     .unwrap();
     publish();
-    assert_eq!(
-        sample(&scrape(&state).await, "qbit_prism_process_open_fds"),
-        1.
-    );
+    let readable = scrape(&state).await;
+    assert_eq!(sample(&readable, "qbit_prism_process_open_fds"), 1.);
+    assert_eq!(sample(&readable, "qbit_prism_process_max_fds"), 1024.);
     std::fs::write(
         directory.path().join("status"),
         "VmRSS:\tbad kB\nThreads:\t3\n",
@@ -459,6 +519,7 @@ async fn process_collector_reads_real_input_and_distinguishes_failure_from_zero(
         -1.
     );
     assert_eq!(sample(&failed, "qbit_prism_process_open_fds"), -1.);
+    assert_eq!(sample(&failed, "qbit_prism_process_max_fds"), -1.);
     assert_eq!(
         sample(
             &failed,
