@@ -740,7 +740,7 @@ jobs:
     name: Record this tree's pass marker
     needs: [plan, build, run, collate]
     if: needs.plan.outputs.marker_save == 'true' && needs.plan.outputs.skip == 'false'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read

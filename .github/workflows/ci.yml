@@ -40,7 +40,7 @@ jobs:
   tree-marker:
     name: Look up this tree's pass marker
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       actions: read
@@ -147,7 +147,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.14"
 
@@ -292,7 +292,7 @@ jobs:
 
       - name: Set up Python
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.14"
 
@@ -541,7 +541,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.14"
 
@@ -568,7 +568,7 @@ jobs:
         uses: ./.github/actions/pool-runner
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.14"
 
@@ -902,7 +902,7 @@ jobs:
 
       - name: Set up Blacksmith Docker builder
         if: steps.pool.outputs.pool != 'true'
-        uses: useblacksmith/setup-docker-builder@v1
+        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2
 
       # On the self-hosted runners: a BuildKit container held to 8 CPUs by a
       # CFS quota. No layer cache is kept between jobs there.
@@ -990,13 +990,13 @@ jobs:
         run: cargo build --locked -p qbit-prism-server --bin qbit-prism-server
 
       - name: Set up Blacksmith Docker builder
-        uses: useblacksmith/setup-docker-builder@v1
+        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2
 
       # The runtime smoke derives its header-bits assertion from PRISM's own
       # difficulty helpers, so this job needs the same interpreter the unit
       # tests run under rather than whatever the runner image happens to ship.
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.14"
 
@@ -1044,7 +1044,7 @@ jobs:
     name: Record this tree's pass marker
     needs: [tree-marker, lint-compile-compose, python-tests, rust-tests, rust-fmt, rust-clippy, cargo-deny, dockerfile-lint, prism-dual-writer, prism-native-postgres, prism-integration-proof, checks, ckpool-rejects-observability, docker-builds, qbit-runtime-image]
     if: needs.tree-marker.outputs.save == 'true' && needs.tree-marker.outputs.skip == 'false'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -1104,7 +1104,7 @@ jobs:
     name: Record that this tree failed
     needs: [tree-marker, lint-compile-compose, python-tests, rust-tests, rust-fmt, rust-clippy, cargo-deny, dockerfile-lint, prism-dual-writer, prism-native-postgres, prism-integration-proof, checks, ckpool-rejects-observability, docker-builds, qbit-runtime-image]
     if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # Its steps' own timeouts add up to 11 minutes.
     timeout-minutes: 15
     permissions:

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-ARG UBUNTU_VERSION=24.04
+ARG UBUNTU_VERSION=26.04
 
 FROM ubuntu:${UBUNTU_VERSION}
 
