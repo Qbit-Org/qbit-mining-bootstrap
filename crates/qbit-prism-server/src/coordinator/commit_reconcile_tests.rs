@@ -40,6 +40,10 @@ struct NodeState {
     chainwork: u128,
     /// `submitblock` calls answered: offers that reached the node.
     submitted: usize,
+    /// #885: while set, hold every submitted block off the best chain, as
+    /// qbit answers a block that lost a tip race (`inconclusive`), without
+    /// moving the tip.
+    side_chain: bool,
 }
 
 async fn node_reply(
@@ -91,12 +95,15 @@ async fn node_reply(
                     .expect("submitblock carries a hex block"),
             )
             .expect("submitblock carries a hex block");
+            node.submitted += 1;
+            if node.side_chain {
+                return Json(json!({"id":request["id"],"result":"inconclusive","error":null}));
+            }
             node.chain.insert(
                 height + 1,
                 codec::hash_display(&codec::double_sha256(&block[..80])),
             );
             node.chainwork += 1;
-            node.submitted += 1;
             Value::Null
         }
         method => panic!("unexpected commit-reconcile RPC {method}"),
@@ -136,6 +143,7 @@ impl Fixture {
                 chain: BTreeMap::from([(0, "00".repeat(32)), (100, "aa".repeat(32))]),
                 chainwork: 1,
                 submitted: 0,
+                side_chain: false,
             }));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let rpc_url = format!("http://{}/", listener.local_addr()?);
@@ -1314,6 +1322,72 @@ async fn commit_reconcile_block_whose_revision_moves_before_its_commit_is_captur
         );
         ensure!(fixture.rows(&share_id).await? == 1, "credited twice");
         ensure!(fixture.submitblock_calls().await == 1, "offered twice");
+        drop(holder);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+/// #885: a captured share-pass block (#657) answers as its block's
+/// disposition does. A block the node holds only off its best chain lost a
+/// tip race after its offer: `stale-job`, cause `parent_grace`, with no
+/// credit and no persistence WARN, never the `ledger-confirmation-failed`
+/// that feeds the share-append failure warning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn commit_reconcile_captured_block_that_loses_the_tip_race_is_answered_stale_job(
+) -> Result<()> {
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = Fixture::open(&raw, |config| {
+        config.share_commit_timeout = Duration::from_secs(10)
+    })
+    .await?;
+    let outcome = async {
+        let proof = fixture.block_bearing_proof().await?;
+        let (share_id, block_hash) = (proof.share_id.clone(), proof.block_hash.clone());
+        let issued = proof.job.wire.payout_revision;
+        let (mut holder, holder_pid) = fixture.hold_order_lock().await?;
+        let (submitted, log) = fixture.submit(proof);
+        wait_until_blocked(&fixture, holder_pid).await?;
+        let moved = fixture.bump_revision_and_release(&mut holder).await?;
+        ensure!(moved > issued, "the revision did not move past {issued}");
+        until("the captured candidate", || async {
+            Ok(fixture.outbox_state(&block_hash).await?.as_deref() == Some("pending"))
+        })
+        .await?;
+        fixture.node.lock().await.side_chain = true;
+        fixture.drive_candidate().await?;
+        let answered = answer(submitted).await?;
+        ensure!(
+            reason(&answered).as_deref() == Some("stale-job"),
+            "a captured block that lost the tip race was answered {:?}",
+            reason(&answered)
+        );
+        let causes = super::miner_tests::stale_causes::stale_causes(&fixture.coordinator.metrics);
+        ensure!(
+            causes == [0., 0., 1., 0.],
+            "the lost race was not counted under parent_grace: {causes:?}"
+        );
+        ensure!(
+            !log.text().contains("share persistence failed"),
+            "a lost tip race was logged as a database failure:\n{}",
+            log.text()
+        );
+        ensure!(
+            fixture.outbox_state(&block_hash).await?.as_deref() == Some("reconciliation"),
+            "a side-chain block must stay in reconciliation after its offer"
+        );
+        ensure!(
+            fixture.submitblock_calls().await == 1,
+            "offered other than once"
+        );
+        ensure!(
+            fixture.rows(&share_id).await? == 0,
+            "a block off the best chain credited its deferred share"
+        );
         drop(holder);
         Ok::<_, anyhow::Error>(())
     }

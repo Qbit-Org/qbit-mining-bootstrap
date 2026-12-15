@@ -60,9 +60,11 @@ pub(super) enum SaveOutcome {
     /// A block-only proof whose block is stale by the pool's own decision,
     /// not by a ledger failure: its candidate was abandoned before its offer
     /// (a parent change, the #478 overpay ceiling, or capture turned off), or
-    /// it is block-only work, whose share is never credited. Also a
-    /// share-pass append the payout-revision fence refused before any write
-    /// (#675). `stale-job`, with the cause recorded once.
+    /// it is block-only work, whose share is never credited; or its offered
+    /// block lost a tip race the chain decided (#885,
+    /// [`candidate_lost_tip_race`]). Also a share-pass append the
+    /// payout-revision fence refused before any write (#675). `stale-job`,
+    /// with the cause recorded once.
     Superseded(StaleJobCause),
     /// Not known by the acknowledgement deadline; the share may still be
     /// credited.
@@ -212,6 +214,39 @@ fn closed_gate_outcome(closure: Option<GateClosure>, error: anyhow::Error) -> Sa
         }
         Some(GateClosure::DeadlineOrCancelled) | None => SaveOutcome::Failed(error),
     }
+}
+
+/// #885: whether a deferred share's candidate, polled after its offer, lost a
+/// tip race the chain has already decided: settled as a proven orphan (#415),
+/// or kept in reconciliation because the node refused it with a side-chain
+/// reply (`inconclusive`, `duplicate`, `duplicate-inconclusive`: a valid
+/// block that did not become the tip) and the observation after its landing,
+/// or the landing run again after a lost payout-revision race, found it not
+/// active. A proven orphan is the chain's verdict whatever its offer's
+/// outcome, an unknown delivery included, unless the node refused the block
+/// as invalid. Either is the chain's staleness verdict on a block the
+/// ledger recorded and offered, not a ledger failure. Any other refusal reply
+/// (an invalid block), a missing one, or a reason naming a landing refusal or
+/// a post-offer error is not proven a lost race and keeps the strict answer.
+fn candidate_lost_tip_race(
+    state: &str,
+    offer_outcome: Option<&str>,
+    offer_reply: Option<&str>,
+    last_error: Option<&str>,
+) -> bool {
+    let rejected = offer_outcome == Some(OfferOutcome::Rejected.as_str());
+    let side_chain =
+        offer_reply.is_some_and(|reply| crate::ledger::SIDE_CHAIN_REPLIES.contains(&reply));
+    if state == ORPHANED_STATE {
+        return !rejected || side_chain;
+    }
+    state == CandidateState::Reconciliation.as_str()
+        && rejected
+        && side_chain
+        && last_error.is_some_and(|reason| {
+            reason.starts_with(crate::ledger::NOT_ACTIVE_AFTER_OFFER_REASON_PREFIX)
+                || reason.starts_with(crate::ledger::LEFT_ACTIVE_CHAIN_REASON_PREFIX)
+        })
 }
 
 /// A refusal at the append's pre-COMMIT hook: COMMIT was never sent and the
@@ -1558,8 +1593,8 @@ impl Coordinator {
                 let ledger = self.ledger.clone();
                 let (share_id, block_hash) = (share_id.to_owned(), block_hash.to_owned());
                 async move {
-                    sqlx::query_as::<_, (bool, Option<String>, Option<String>, Option<String>)>(
-                        "SELECT EXISTS(SELECT 1 FROM qbit_share_ledger WHERE share_id=$1 AND share_seq>=qbit_prism_share_probe_floor()), (SELECT state FROM qbit_block_candidate_outbox WHERE block_hash=$2), (SELECT offer_outcome FROM qbit_block_candidate_outbox WHERE block_hash=$2), (SELECT last_error FROM qbit_block_candidate_outbox WHERE block_hash=$2)",
+                    sqlx::query_as::<_, (bool, Option<String>, Option<String>, Option<String>, Option<String>)>(
+                        "SELECT EXISTS(SELECT 1 FROM qbit_share_ledger WHERE share_id=$1 AND share_seq>=qbit_prism_share_probe_floor()), (SELECT state FROM qbit_block_candidate_outbox WHERE block_hash=$2), (SELECT offer_outcome FROM qbit_block_candidate_outbox WHERE block_hash=$2), (SELECT last_error FROM qbit_block_candidate_outbox WHERE block_hash=$2), (SELECT offer_reply FROM qbit_block_candidate_outbox WHERE block_hash=$2)",
                     )
                     .bind(share_id)
                     .bind(block_hash)
@@ -1572,7 +1607,7 @@ impl Coordinator {
                 .map(|joined| anyhow::Ok(joined??));
             match poll {
                 Err(_) => break,
-                Ok(Ok((true, _, _, _))) => return SaveOutcome::Accepted,
+                Ok(Ok((true, _, _, _, _))) => return SaveOutcome::Accepted,
                 // A candidate abandoned before its offer never reached the
                 // node: the pool itself decided the block is stale (its
                 // parent changed, the #478 overpay ceiling refused it, or
@@ -1580,7 +1615,7 @@ impl Coordinator {
                 // a proof at submit, never a ledger failure: the ledger wrote
                 // the candidate, and `ledger-confirmation-failed` feeds the
                 // share-append failure warning.
-                Ok(Ok((false, Some(state), _, reason))) if state == "abandoned" => {
+                Ok(Ok((false, Some(state), _, reason, _))) if state == "abandoned" => {
                     return SaveOutcome::Superseded(
                         if reason.as_deref() == Some("parent superseded") {
                             StaleJobCause::ParentGrace
@@ -1589,24 +1624,51 @@ impl Coordinator {
                         },
                     )
                 }
-                // D2b's answer for a candidate the node refused after the
-                // offer (kept in reconciliation with the rejected outcome),
-                // or one the chain proved an orphan after the offer (#415,
-                // terminal with its evidence). It is not a proof:
-                // reconciliation still credits the deferred share if the
-                // block later becomes active, and so does the reorg
-                // reconciler for an orphaned block, from its landed audit.
-                Ok(Ok((false, Some(state), outcome, _)))
+                // #885: a block that lost a tip race after its offer (a
+                // proven orphan, or a side-chain reply the chain observation
+                // confirmed) is stale by the chain's own decision, as a lost
+                // race before the offer is: `stale-job`, cause
+                // `parent_grace`, never a ledger failure. The block was
+                // recorded and offered. It is not a final verdict either:
+                // reconciliation, or the reorg reconciler for an orphan,
+                // still credits the deferred share if the block later
+                // becomes active.
+                Ok(Ok((false, Some(state), outcome, reason, reply)))
+                    if candidate_lost_tip_race(
+                        &state,
+                        outcome.as_deref(),
+                        reply.as_deref(),
+                        reason.as_deref(),
+                    ) =>
+                {
+                    tracing::info!(
+                        share_id,
+                        block_hash,
+                        path = log_path,
+                        state,
+                        reply,
+                        last_error = reason,
+                        "{log_path} proof's block lost a tip race after its offer; answered stale-job"
+                    );
+                    return SaveOutcome::Superseded(StaleJobCause::ParentGrace);
+                }
+                // D2b's answer for any other candidate the node refused after
+                // the offer (kept in reconciliation with the rejected
+                // outcome): an invalid block, or a side-chain block whose
+                // landing or post-offer processing failed. The node's reply
+                // goes into the persistence WARN.
+                Ok(Ok((false, Some(state), outcome, _, reply)))
                     if state == ORPHANED_STATE
                         || (state == CandidateState::Reconciliation.as_str()
                             && outcome.as_deref() == Some(OfferOutcome::Rejected.as_str())) =>
                 {
                     return SaveOutcome::Failed(anyhow::anyhow!(
-                        "block-only proof was not accepted on the active chain"
+                        "{log_path} proof was not accepted on the active chain ({state}, node reply {})",
+                        reply.as_deref().unwrap_or("none")
                     ))
                 }
-                Ok(Ok((false, Some(_), _, _))) => phase = "candidate-pending",
-                Ok(Ok((false, None, _, _))) => {}
+                Ok(Ok((false, Some(_), _, _, _))) => phase = "candidate-pending",
+                Ok(Ok((false, None, _, _, _))) => {}
                 // The candidate is already durable, so a failed read proves
                 // nothing about its credit.
                 Ok(Err(error)) => {

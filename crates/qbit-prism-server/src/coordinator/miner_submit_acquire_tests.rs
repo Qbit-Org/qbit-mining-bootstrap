@@ -626,34 +626,77 @@ async fn block_only_poll_checkout_cancel_and_deadline_stay_unknown() -> Result<(
 
 #[tokio::test]
 async fn block_only_poll_terminal_results_preserve_checkout_success() -> Result<()> {
+    /// The outbox row the poll finds. A rejected row is kept in
+    /// reconciliation with `(offer_reply, last_error)`; the schema requires
+    /// a rejected row's reply.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Disposition {
         Accepted,
         Abandoned,
+        /// A proven orphan whose offer the node accepted (#415).
         Orphaned,
-        Rejected,
+        /// A proven orphan the node had refused as invalid.
+        OrphanedInvalid,
+        /// A proven orphan the node had held off its best chain.
+        OrphanedSideChain,
+        Rejected(&'static str, &'static str),
     }
+    // #885: what the settler writes for a block the observation after its
+    // landing found not active, and for the two post-offer failures.
+    const NOT_ACTIVE: &str = "block is not on the active chain after the offer (node rejected the offer: inconclusive); kept for reconciliation, never offered again";
+    const LANDING_FAILED: &str = "landing failed after the offer (node rejected the offer: inconclusive): test landing refusal";
+    const POST_OFFER_FAILED: &str =
+        "post-offer processing failed (node rejected the offer: inconclusive): test database error";
+    const LEFT_ACTIVE_CHAIN: &str = "block left the active chain (tip test) while its landing retried a lost payout revision race after the offer (node rejected the offer: inconclusive); nothing landed; kept for reconciliation, never offered again";
     for disposition in [
         Disposition::Accepted,
         Disposition::Abandoned,
         Disposition::Orphaned,
-        Disposition::Rejected,
+        Disposition::OrphanedInvalid,
+        Disposition::OrphanedSideChain,
+        // A refusal reply that is not a side-chain block: the pool built an
+        // invalid block. Strict, even with the ordinary not-active reason.
+        Disposition::Rejected("test refusal", NOT_ACTIVE),
+        // A side-chain reply the observation confirmed: a lost tip race.
+        Disposition::Rejected("inconclusive", NOT_ACTIVE),
+        Disposition::Rejected("duplicate", NOT_ACTIVE),
+        Disposition::Rejected("duplicate-inconclusive", NOT_ACTIVE),
+        // The same race, found when the landing ran again after a lost
+        // payout-revision race.
+        Disposition::Rejected("inconclusive", LEFT_ACTIVE_CHAIN),
+        Disposition::Rejected("test refusal", LEFT_ACTIVE_CHAIN),
+        // A side-chain reply whose landing or post-offer processing failed:
+        // not proven a lost race, and possibly the ledger.
+        Disposition::Rejected("inconclusive", LANDING_FAILED),
+        Disposition::Rejected("inconclusive", POST_OFFER_FAILED),
     ] {
         eprintln!("block-only terminal disposition: {disposition:?}");
-        with_database(|h| Box::pin(async move {
-            let mut persist = Box::pin(h.persist(TokioInstant::now()));
-            let held = first_poll(h, &mut persist).await?;
-            match disposition {
-                Disposition::Accepted => {
-                    h.plain.append(h.share.clone(), None).await?;
-                }
-                Disposition::Abandoned | Disposition::Orphaned => {
-                    let state = match disposition {
-                        Disposition::Abandoned => "abandoned",
-                        _ => "orphaned",
-                    };
-                    sqlx::query(
-                        "UPDATE qbit_block_candidate_outbox SET
+        with_database(|h| {
+            Box::pin(async move {
+                let mut persist = Box::pin(h.persist(TokioInstant::now()));
+                let held = first_poll(h, &mut persist).await?;
+                match disposition {
+                    Disposition::Accepted => {
+                        h.plain.append(h.share.clone(), None).await?;
+                    }
+                    Disposition::Abandoned
+                    | Disposition::Orphaned
+                    | Disposition::OrphanedInvalid
+                    | Disposition::OrphanedSideChain => {
+                        let state = match disposition {
+                            Disposition::Abandoned => "abandoned",
+                            _ => "orphaned",
+                        };
+                        let (outcome, reply) = match disposition {
+                            Disposition::Abandoned => (None, None),
+                            Disposition::Orphaned => (Some("unknown"), None),
+                            Disposition::OrphanedSideChain => {
+                                (Some("rejected"), Some("inconclusive"))
+                            }
+                            _ => (Some("rejected"), Some("bad-cb-amount")),
+                        };
+                        sqlx::query(
+                            "UPDATE qbit_block_candidate_outbox SET
                             state=$1,completed_at=clock_timestamp(),candidate=NULL,
                             block_bytes=NULL,window_anchor_ms=NULL,
                             window_prior_balances_sha256=NULL,window_first_share_seq=NULL,
@@ -661,47 +704,80 @@ async fn block_only_poll_terminal_results_preserve_checkout_success() -> Result<
                             window_snapshot_sha256=NULL,
                             offer_reserved_at=CASE WHEN $1='orphaned' THEN clock_timestamp() END,
                             offer_reserved_by=CASE WHEN $1='orphaned' THEN 'test' END,
-                            offer_outcome=CASE WHEN $1='orphaned' THEN 'unknown' END,
+                            offered_at_ms=CASE WHEN $2='rejected' THEN 1234 END,
+                            offer_outcome=$2,offer_reply=$3,
                             last_error='test disposition'",
-                    ).bind(state).execute(&h.side).await?;
-                }
-                Disposition::Rejected => {
-                    sqlx::query(
-                        "UPDATE qbit_block_candidate_outbox SET
+                        )
+                        .bind(state)
+                        .bind(outcome)
+                        .bind(reply)
+                        .execute(&h.side)
+                        .await?;
+                    }
+                    Disposition::Rejected(reply, last_error) => {
+                        sqlx::query(
+                            "UPDATE qbit_block_candidate_outbox SET
                             state='reconciliation',offer_outcome='rejected',
                             offer_reserved_at=clock_timestamp(),offer_reserved_by='test',
-                            offered_at_ms=1234,offer_reply='test refusal',last_error='test refusal'",
-                    ).execute(&h.side).await?;
+                            offered_at_ms=1234,offer_reply=$1,last_error=$2",
+                        )
+                        .bind(reply)
+                        .bind(last_error)
+                        .execute(&h.side)
+                        .await?;
+                    }
                 }
-            }
-            let before = counts(h.metrics());
-            drop(held);
-            let answer = tokio::time::timeout(WAIT, persist).await?;
-            match disposition {
-                Disposition::Accepted => assert!(matches!(answer, SaveOutcome::Accepted)),
-                // Abandoned before its offer: the pool's own staleness
-                // decision, `stale-job`, never a ledger failure (#478).
-                Disposition::Abandoned => assert!(
-                    matches!(
-                        answer,
-                        SaveOutcome::Superseded(crate::metrics::StaleJobCause::PayoutRevision)
+                let before = counts(h.metrics());
+                drop(held);
+                let answer = tokio::time::timeout(WAIT, persist).await?;
+                let lost_race = matches!(
+                    disposition,
+                    Disposition::Orphaned
+                        | Disposition::OrphanedSideChain
+                        | Disposition::Rejected(
+                            "inconclusive" | "duplicate" | "duplicate-inconclusive",
+                            NOT_ACTIVE | LEFT_ACTIVE_CHAIN
+                        )
+                );
+                match disposition {
+                    Disposition::Accepted => assert!(matches!(answer, SaveOutcome::Accepted)),
+                    // Abandoned before its offer: the pool's own staleness
+                    // decision, `stale-job`, never a ledger failure (#478).
+                    Disposition::Abandoned => assert!(
+                        matches!(
+                            answer,
+                            SaveOutcome::Superseded(crate::metrics::StaleJobCause::PayoutRevision)
+                        ),
+                        "abandoned before its offer: {answer:?}"
                     ),
-                    "abandoned before its offer: {answer:?}"
-                ),
-                Disposition::Orphaned | Disposition::Rejected => {
-                    let SaveOutcome::Failed(error) = answer else {
-                        panic!("terminal disposition {disposition:?}: {answer:?}")
-                    };
-                    assert_eq!(
-                        error.to_string(),
-                        "block-only proof was not accepted on the active chain"
-                    );
+                    // #885: a tip race the chain decided after the offer is
+                    // `stale-job`, `parent_grace`, as one lost before it is.
+                    _ if lost_race => assert!(
+                        matches!(
+                            answer,
+                            SaveOutcome::Superseded(crate::metrics::StaleJobCause::ParentGrace)
+                        ),
+                        "lost tip race {disposition:?}: {answer:?}"
+                    ),
+                    _ => {
+                        let SaveOutcome::Failed(error) = answer else {
+                            panic!("terminal disposition {disposition:?}: {answer:?}")
+                        };
+                        let error = error.to_string();
+                        assert!(
+                            error.starts_with(
+                                "block-only proof was not accepted on the active chain"
+                            ),
+                            "{disposition:?}: {error}"
+                        );
+                    }
                 }
-            }
-            assert_eq!(counts(h.metrics()), (before.0 + 1., before.1));
-            drop(tokio::time::timeout(WAIT, h.ledger().pool.acquire()).await??);
-            Ok(())
-        })).await?;
+                assert_eq!(counts(h.metrics()), (before.0 + 1., before.1));
+                drop(tokio::time::timeout(WAIT, h.ledger().pool.acquire()).await??);
+                Ok(())
+            })
+        })
+        .await?;
     }
     Ok(())
 }
