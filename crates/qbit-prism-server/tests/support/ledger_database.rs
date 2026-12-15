@@ -8,13 +8,21 @@
 use anyhow::{anyhow, ensure, Context, Result};
 use percent_encoding::percent_decode_str;
 use sqlx::{postgres::PgPoolOptions, Connection, PgConnection, PgPool};
+use std::fmt;
 use std::io::Write;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Bounds every cleanup that runs from a fresh session.
 const CLEANUP_WAIT: Duration = Duration::from_secs(10);
 /// How long cleanup waits for the fixture's old admin session to end.
 const SESSION_END_MS: i64 = 5_000;
+/// Bounds a whole copy, from the call: the wait for the template's sessions,
+/// ending those that stay, and every CREATE DATABASE it sends.
+const COPY_LIMIT: Duration = Duration::from_secs(30);
+/// How long a copy lets the template's sessions end on their own.
+const COPY_GRACE: Duration = Duration::from_secs(10);
+/// How often a copy looks at its template again.
+const COPY_POLL: Duration = Duration::from_millis(100);
 
 /// The admin session that sent CREATE DATABASE, as the server identifies it,
 /// so cleanup ends exactly that session and never one that reused its PID.
@@ -107,6 +115,385 @@ fn drop_statement(name: &str) -> String {
     format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)")
 }
 
+/// A session `pg_stat_activity` lists on a copy's template database.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemplateSession {
+    pub pid: i32,
+    /// `backend_start`, so a copy ends exactly this session and never one
+    /// that reused its PID.
+    pub started: String,
+    /// None when this role may not see it: see `holds_template`.
+    pub backend_type: Option<String>,
+    pub application_name: String,
+    pub state: String,
+    pub query: String,
+}
+
+impl TemplateSession {
+    /// Whether the copy waits for this session and, after the grace, ends
+    /// it. It leaves two kinds to CREATE DATABASE ... TEMPLATE, neither
+    /// waited for nor ended:
+    /// - An autovacuum worker. PostgreSQL's CountOtherDBBackends, which waits
+    ///   up to 5 s for every other session in 50 passes 100 ms apart, sends
+    ///   SIGTERM to each autovacuum worker on the template on every pass.
+    ///   Only a superuser may end one from SQL, too.
+    /// - A session whose backend type this role may not see: without
+    ///   superuser or pg_read_all_stats, `pg_stat_activity` shows no backend
+    ///   type, start or state for other roles' sessions or for any
+    ///   autovacuum worker. If it is a client, CREATE DATABASE refuses with
+    ///   55006 and the copy sends it again until its limit.
+    fn holds_template(&self) -> bool {
+        self.backend_type
+            .as_deref()
+            .is_some_and(|kind| kind != "autovacuum worker")
+    }
+
+    fn backend_type(&self) -> &str {
+        self.backend_type
+            .as_deref()
+            .unwrap_or("backend type not visible to this role")
+    }
+
+    fn is(&self, other: &Self) -> bool {
+        self.pid == other.pid && self.started == other.started
+    }
+}
+
+impl fmt::Display for TemplateSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "pid {} ({}", self.pid, self.backend_type())?;
+        if !self.application_name.is_empty() {
+            write!(f, " {:?}", self.application_name)?;
+        }
+        match (self.state.is_empty(), self.query.is_empty()) {
+            (true, true) => write!(f, ")"),
+            (true, false) => write!(f, ": {})", self.query),
+            (false, true) => write!(f, ", {})", self.state),
+            (false, false) => write!(f, ", {}: {})", self.state, self.query),
+        }
+    }
+}
+
+/// What a copy does next.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TemplateCopyStep {
+    /// Nothing CREATE DATABASE refuses for is on the template: send it.
+    Create,
+    /// Sessions hold the template, but the grace has not passed, or this
+    /// copy has tried to end each of them and they are still listed.
+    Wait,
+    /// End these: they hold the template past the grace, and this copy has
+    /// not tried to end them yet.
+    End(Vec<TemplateSession>),
+    /// The limit has passed.
+    GiveUp,
+}
+
+/// A copy's next step, from the sessions `listed` on its template, the ones
+/// it has `tried` to end, and the time since it began.
+pub fn template_copy_step(
+    listed: &[TemplateSession],
+    tried: &[TemplateSession],
+    elapsed: Duration,
+    grace: Duration,
+    limit: Duration,
+) -> TemplateCopyStep {
+    if elapsed >= limit {
+        return TemplateCopyStep::GiveUp;
+    }
+    let holding: Vec<&TemplateSession> = listed.iter().filter(|s| s.holds_template()).collect();
+    if holding.is_empty() {
+        return TemplateCopyStep::Create;
+    }
+    if elapsed < grace {
+        return TemplateCopyStep::Wait;
+    }
+    let fresh: Vec<TemplateSession> = holding
+        .into_iter()
+        .filter(|session| !tried.iter().any(|done| done.is(session)))
+        .cloned()
+        .collect();
+    if fresh.is_empty() {
+        TemplateCopyStep::Wait
+    } else {
+        TemplateCopyStep::End(fresh)
+    }
+}
+
+/// Why a copy of `template` to `copy` ran out of time, as it last saw it:
+/// each session still on the template, the sessions it ended, and the
+/// server's last refusal of CREATE DATABASE, if it sent one.
+pub fn template_copy_refusal(
+    copy: &str,
+    template: &str,
+    limit: Duration,
+    listed: &[TemplateSession],
+    ended: &[TemplateSession],
+    refused: Option<&str>,
+) -> String {
+    let still = if listed.is_empty() {
+        "no session".to_owned()
+    } else {
+        listed
+            .iter()
+            .map(|session| {
+                let note = if ended.iter().any(|done| done.is(session)) {
+                    " [ended by this copy, not gone yet]"
+                } else if session.backend_type.is_none() {
+                    " [left to CREATE DATABASE: this role cannot see its backend type]"
+                } else if !session.holds_template() {
+                    " [left to CREATE DATABASE, which ends it]"
+                } else {
+                    ""
+                };
+                format!("{session}{note}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let ended = if ended.is_empty() {
+        "none".to_owned()
+    } else {
+        ended
+            .iter()
+            .map(|session| format!("pid {} ({})", session.pid, session.backend_type()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let last = match refused {
+        Some(refusal) => format!("the last CREATE DATABASE was refused: {refusal}"),
+        None => "no CREATE DATABASE was sent".to_owned(),
+    };
+    format!(
+        "could not copy {template} to {copy} within {limit:?}; still on {template}: {still}; ended by this copy: {ended}; {last}"
+    )
+}
+
+/// The server's refusal of a CREATE DATABASE that a later attempt may get
+/// past: SQLSTATE 55006, a session on the template, or 57014, the copy's own
+/// limit as `statement_timeout`. Either is a server answer, so the CREATE
+/// rolled back and created nothing.
+fn create_refusal(error: &sqlx::Error) -> Option<String> {
+    let error = error.as_database_error()?;
+    if !matches!(error.code().as_deref(), Some("55006" | "57014")) {
+        return None;
+    }
+    Some(
+        match error
+            .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+            .and_then(|error| error.detail())
+        {
+            Some(detail) => format!("{} ({detail})", error.message()),
+            None => error.message().to_owned(),
+        },
+    )
+}
+
+/// How a CREATE DATABASE that did not succeed went wrong.
+enum CreateFailure {
+    /// The statement's own error: its SQLSTATE says what happened, and an
+    /// error without a server reply leaves open whether the database exists.
+    Statement(sqlx::Error),
+    /// Anything else, whose outcome is known: nothing was created, or the
+    /// copy exists and the armed fixture drops it.
+    Known(anyhow::Error),
+}
+
+impl CreateFailure {
+    fn known(error: sqlx::Error) -> Self {
+        Self::Known(error.into())
+    }
+}
+
+/// A copy under way.
+struct TemplateCopy<'a> {
+    template: &'a str,
+    started: Instant,
+    grace: Duration,
+    limit: Duration,
+}
+
+impl TemplateCopy<'_> {
+    fn left(&self) -> Duration {
+        self.limit.saturating_sub(self.started.elapsed())
+    }
+
+    /// Sends `statement`, which creates `copy` from the template, once
+    /// nothing CREATE DATABASE refuses for is on the template: it waits out
+    /// the grace for the sessions there, then ends the ones that stay, and
+    /// any that arrive later. A refused CREATE created nothing, so it is sent
+    /// again under the same name, as long as the limit allows.
+    async fn create_template_copy(
+        &self,
+        connection: &mut PgConnection,
+        copy: &str,
+        statement: &str,
+    ) -> Result<(), CreateFailure> {
+        // The sessions sent an end, and those it reached. Each is sent one
+        // once, so a row the end does not match is not sent another every
+        // 100 ms.
+        let mut tried: Vec<TemplateSession> = Vec::new();
+        let mut ended: Vec<TemplateSession> = Vec::new();
+        let mut refused: Option<String> = None;
+        loop {
+            let listed = self
+                .template_sessions(connection)
+                .await
+                .map_err(CreateFailure::known)?;
+            let elapsed = self.started.elapsed();
+            match template_copy_step(&listed, &tried, elapsed, self.grace, self.limit) {
+                TemplateCopyStep::Create => match self
+                    .create_template_copy_once(connection, statement)
+                    .await?
+                {
+                    None => return Ok(()),
+                    Some(refusal) => refused = Some(refusal),
+                },
+                TemplateCopyStep::End(sessions) => {
+                    eprintln!(
+                        "fixture copy: ending {} session(s) still on {} after {elapsed:?}: {}",
+                        sessions.len(),
+                        self.template,
+                        sessions
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    let signalled = self
+                        .end_template_sessions(connection, &sessions)
+                        .await
+                        .map_err(CreateFailure::known)?;
+                    for session in sessions {
+                        if signalled.contains(&session.pid) {
+                            ended.push(session.clone());
+                        }
+                        tried.push(session);
+                    }
+                }
+                TemplateCopyStep::Wait => {}
+                TemplateCopyStep::GiveUp => {
+                    return Err(CreateFailure::Known(anyhow!(template_copy_refusal(
+                        copy,
+                        self.template,
+                        self.limit,
+                        &listed,
+                        &ended,
+                        refused.as_deref(),
+                    ))))
+                }
+            }
+            tokio::time::sleep(COPY_POLL.min(self.left())).await;
+        }
+    }
+
+    /// One CREATE DATABASE, with what is left of the limit as its
+    /// `statement_timeout`: one that waits on the template still ends by the
+    /// limit, with a server answer, so it never leaves a half-made copy.
+    /// Returns the server's refusal, or None once the copy exists.
+    async fn create_template_copy_once(
+        &self,
+        connection: &mut PgConnection,
+        statement: &str,
+    ) -> Result<Option<String>, CreateFailure> {
+        let left = self.left().max(Duration::from_millis(1));
+        sqlx::raw_sql(&format!("SET statement_timeout = {}", left.as_millis()))
+            .execute(&mut *connection)
+            .await
+            .map_err(CreateFailure::known)?;
+        let refusal = match sqlx::raw_sql(statement).execute(&mut *connection).await {
+            Ok(_) => None,
+            Err(error) => match create_refusal(&error) {
+                Some(refusal) => Some(refusal),
+                None => {
+                    // After a server error the session still answers, so it
+                    // is reset for the drop that follows; a failed reset only
+                    // sends that drop to a fresh session. Without a server
+                    // reply nothing more is sent on it.
+                    if error.as_database_error().is_some() {
+                        let _ = sqlx::raw_sql("RESET statement_timeout")
+                            .execute(&mut *connection)
+                            .await;
+                    }
+                    return Err(CreateFailure::Statement(error));
+                }
+            },
+        };
+        // The admin connection drops the database later, with no limit.
+        if let Err(error) = sqlx::raw_sql("RESET statement_timeout")
+            .execute(&mut *connection)
+            .await
+        {
+            let error = anyhow::Error::from(error);
+            return Err(CreateFailure::Known(match refusal {
+                Some(refusal) => error.context(format!(
+                    "resetting statement_timeout after CREATE DATABASE was refused: {refusal}"
+                )),
+                None => {
+                    error.context("resetting statement_timeout after CREATE DATABASE made the copy")
+                }
+            }));
+        }
+        Ok(refusal)
+    }
+
+    async fn template_sessions(
+        &self,
+        connection: &mut PgConnection,
+    ) -> sqlx::Result<Vec<TemplateSession>> {
+        let rows: Vec<(i32, String, Option<String>, String, String, String)> = sqlx::query_as(
+            "SELECT pid,coalesce(backend_start::text,''),backend_type,\
+             coalesce(application_name,''),coalesce(state,''),left(coalesce(query,''),160) \
+             FROM pg_stat_activity WHERE datname=$1 AND pid<>pg_backend_pid() ORDER BY pid",
+        )
+        .bind(self.template)
+        .fetch_all(&mut *connection)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(pid, started, backend_type, application_name, state, query)| TemplateSession {
+                    pid,
+                    started,
+                    backend_type,
+                    application_name,
+                    state,
+                    query,
+                },
+            )
+            .collect())
+    }
+
+    /// Sends each of `sessions` that is still on the template SIGTERM and
+    /// returns the PIDs that took it.
+    async fn end_template_sessions(
+        &self,
+        connection: &mut PgConnection,
+        sessions: &[TemplateSession],
+    ) -> sqlx::Result<Vec<i32>> {
+        let pids: Vec<i32> = sessions.iter().map(|session| session.pid).collect();
+        let starts: Vec<String> = sessions
+            .iter()
+            .map(|session| session.started.clone())
+            .collect();
+        // In the select list, so only a row the join matched is signalled.
+        let signalled: Vec<(i32, bool)> = sqlx::query_as(
+            "SELECT a.pid,pg_terminate_backend(a.pid) FROM pg_stat_activity a \
+             JOIN unnest($2::int4[],$3::text[]) AS s(pid,started) \
+             ON a.pid=s.pid AND a.backend_start::text=s.started WHERE a.datname=$1",
+        )
+        .bind(self.template)
+        .bind(&pids)
+        .bind(&starts)
+        .fetch_all(&mut *connection)
+        .await?;
+        Ok(signalled
+            .into_iter()
+            .filter_map(|(pid, signalled)| signalled.then_some(pid))
+            .collect())
+    }
+}
+
 impl FixtureDatabase {
     /// Creates a fixture database and a `schema_prefix` schema inside it.
     /// `raw` is the URL the calling test's gate returned.
@@ -125,56 +512,33 @@ impl FixtureDatabase {
     /// A physical copy of this fixture's database, as a fixture of its own
     /// with the same schema: `CREATE DATABASE ... TEMPLATE`, which refuses
     /// while any session is connected to this database, so callers close
-    /// their pools to it first.
+    /// their pools to it first. A session still there after 10 s is
+    /// background work the caller no longer owns, which a busy server can
+    /// take long to see go: the copy ends it, naming it on stderr. The copy
+    /// fails after 30 s, saying what was still in the way.
     pub async fn copy(&self, raw: &str) -> Result<Self> {
-        self.end_template_sessions().await?;
+        self.copy_within(raw, COPY_GRACE, COPY_LIMIT).await
+    }
+
+    /// `copy`, ending what stays on this database after `grace` and failing
+    /// after `limit`, so a regression can run out of time quickly.
+    pub async fn copy_within(&self, raw: &str, grace: Duration, limit: Duration) -> Result<Self> {
+        let source = TemplateCopy {
+            template: &self.name,
+            started: Instant::now(),
+            grace,
+            limit,
+        };
         let (name, _) = generated_names("copy_");
-        Self::create(raw, &name, &self.schema, Some(&self.name)).await
+        Self::create(raw, &name, &self.schema, Some(source)).await
     }
 
-    /// Before a copy: wait up to 10 s for every other session on this
-    /// database to end, then end what remains, naming it on stderr. The
-    /// caller closed its pools; anything left is background work it no
-    /// longer owns, which a busy server can take long to see go.
-    async fn end_template_sessions(&self) -> Result<()> {
-        let started = std::time::Instant::now();
-        let mut ended = false;
-        loop {
-            let sessions: Vec<String> = sqlx::query_scalar(
-                "SELECT format('pid %s, %s, %s: %s',pid,application_name,state,left(query,160)) \
-                 FROM pg_stat_activity WHERE datname=$1 AND pid<>pg_backend_pid()",
-            )
-            .bind(&self.name)
-            .fetch_all(&self.admin)
-            .await?;
-            if sessions.is_empty() {
-                return Ok(());
-            }
-            if started.elapsed() > std::time::Duration::from_secs(10) {
-                ensure!(
-                    !ended,
-                    "sessions on {} outlived pg_terminate_backend: {sessions:?}",
-                    self.name
-                );
-                eprintln!(
-                    "fixture copy: ending {} session(s) still on {} after 10 s: {sessions:?}",
-                    sessions.len(),
-                    self.name
-                );
-                sqlx::query(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-                     WHERE datname=$1 AND pid<>pg_backend_pid()",
-                )
-                .bind(&self.name)
-                .execute(&self.admin)
-                .await?;
-                ended = true;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    }
-
-    async fn create(raw: &str, name: &str, schema: &str, template: Option<&str>) -> Result<Self> {
+    async fn create(
+        raw: &str,
+        name: &str,
+        schema: &str,
+        source: Option<TemplateCopy<'_>>,
+    ) -> Result<Self> {
         ensure!(
             name.strip_prefix("prism_fixture_").is_some_and(|id| {
                 id.len() == 32
@@ -185,10 +549,10 @@ impl FixtureDatabase {
             "{name:?} is not a generated fixture database name"
         );
         let url = fixture_url(raw, name, schema)?;
-        let statement = match template {
-            Some(template) => format!(
+        let statement = match &source {
+            Some(source) => format!(
                 "CREATE DATABASE \"{name}\" TEMPLATE \"{}\"",
-                identifier(template)?
+                identifier(source.template)?
             ),
             None => format!("CREATE DATABASE \"{name}\""),
         };
@@ -235,10 +599,26 @@ impl FixtureDatabase {
             armed: true,
             creation_unknown: false,
         };
-        let created = sqlx::raw_sql(&statement).execute(&mut *connection).await;
+        let created = match &source {
+            Some(source) => {
+                source
+                    .create_template_copy(&mut connection, name, &statement)
+                    .await
+            }
+            None => sqlx::raw_sql(&statement)
+                .execute(&mut *connection)
+                .await
+                .map(drop)
+                .map_err(CreateFailure::Statement),
+        };
         // Return the pool's only connection before any cleanup needs it.
         drop(connection);
-        if let Err(error) = created {
+        let error = match created {
+            Ok(()) => None,
+            Err(CreateFailure::Known(error)) => return Err(fixture.abandon(error).await),
+            Err(CreateFailure::Statement(error)) => Some(error),
+        };
+        if let Some(error) = error {
             let code = error
                 .as_database_error()
                 .and_then(|error| error.code())
@@ -259,7 +639,7 @@ impl FixtureDatabase {
                 ),
                 Some("55006") => error.context(format!(
                     "CREATE DATABASE copies {}, so no other session may be connected to it",
-                    template.unwrap_or("template1")
+                    source.as_ref().map_or("template1", |source| source.template)
                 )),
                 // The server answered, so the CREATE rolled back.
                 Some(_) => error.context(format!("creating fixture database {name}")),
@@ -273,7 +653,7 @@ impl FixtureDatabase {
             };
             return Err(fixture.abandon(error).await);
         }
-        if template.is_some() {
+        if source.is_some() {
             // The copy holds the template's schema already.
             return Ok(fixture);
         }
