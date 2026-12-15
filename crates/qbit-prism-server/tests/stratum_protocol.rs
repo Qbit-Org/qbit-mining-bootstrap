@@ -1455,6 +1455,49 @@ async fn a_retarget_earned_during_a_held_rebuild_rides_the_next_delivery() {
     task.await.unwrap();
 }
 
+// #882: a session that loops difficulty requests no longer has a job built
+// and saved for each one. Each change is applied, the first at once and the
+// rest at most once a second with the latest value, so the jobs it saves are
+// bounded by how long it runs, not by how many requests it sends.
+#[tokio::test]
+async fn a_session_looping_difficulty_requests_saves_a_bounded_number_of_jobs() {
+    let mut config = StratumConfig::default();
+    config.vardiff.enabled = false;
+    let (address, backend, _refresh, shutdown, task) = start(config).await;
+    // A network target the requested share difficulties stay below.
+    backend.network_bits.store(0x1d00ffff, Ordering::Relaxed);
+    let mut client = Client::connect(address).await;
+    client.login("miner.looping").await;
+    let saved_at_login = backend.stored.lock().unwrap().len();
+    let started = Instant::now();
+    let requests: String = (0..200u64)
+        .map(|i| {
+            let difficulty = match i {
+                199 => 0.125,
+                _ if i % 2 == 0 => 0.5,
+                _ => 0.25,
+            };
+            let request =
+                json!({"id":100 + i,"method":"mining.suggest_difficulty","params":[difficulty]});
+            format!("{request}\n")
+        })
+        .collect();
+    client.writer.write_all(requests.as_bytes()).await.unwrap();
+    assert_eq!(client.response(299).await["result"], true);
+    // The last value is applied, within about two seconds.
+    while (client.difficulty - 0.125).abs() > 1e-9 {
+        client.read().await;
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    let saved = backend.stored.lock().unwrap().len() - saved_at_login;
+    assert!(
+        saved as f64 <= 2.0 + elapsed.ceil(),
+        "200 difficulty requests saved {saved} jobs in {elapsed:.3} s"
+    );
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+}
+
 // This runs against an in-memory backend, so it proves only that the frame is
 // forwarded: the credited amount and its timing are covered by
 // `coordinator::d2_below_target_tests` (decision D2b).
