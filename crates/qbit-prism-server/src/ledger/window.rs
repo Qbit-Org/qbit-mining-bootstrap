@@ -1068,6 +1068,17 @@ impl Ledger {
         wrote_candidate: bool,
         pre_commit: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<AppendResult> {
+        // #884: the own log may have been lost (D-8, D-9) while this append
+        // ran past its entry check (`append_checked`): no own row commits
+        // after that unless its COMMIT was already sent. Checked before the
+        // gate, which a found block's `begin_commit` would spend, and before
+        // the duplicate below, which a lost own log refuses as entry does.
+        if self.own_log_lost() {
+            if let Err(error) = tx.rollback().await {
+                tracing::debug!(%error, "rollback after a lost own log failed");
+            }
+            return Err(OwnLogLost.into());
+        }
         if pre_commit.is_some_and(|allow| !allow()) {
             // Release ORDER_LOCK before the refusal is observed.
             if let Err(error) = tx.rollback().await {

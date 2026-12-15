@@ -44,9 +44,9 @@ struct LedgerSessions {
 
 /// Fill the coordinator's ledger pool to its size, read each session's
 /// backend PID, set its `lock_timeout` when one is given, and return them
-/// all to the pool. The pool opens no other session while these live, and
-/// none of these tests makes it retire one, so every statement the
-/// coordinator sends runs on one of these backends.
+/// all to the pool. The pool opens no other session while these live, so
+/// every statement the coordinator sends runs on one of these backends until
+/// a test terminates one (the pool then opens another, outside this set).
 async fn ledger_sessions(fixture: &Fixture, lock_timeout: Option<&str>) -> Result<LedgerSessions> {
     let pool = &fixture.coordinator.ledger.pool;
     let size = pool.options().get_max_connections();
@@ -1318,6 +1318,747 @@ async fn found_block_retry_submission_past_its_tip_refused_by_its_submit_checks_
             reason(&block_answer)
         );
         ensure_nothing_counted(&fixture, &log)
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+// ---------------------------------------------------------------------------
+// #932 §1, §2, §4 and #884: the statement-timeout rule, the enqueue's gate,
+// the own-log fence at the pre-COMMIT hook, and the retry's bounds
+// ---------------------------------------------------------------------------
+
+use super::super::miner_submit::{CandidateSource, FOUND_BLOCK_STATEMENT_TIMEOUT};
+
+/// [`Fixture::submit`], with the found block's retry reading a ledger
+/// `statement_timeout` of `timeout`, the one a test set on the sessions,
+/// in place of the one the coordinator read at start.
+fn submit_with_statement_timeout(
+    fixture: &Fixture,
+    proof: Proof,
+    timeout: Duration,
+) -> (AbortOnDropHandle<Answer>, SharedLog) {
+    let log = SharedLog::default();
+    let coordinator = fixture.coordinator.clone();
+    let Proof {
+        job, submission, ..
+    } = proof;
+    let submit = FOUND_BLOCK_STATEMENT_TIMEOUT.scope(Some(timeout), async move {
+        MiningBackend::submit(
+            &*coordinator,
+            &job.context.worker,
+            &job,
+            submission,
+            false.into(),
+        )
+        .await
+    });
+    (
+        AbortOnDropHandle::new(tokio::spawn(submit.with_subscriber(log.dispatch()))),
+        log,
+    )
+}
+
+/// Set `statement_timeout` and `lock_timeout` on every session of the
+/// coordinator's ledger pool; returns the ones they had.
+async fn ledger_session_timeouts(
+    fixture: &Fixture,
+    statement_timeout: &str,
+    lock_timeout: &str,
+) -> Result<(String, String)> {
+    let pool = &fixture.coordinator.ledger.pool;
+    let mut held = Vec::new();
+    let mut previous = None;
+    for _ in 0..pool.options().get_max_connections() {
+        let mut session = pool.acquire().await?;
+        let current: (String, String) = sqlx::query_as(
+            "SELECT current_setting('statement_timeout'),current_setting('lock_timeout')",
+        )
+        .fetch_one(&mut *session)
+        .await?;
+        previous.get_or_insert(current);
+        sqlx::query(
+            "SELECT set_config('statement_timeout',$1,false),set_config('lock_timeout',$2,false)",
+        )
+        .bind(statement_timeout)
+        .bind(lock_timeout)
+        .execute(&mut *session)
+        .await?;
+        held.push(session);
+    }
+    previous.context("the ledger pool has no session")
+}
+
+/// The coordinator's backend that waits on a lock `holder` holds.
+async fn our_waiting_backend(fixture: &Fixture, holder: i32, ours: &LedgerSessions) -> Result<i32> {
+    let deadline = TokioInstant::now() + PATIENCE;
+    loop {
+        if let Some(pid) = fixture
+            .blocked_by(holder)
+            .await?
+            .into_iter()
+            .find(|pid| ours.pids.contains(pid))
+        {
+            return Ok(pid);
+        }
+        ensure!(
+            TokioInstant::now() < deadline,
+            "no ledger session of the coordinator waited on the lock"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// #932 §1: `ORDER_LOCK` is held past a 400 ms `statement_timeout` (no
+/// `lock_timeout`), so the found block's append is cancelled with 57014
+/// after running the whole timeout: a passing condition, run again, and
+/// recorded and offered once when the lock is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn found_block_retry_share_append_cancelled_by_its_statement_timeout_is_recorded_and_offered_once(
+) -> Result<()> {
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |_| {}).await?;
+    let outcome = async {
+        let proof = fixture.block_bearing_proof().await?;
+        let (share_id, block_hash) = (proof.share_id.clone(), proof.block_hash.clone());
+        let (statement_timeout, lock_timeout) =
+            ledger_session_timeouts(&fixture, "400ms", "0").await?;
+        let (mut holder, _) = fixture.hold_order_lock().await?;
+        let (submitted, log) =
+            submit_with_statement_timeout(&fixture, proof, Duration::from_millis(400));
+        let ran_again = until("the append to time out and run again", || async {
+            Ok(log.text().contains(RAN_AGAIN))
+        })
+        .await;
+        release_order_lock(&mut holder).await?;
+        let answer = answer(submitted).await;
+        ledger_session_timeouts(&fixture, &statement_timeout, &lock_timeout).await?;
+        ran_again.with_context(|| log.text())?;
+        let answer = answer?;
+        ensure!(
+            answer.is_ok(),
+            "the block-bearing share was answered {:?}:\n{}",
+            reason(&answer),
+            log.text()
+        );
+        // With no `lock_timeout`, only the statement timeout ends the wait
+        // (57014), whatever language the server answers in.
+        let text = log.text();
+        ensure!(
+            text.contains(RECORDED_LATER) && text.contains(&block_hash),
+            "the recovered block was not logged with its hash:\n{text}"
+        );
+        ensure_nothing_counted(&fixture, &log)?;
+        ensure!(
+            outbox_rows(&fixture, &block_hash).await? == 1,
+            "expected exactly one outbox row"
+        );
+        ensure!(
+            fixture.rows(&share_id).await? == 1,
+            "expected exactly one credit row"
+        );
+        fixture.drive_candidate().await?;
+        ensure!(
+            fixture.submitblock_calls().await == 1,
+            "offered other than once"
+        );
+        drop(holder);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+/// #932 §1, the control: an operator's `pg_cancel_backend` of the found
+/// block's append, long before its statement timeout, is not run again
+/// (#904's decision stands), and the block is logged and counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn found_block_retry_share_append_cancelled_by_an_operator_is_not_run_again() -> Result<()> {
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |_| {}).await?;
+    let outcome = async {
+        let proof = fixture.block_bearing_proof().await?;
+        let (share_id, block_hash) = (proof.share_id.clone(), proof.block_hash.clone());
+        let sessions = ledger_sessions(&fixture, None).await?;
+        let (mut holder, holder_pid) = fixture.hold_order_lock().await?;
+        let (submitted, log) = fixture.submit(proof);
+        let ours = our_waiting_backend(&fixture, holder_pid, &sessions).await?;
+        let cancelled: bool = sqlx::query_scalar("SELECT pg_cancel_backend($1)")
+            .bind(ours)
+            .fetch_one(&fixture.side)
+            .await?;
+        ensure!(cancelled, "the append's backend could not be cancelled");
+        let answer = answer(submitted).await?;
+        release_order_lock(&mut holder).await?;
+        ensure!(
+            reason(&answer).as_deref() == Some("ledger-confirmation-failed"),
+            "a found block whose append an operator cancelled was answered {:?}",
+            reason(&answer)
+        );
+        ensure_not_run_again(&log)?;
+        ensure_counted(&fixture, &log, &block_hash, "not-transient")?;
+        ensure_unrecorded(&fixture, (&share_id, &block_hash)).await?;
+        drop(holder);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+/// #932 §2: the block-only enqueue's backend is terminated (57P01, a FATAL
+/// reply, as a failover sends) while it waits on `ORDER_LOCK`. Its gate
+/// never let COMMIT be sent, so it is run again, and once the lock is free
+/// the block is enqueued, offered and credited once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn found_block_retry_block_only_enqueue_terminated_before_commit_is_enqueued_and_offered_once(
+) -> Result<()> {
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |_| {}).await?;
+    let outcome = async {
+        let proof = fixture.proof(true).await?;
+        let (share_id, block_hash) = (proof.share_id.clone(), proof.block_hash.clone());
+        let sessions = ledger_sessions(&fixture, None).await?;
+        let (mut holder, holder_pid) = fixture.hold_order_lock().await?;
+        let (submitted, log) = fixture.submit(proof);
+        let ours = our_waiting_backend(&fixture, holder_pid, &sessions).await?;
+        let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(ours)
+            .fetch_one(&fixture.side)
+            .await?;
+        ensure!(terminated, "the enqueue's backend could not be terminated");
+        let ran_again = until("the enqueue to run again", || async {
+            Ok(log.text().contains(RAN_AGAIN))
+        })
+        .await;
+        release_order_lock(&mut holder).await?;
+        ran_again.with_context(|| log.text())?;
+        until("the pending candidate", || async {
+            Ok(fixture.outbox_state(&block_hash).await?.as_deref() == Some("pending"))
+        })
+        .await?;
+        fixture.drive_candidate().await?;
+        let answer = answer(submitted).await?;
+        ensure!(
+            answer.is_ok(),
+            "a block-only proof enqueued on a later attempt was answered {:?}:\n{}",
+            reason(&answer),
+            log.text()
+        );
+        let text = log.text();
+        ensure!(
+            text.contains(RECORDED_LATER) && text.contains(&block_hash),
+            "the recovered block was not logged with its hash:\n{text}"
+        );
+        ensure_nothing_counted(&fixture, &log)?;
+        ensure!(
+            outbox_rows(&fixture, &block_hash).await? == 1,
+            "expected exactly one outbox row"
+        );
+        ensure!(
+            fixture.rows(&share_id).await? == 1,
+            "expected exactly one credit row"
+        );
+        ensure!(
+            fixture.submitblock_calls().await == 1,
+            "offered other than once"
+        );
+        drop(holder);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+/// #932 §2, the control: the block-only enqueue's backend is terminated
+/// inside its COMMIT (a deferred trigger sleeps there). The COMMIT may have
+/// been sent, so the enqueue is followed, never run again, and nothing is
+/// counted: its outcome is unknown, not lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn found_block_retry_block_only_enqueue_terminated_during_commit_is_followed_not_run_again(
+) -> Result<()> {
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |_| {}).await?;
+    let outcome = async {
+        let proof = fixture.proof(true).await?;
+        let block_hash = proof.block_hash.clone();
+        sqlx::raw_sql(
+            "CREATE FUNCTION found_block_enqueue_hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(3); RETURN NULL; END $$; \
+             CREATE CONSTRAINT TRIGGER found_block_enqueue_hold AFTER INSERT ON qbit_block_candidate_outbox \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION found_block_enqueue_hold();",
+        )
+        .execute(&fixture.side)
+        .await?;
+        let started = TokioInstant::now();
+        let (submitted, log) = fixture.submit(proof);
+        let deadline = TokioInstant::now() + PATIENCE;
+        let pid: i32 = loop {
+            let committing = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND upper(btrim(query))='COMMIT'",
+            )
+            .fetch_optional(&fixture.side)
+            .await?;
+            if let Some(pid) = committing {
+                break pid;
+            }
+            ensure!(
+                TokioInstant::now() < deadline,
+                "the enqueue's backend never slept inside COMMIT"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(pid)
+            .fetch_one(&fixture.side)
+            .await?;
+        ensure!(terminated, "the committing backend could not be terminated");
+        let answer = answer(submitted).await?;
+        ensure!(
+            reason(&answer).as_deref() == Some("ledger-outcome-unknown"),
+            "an enqueue terminated in its COMMIT was answered {:?}",
+            reason(&answer)
+        );
+        let text = log.text();
+        ensure!(
+            text.contains("block-only enqueue outcome unknown; following the outbox"),
+            "the enqueue was not followed:\n{text}"
+        );
+        ensure_not_run_again(&log)?;
+        ensure_nothing_counted(&fixture, &log)?;
+        tokio::time::sleep_until(started + Duration::from_millis(3500)).await;
+        ensure!(
+            outbox_rows(&fixture, &block_hash).await? == 0,
+            "a COMMIT terminated before its commit record left an outbox row"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+/// A plain share on `proof`'s job with a header of its own (another
+/// extranonce2), which carries no block: two proofs built alike on one job
+/// would share a header, and the second would be a duplicate.
+fn plain_share_beside(proof: &Proof) -> Result<Proof> {
+    let job = proof.job.clone();
+    let mut submission = (0..200_000u32)
+        .find_map(|nonce| {
+            let submission = job
+                .wire
+                .assemble_submission(
+                    &"01".repeat(EXTRANONCE2_SIZE),
+                    &format!("{:08x}", job.wire.ntime),
+                    &format!("{nonce:08x}"),
+                    None,
+                    0,
+                )
+                .ok()?;
+            submission.share_pass.then_some(submission)
+        })
+        .context("no share in the nonce budget")?;
+    submission.block_pass = false;
+    ensure!(
+        submission.block_hash_hex != proof.block_hash,
+        "the plain share has the found block's header"
+    );
+    Ok(Proof {
+        share_id: format!(
+            "{}:{}",
+            job.context.worker.username, submission.block_hash_hex
+        ),
+        block_hash: submission.block_hash_hex.clone(),
+        job,
+        submission,
+    })
+}
+
+/// #884: the own log is lost while a found block's append waits on
+/// `ORDER_LOCK`, past its entry check. The pre-COMMIT hook refuses it
+/// before its gate, so nothing commits, and the block is logged and counted
+/// `own-log`. A plain share queued the same way commits nothing either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn found_block_retry_share_append_queued_when_the_own_log_is_lost_commits_nothing(
+) -> Result<()> {
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |_| {}).await?;
+    let outcome = async {
+        let proof = fixture.block_bearing_proof().await?;
+        let (share_id, block_hash) = (proof.share_id.clone(), proof.block_hash.clone());
+        let plain = plain_share_beside(&proof)?;
+        let plain_id = plain.share_id.clone();
+        let sessions = ledger_sessions(&fixture, None).await?;
+        let refused = async {
+            let (mut holder, holder_pid) = fixture.hold_order_lock().await?;
+            let (plain_submitted, plain_log) = fixture.submit(plain);
+            let (submitted, log) = fixture.submit(proof);
+            // Both appends are past their entry check, queued on the lock.
+            let deadline = TokioInstant::now() + PATIENCE;
+            while fixture
+                .blocked_by(holder_pid)
+                .await?
+                .iter()
+                .filter(|pid| sessions.pids.contains(pid))
+                .count()
+                < 2
+            {
+                ensure!(
+                    TokioInstant::now() < deadline,
+                    "the appends never queued on the lock"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            fixture.coordinator.ledger.set_own_log_lost(true);
+            release_order_lock(&mut holder).await?;
+            let plain_answer = answer(plain_submitted).await?;
+            let block_answer = answer(submitted).await?;
+            drop(holder);
+            Ok::<_, anyhow::Error>((plain_answer, plain_log, block_answer, log))
+        }
+        .await;
+        fixture.coordinator.ledger.set_own_log_lost(false);
+        let (plain_answer, plain_log, block_answer, log) = refused?;
+        ensure!(
+            reason(&plain_answer).as_deref() == Some("ledger-confirmation-failed"),
+            "a plain share queued when the own log was lost was answered {:?}",
+            reason(&plain_answer)
+        );
+        ensure!(
+            reason(&block_answer).as_deref() == Some("ledger-confirmation-failed"),
+            "a found block queued when the own log was lost was answered {:?}:\n{}",
+            reason(&block_answer),
+            log.text()
+        );
+        ensure!(
+            fixture.rows(&plain_id).await? == 0,
+            "the plain share committed after the own log was lost"
+        );
+        ensure!(
+            !plain_log.text().contains(GAVE_UP),
+            "a plain share was logged as a found block"
+        );
+        ensure_not_run_again(&log)?;
+        ensure_counted(&fixture, &log, &block_hash, "own-log")?;
+        ensure_unrecorded(&fixture, (&share_id, &block_hash)).await
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+/// #884: the same for a block-only enqueue queued on `ORDER_LOCK` when the
+/// own log is lost: it rolls back before its COMMIT, writes no outbox row,
+/// and is counted `own-log`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn found_block_retry_block_only_enqueue_queued_when_the_own_log_is_lost_commits_nothing(
+) -> Result<()> {
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |_| {}).await?;
+    let outcome = async {
+        let proof = fixture.proof(true).await?;
+        let (share_id, block_hash) = (proof.share_id.clone(), proof.block_hash.clone());
+        let sessions = ledger_sessions(&fixture, None).await?;
+        let refused = async {
+            let (mut holder, holder_pid) = fixture.hold_order_lock().await?;
+            let (submitted, log) = fixture.submit(proof);
+            our_waiting_backend(&fixture, holder_pid, &sessions).await?;
+            fixture.coordinator.ledger.set_own_log_lost(true);
+            release_order_lock(&mut holder).await?;
+            let block_answer = answer(submitted).await?;
+            drop(holder);
+            Ok::<_, anyhow::Error>((block_answer, log))
+        }
+        .await;
+        fixture.coordinator.ledger.set_own_log_lost(false);
+        let (block_answer, log) = refused?;
+        ensure!(
+            reason(&block_answer).as_deref() == Some("ledger-confirmation-failed"),
+            "a block-only proof queued when the own log was lost was answered {:?}:\n{}",
+            reason(&block_answer),
+            log.text()
+        );
+        ensure_not_run_again(&log)?;
+        ensure_counted(&fixture, &log, &block_hash, "own-log")?;
+        ensure_unrecorded(&fixture, (&share_id, &block_hash)).await
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+/// #932 §4: a found block's append whose backend is terminated inside its
+/// COMMIT gets a FATAL reply, which proves nothing: it is answered unknown,
+/// not run again (its gate is spent at `Committing`), and not counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn found_block_retry_share_append_terminated_in_commit_is_not_run_again() -> Result<()> {
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |_| {}).await?;
+    let outcome = async {
+        let proof = fixture.block_bearing_proof().await?;
+        let (share_id, block_hash) = (proof.share_id.clone(), proof.block_hash.clone());
+        fixture.hold_commit("PERFORM pg_sleep(3)").await?;
+        let started = TokioInstant::now();
+        let (submitted, log) = fixture.submit(proof);
+        let deadline = TokioInstant::now() + PATIENCE;
+        let pid: i32 = loop {
+            let committing = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND upper(btrim(query))='COMMIT'",
+            )
+            .fetch_optional(&fixture.side)
+            .await?;
+            if let Some(pid) = committing {
+                break pid;
+            }
+            ensure!(
+                TokioInstant::now() < deadline,
+                "the append's backend never slept inside COMMIT"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(pid)
+            .fetch_one(&fixture.side)
+            .await?;
+        ensure!(terminated, "the committing backend could not be terminated");
+        let answer = answer(submitted).await?;
+        ensure!(
+            reason(&answer).as_deref() == Some("ledger-outcome-unknown"),
+            "a found block terminated in its COMMIT was answered {:?}",
+            reason(&answer)
+        );
+        ensure_not_run_again(&log)?;
+        ensure_nothing_counted(&fixture, &log)?;
+        tokio::time::sleep_until(started + Duration::from_millis(3500)).await;
+        ensure!(
+            fixture.rows(&share_id).await? == 0 && outbox_rows(&fixture, &block_hash).await? == 0,
+            "a COMMIT terminated before its commit record left a row"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+/// The found block's retry of `proof`, failing every attempt at once with
+/// a pool timeout, on a paused clock from `elapsed` after its admission:
+/// how many attempts it ran in all, and its log.
+async fn retry_until_it_ends(
+    fixture: &Fixture,
+    proof: &Proof,
+    elapsed: Duration,
+) -> Result<(u32, SharedLog)> {
+    let source = CandidateSource::new(&proof.job, proof.submission.clone(), None);
+    let log = SharedLog::default();
+    let _logging = tracing::dispatcher::set_default(&log.dispatch());
+    tokio::time::pause();
+    let start = tokio::time::Instant::now() - elapsed;
+    let mut retry = fixture
+        .coordinator
+        .found_block_retry(source, &proof.share_id, "share", start);
+    let error: anyhow::Error = sqlx::Error::PoolTimedOut.into();
+    let mut attempts = 1;
+    while attempts <= 64 && retry.next_attempt(&error, None).await.is_some() {
+        attempts += 1;
+    }
+    // Resumed before any check can fail, so the fixture's teardown never
+    // runs on a paused clock.
+    tokio::time::resume();
+    ensure!(attempts <= 64, "the retry did not end");
+    Ok((attempts, log))
+}
+
+/// #932 §4: a failure that returns at once never ends on the window first:
+/// the retry runs 16 attempts in all, then ends `attempts`, logged and
+/// counted.
+#[tokio::test(flavor = "current_thread")]
+async fn found_block_retry_failing_at_once_ends_after_its_attempt_cap() -> Result<()> {
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |_| {}).await?;
+    let outcome = async {
+        let proof = fixture.block_bearing_proof().await?;
+        let (attempts, log) = retry_until_it_ends(&fixture, &proof, Duration::ZERO).await?;
+        ensure!(attempts == 16, "the retry ran {attempts} attempts, not 16");
+        ensure!(
+            log.text().matches(RAN_AGAIN).count() == 15,
+            "expected 15 attempts run again:\n{}",
+            log.text()
+        );
+        ensure_counted(&fixture, &log, &proof.block_hash, "attempts")
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+/// #932 §4: admitted 50 s ago, the retry's pauses (0.25, 0.5, 1, 2, then 4 s)
+/// reach its 60 s window before its attempt cap: it ends `window` after 6
+/// attempts, logged and counted.
+#[tokio::test(flavor = "current_thread")]
+async fn found_block_retry_failing_at_once_ends_at_its_window() -> Result<()> {
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |_| {}).await?;
+    let outcome = async {
+        let proof = fixture.block_bearing_proof().await?;
+        let (attempts, log) =
+            retry_until_it_ends(&fixture, &proof, Duration::from_secs(50)).await?;
+        ensure!(attempts == 6, "the retry ran {attempts} attempts, not 6");
+        ensure_counted(&fixture, &log, &proof.block_hash, "window")
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+/// #932 §4: a block-only proof's first enqueue fails before COMMIT (its
+/// backend is terminated on `ORDER_LOCK`), and the shutdown is signalled
+/// while the retried probe waits on a lock of the share ledger. The probe
+/// then finds no share, but the retry does not go on to its enqueue: no
+/// outbox row is written although `ORDER_LOCK` is free, and the block is
+/// logged and counted `shutdown`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn found_block_retry_block_only_enqueue_stops_after_its_retried_probe_once_shutdown_is_signalled(
+) -> Result<()> {
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |config| config.share_commit_timeout = LONG_DEADLINE).await?;
+    let outcome = async {
+        let signal = attach_shutdown_signal(&fixture)?;
+        let proof = fixture.proof(true).await?;
+        let (share_id, block_hash) = (proof.share_id.clone(), proof.block_hash.clone());
+        let sessions = ledger_sessions(&fixture, None).await?;
+        let (mut holder, holder_pid) = fixture.hold_order_lock().await?;
+        let (submitted, log) = fixture.submit(proof);
+        // The first attempt's probe has run; its enqueue waits on the lock.
+        let ours = our_waiting_backend(&fixture, holder_pid, &sessions).await?;
+        let mut table = fixture.side.begin().await?;
+        let table_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *table)
+            .await?;
+        sqlx::query("LOCK TABLE qbit_share_ledger IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *table)
+            .await?;
+        let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(ours)
+            .fetch_one(&fixture.side)
+            .await?;
+        ensure!(terminated, "the enqueue's backend could not be terminated");
+        // The retried probe waits on the share ledger.
+        let deadline = TokioInstant::now() + PATIENCE;
+        while fixture.blocked_by(table_pid).await?.is_empty() {
+            ensure!(
+                TokioInstant::now() < deadline,
+                "the retried probe never waited on the share ledger:\n{}",
+                log.text()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        signal.send_replace(true);
+        release_order_lock(&mut holder).await?;
+        table.rollback().await?;
+        let answer = answer(submitted).await?;
+        ensure!(
+            reason(&answer).as_deref() == Some("ledger-confirmation-failed"),
+            "the unrecorded block-only proof was answered {:?}",
+            reason(&answer)
+        );
+        ensure!(
+            log.text().matches(RAN_AGAIN).count() == 1,
+            "expected one attempt run again:\n{}",
+            log.text()
+        );
+        ensure_counted(&fixture, &log, &block_hash, "shutdown")?;
+        // Room for an enqueue that went on anyway to take the free lock.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        ensure_unrecorded(&fixture, (&share_id, &block_hash)).await?;
+        drop(holder);
+        drop(signal);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+/// #932 §1: the statement-timeout rule times each attempt from its own
+/// start, not from the share's admission. The first attempt waits out a 1 s
+/// `lock_timeout` and runs again; the second is cancelled by an operator a
+/// moment after it queues, more than 0.9 s (the rule's share of the 1 s
+/// timeout this test gives the retry) after the admission, but long before
+/// its own. It is not run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn found_block_retry_share_append_cancelled_by_an_operator_on_a_later_attempt_is_not_run_again(
+) -> Result<()> {
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = open(&raw, |config| config.share_commit_timeout = LONG_DEADLINE).await?;
+    let outcome = async {
+        let proof = fixture.block_bearing_proof().await?;
+        let (share_id, block_hash) = (proof.share_id.clone(), proof.block_hash.clone());
+        let sessions = ledger_sessions(&fixture, Some("1s")).await?;
+        let (mut holder, holder_pid) = fixture.hold_order_lock().await?;
+        let (submitted, log) =
+            submit_with_statement_timeout(&fixture, proof, Duration::from_secs(1));
+        let cancelled = async {
+            until("the first attempt to run again", || async {
+                Ok(log.text().contains(RAN_AGAIN))
+            })
+            .await?;
+            let ours = our_waiting_backend(&fixture, holder_pid, &sessions).await?;
+            Ok::<bool, anyhow::Error>(
+                sqlx::query_scalar("SELECT pg_cancel_backend($1)")
+                    .bind(ours)
+                    .fetch_one(&fixture.side)
+                    .await?,
+            )
+        }
+        .await;
+        let answer = answer(submitted).await;
+        release_order_lock(&mut holder).await?;
+        restore_lock_timeout(&fixture, &sessions).await?;
+        ensure!(
+            cancelled.with_context(|| log.text())?,
+            "the second attempt's backend could not be cancelled"
+        );
+        let answer = answer?;
+        ensure!(
+            reason(&answer).as_deref() == Some("ledger-confirmation-failed"),
+            "a found block whose later attempt an operator cancelled was answered {:?}:\n{}",
+            reason(&answer),
+            log.text()
+        );
+        ensure!(
+            log.text().matches(RAN_AGAIN).count() == 1,
+            "the cancelled attempt was run again:\n{}",
+            log.text()
+        );
+        ensure_counted(&fixture, &log, &block_hash, "not-transient")?;
+        ensure_unrecorded(&fixture, (&share_id, &block_hash)).await?;
+        drop(holder);
+        Ok::<_, anyhow::Error>(())
     }
     .await;
     settle(outcome, fixture.close().await)
