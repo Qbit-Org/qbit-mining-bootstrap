@@ -68,13 +68,46 @@ fn a_statement_with_less_than_a_millisecond_left_is_not_sent_rather_than_given_z
     );
     // Whatever is set reads at least 1.
     for left in [ms(1), Duration::from_micros(1_999), ms(450)] {
-        let statement = begin_statement(left);
-        assert!(!statement.ends_with("= 0"), "{statement}");
+        let statement = begin_statement(left, deadline.idle);
+        assert!(!statement.contains("= 0;"), "{statement}");
     }
     assert_eq!(
-        begin_statement(ms(1)),
-        "BEGIN; SET LOCAL statement_timeout = 1; SET LOCAL synchronous_commit = local"
+        begin_statement(ms(1), smallest.idle),
+        "BEGIN; SET LOCAL statement_timeout = 1; SET LOCAL idle_in_transaction_session_timeout = 1000; SET LOCAL synchronous_commit = local"
     );
+}
+
+// #930: PostgreSQL ends a hint's session once its transaction has waited
+// longer than this for the writer's next statement. Never 0, which disables
+// it; never under the bound, so a wait it ends has already outlasted the
+// writer's bound; at least a second, so a bound configured down to a
+// millisecond does not end sessions at one slow round trip; and no larger
+// than PostgreSQL takes.
+#[test]
+fn a_hint_transactions_idle_bound_is_its_write_bound_and_at_least_a_second() {
+    let start = Instant::now();
+    let idle = |bound: Duration| HintDeadline::starting(start, bound).idle;
+    assert_eq!(idle(ms(500)), ms(1_000));
+    assert_eq!(idle(ms(1)), ms(1_000));
+    assert_eq!(idle(Duration::ZERO), ms(1_000));
+    assert_eq!(idle(ms(1_000)), ms(1_000));
+    assert_eq!(idle(ms(2_000)), ms(2_000));
+    // Rounded up to whole milliseconds, never down under the bound.
+    assert_eq!(idle(Duration::from_micros(1_500_001)), ms(1_501));
+    assert_eq!(
+        idle(Duration::from_secs(40 * 86_400)),
+        ms(MAX_STATEMENT_TIMEOUT_MS)
+    );
+    assert_eq!(idle(Duration::MAX), ms(MAX_STATEMENT_TIMEOUT_MS));
+    for millis in [0, 1, 450, 999, 1_001, 30_000, 2_147_483_647, 2_147_483_648] {
+        let bound = ms(millis);
+        let set = idle(bound);
+        assert!(set >= ms(1_000) && set <= ms(MAX_STATEMENT_TIMEOUT_MS));
+        assert!(set >= bound.min(ms(MAX_STATEMENT_TIMEOUT_MS)), "{bound:?}");
+    }
+    // It is the one the transaction sets, in milliseconds.
+    assert!(begin_statement(ms(450), idle(ms(500)))
+        .contains("; SET LOCAL idle_in_transaction_session_timeout = 1000; "));
 }
 
 // Each statement's timeout comes from what is left when it is sent. The
@@ -643,17 +676,19 @@ async fn postgres_a_custom_begin_that_completes_returns_its_connection_at_the_po
             let pool = &db.ledger.pool;
             let mut connection = pool.acquire().await?;
             let (pid, default): (i32, String) =
-                sqlx::query_as("SELECT pg_backend_pid(),current_setting('statement_timeout')||' '||current_setting('synchronous_commit')")
+                sqlx::query_as("SELECT pg_backend_pid(),current_setting('statement_timeout')||' '||current_setting('idle_in_transaction_session_timeout')||' '||current_setting('synchronous_commit')")
                     .fetch_one(&mut *connection)
                     .await?;
             let mut custom = CustomBegin::checked_out(connection);
             {
-                let mut tx = custom.custom_begin(begin_statement(ms(1234))).await?;
+                let mut tx = custom
+                    .custom_begin(begin_statement(ms(1234), ms(5678)))
+                    .await?;
                 let inside: String =
-                    sqlx::query_scalar("SELECT current_setting('statement_timeout')||' '||current_setting('synchronous_commit')")
+                    sqlx::query_scalar("SELECT current_setting('statement_timeout')||' '||current_setting('idle_in_transaction_session_timeout')||' '||current_setting('synchronous_commit')")
                         .fetch_one(&mut *tx)
                         .await?;
-                ensure!(inside == "1234ms local", "{inside}");
+                ensure!(inside == "1234ms 5678ms local", "{inside}");
             }
             drop(custom);
             ensure!(
@@ -674,7 +709,7 @@ async fn postgres_a_custom_begin_that_completes_returns_its_connection_at_the_po
                 );
                 let mut next = pool.acquire().await?;
                 let (again, setting): (i32, String) =
-                    sqlx::query_as("SELECT pg_backend_pid(),current_setting('statement_timeout')||' '||current_setting('synchronous_commit')")
+                    sqlx::query_as("SELECT pg_backend_pid(),current_setting('statement_timeout')||' '||current_setting('idle_in_transaction_session_timeout')||' '||current_setting('synchronous_commit')")
                         .fetch_one(&mut *next)
                         .await?;
                 if again == pid {
@@ -772,11 +807,12 @@ async fn postgres_a_write_whose_bound_is_spent_at_checkout_keeps_its_connection(
     .await
 }
 
-/// The pool's own `statement_timeout` and `synchronous_commit`, as the
-/// fixture's tests read them: `<timeout> <level>`.
+/// The pool's own `statement_timeout`, `idle_in_transaction_session_timeout`
+/// and `synchronous_commit`, as the fixture's tests read them: `<timeout>
+/// <idle timeout> <level>`.
 async fn pool_settings(pool: &PgPool) -> Result<String> {
     let settings: String = sqlx::query_scalar(
-        "SELECT current_setting('statement_timeout')||' '||current_setting('synchronous_commit')",
+        "SELECT current_setting('statement_timeout')||' '||current_setting('idle_in_transaction_session_timeout')||' '||current_setting('synchronous_commit')",
     )
     .fetch_one(pool)
     .await?;
@@ -785,8 +821,10 @@ async fn pool_settings(pool: &PgPool) -> Result<String> {
 }
 
 // A committed hint leaves its connection as the pool keeps it: its
-// `statement_timeout` and its `synchronous_commit` (`remote_apply` here) are
-// the pool's again, not the hint's.
+// `statement_timeout`, its `idle_in_transaction_session_timeout` (#930: a
+// share append on the same pool idles between its statements) and its
+// `synchronous_commit` (`remote_apply` here) are the pool's again, not the
+// hint's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_a_committed_hint_leaves_its_connection_at_the_pools_settings() -> Result<()> {
     run(|db| {
@@ -816,7 +854,7 @@ async fn postgres_a_committed_hint_leaves_its_connection_at_the_pools_settings()
             ensure!(hint.as_ref().map(|hint| hint.difficulty) == Some(32.0), "{hint:?}");
             ensure!(returned(pool).await, "the hint's connection never returned");
             let mut connection = pool.acquire().await?;
-            let (pid, settings): (i32, String) = sqlx::query_as("SELECT pg_backend_pid(),current_setting('statement_timeout')||' '||current_setting('synchronous_commit')")
+            let (pid, settings): (i32, String) = sqlx::query_as("SELECT pg_backend_pid(),current_setting('statement_timeout')||' '||current_setting('idle_in_transaction_session_timeout')||' '||current_setting('synchronous_commit')")
                 .fetch_one(&mut *connection)
                 .await?;
             ensure!(pid != other, "the hint ran on the held connection");
@@ -846,6 +884,280 @@ async fn postgres_a_hint_write_reaches_no_table_but_the_hint_rows() -> Result<()
                 (triggers, rules, referencing) == (0, 0, 0),
                 "qbit_worker_difficulty has {triggers} triggers, {rules} rules and {referencing} referencing keys"
             );
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// The ledger's one backend idle inside a transaction: the stalled hint's.
+async fn stalled(db: &Database) -> Result<i32> {
+    let pids: Vec<i32> = sqlx::query_scalar(
+        "SELECT pid FROM pg_stat_activity WHERE application_name=$1 AND state='idle in transaction'",
+    )
+    .bind(&db.application)
+    .fetch_all(&db.admin)
+    .await?;
+    ensure!(pids.len() == 1, "not one stalled hint: {pids:?}");
+    Ok(pids[0])
+}
+
+/// Stalled backend `pid` as the share-archive runbook reads it, in one
+/// query: its last statement, each relation lock it holds as `<relation>
+/// <mode>` (an empty name where `pg_class` names none), and how many
+/// advisory locks it holds.
+struct StalledState {
+    last: String,
+    locks: Vec<String>,
+    advisory: i64,
+}
+
+async fn stalled_state(db: &Database, pid: i32) -> Result<StalledState> {
+    let (last, locks, advisory) = sqlx::query_as(
+        "SELECT a.query,array(SELECT coalesce(c.relname::text,'')||' '||l.mode FROM pg_locks l LEFT JOIN pg_class c ON c.oid=l.relation WHERE l.pid=a.pid AND l.granted AND l.locktype='relation' ORDER BY 1),(SELECT count(*) FROM pg_locks l WHERE l.pid=a.pid AND l.locktype='advisory') FROM pg_stat_activity a WHERE a.pid=$1",
+    )
+    .bind(pid)
+    .fetch_optional(&db.admin)
+    .await?
+    .context("the stalled hint's session ended before it was read")?;
+    Ok(StalledState {
+        last,
+        locks,
+        advisory,
+    })
+}
+
+/// The share-archive runbook (docs/prism-ledger-ops.md, "If
+/// `share-archive detach` waits") tells a stalled hint by every relation it
+/// locks having a name that starts with one of these, ...
+const HINT_RELATIONS: [&str; 5] = [
+    "qbit_share_ledger",
+    "qbit_prism_share_partitions",
+    "qbit_prism_cluster",
+    "qbit_ledger_writer_lease",
+    "qbit_worker_difficulty",
+];
+
+/// ... by its last statement starting with one of these, which only a hint
+/// runs (not the write guard or the `set_config` re-arm, which other ledger
+/// transactions run too), ...
+const HINT_LAST_STATEMENTS: [&str; 4] = [
+    "SELECT floor(extract(epoch FROM accepted_at)*1000)::bigint FROM qbit_share_ledger",
+    "INSERT INTO qbit_worker_difficulty",
+    "UPDATE qbit_worker_difficulty",
+    "SELECT difficulty::text AS difficulty,",
+];
+
+/// ... and by its holding no advisory lock, as settlement, landing and the
+/// share append hold `ORDER_LOCK` and `SETTLEMENT_LOCK`. Whether a stalled
+/// hint's `state` meets these three; that the detach waits for it, the
+/// runbook's other condition, the detach test checks itself. The rules are
+/// restated here, not the runbook's queries run, which list only sessions
+/// idle for 30 s.
+fn the_runbook_tells_a_hint(state: &StalledState) -> Result<()> {
+    let other: Vec<_> = state
+        .locks
+        .iter()
+        .filter(|lock| {
+            let relation = lock.split(' ').next().unwrap_or_default();
+            !HINT_RELATIONS.iter().any(|name| relation.starts_with(name))
+        })
+        .collect();
+    ensure!(
+        other.is_empty(),
+        "the runbook would not tell this hint by its locks: {other:?}"
+    );
+    ensure!(
+        HINT_LAST_STATEMENTS
+            .iter()
+            .any(|statement| state.last.starts_with(statement)),
+        "the runbook would not tell this hint by its last statement: {}",
+        state.last
+    );
+    ensure!(
+        state.advisory == 0,
+        "the stalled hint holds {} advisory locks",
+        state.advisory
+    );
+    Ok(())
+}
+
+// The runbook's hint-only statements are this module's: every statement a
+// hint can stall after, bar the write guard and the re-arm (which other
+// ledger transactions run too and the runbook escalates), starts with one of
+// them, so a change to a hint statement that would leave the runbook stale
+// fails here.
+#[test]
+fn the_runbook_tells_a_hint_by_statements_only_a_hint_runs() {
+    for sql in [
+        ACCEPTED_AT_RECENT_SQL,
+        ACCEPTED_AT_SQL,
+        RECORD_SQL,
+        LOWER_SQL,
+        READ_SQL,
+    ] {
+        assert!(
+            HINT_LAST_STATEMENTS
+                .iter()
+                .any(|statement| sql.starts_with(statement)),
+            "{sql}"
+        );
+    }
+    for shared in [GUARD_SQL.as_str(), REARM_SQL] {
+        assert!(
+            !HINT_LAST_STATEMENTS
+                .iter()
+                .any(|statement| shared.starts_with(statement)),
+            "{shared}"
+        );
+    }
+}
+
+// #930: a hint whose writer stops sending mid-transaction holds what its
+// statements locked. Here the transaction is held open after its evidence
+// probes and nothing more is sent (held, not dropped: a dropped one's
+// `ROLLBACK` would still be sent by the pool's release ping), which the
+// server cannot tell from a lost or paused frontend host or a network path
+// that drops packets. The probes hold `ACCESS SHARE` on the share ledger and
+// its partitions, which `DETACH PARTITION ... CONCURRENTLY` waits for.
+// PostgreSQL ends the session once the transaction has idled its bound, at
+// least a second, and the detach finishes; before, the transaction stayed
+// open until the session ended (up to about 2 h 11 min at stock keepalive
+// settings, never for a hung frontend process). A 2 s bound leaves a slow
+// machine time for the checks while the hint is held; the 1 s floor is
+// pinned by the unit test and by the row test below.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_a_stalled_hint_transaction_is_ended_by_the_server_and_lets_a_detach_finish(
+) -> Result<()> {
+    run(|db| {
+        Box::pin(async move {
+            let schema = &db.schema;
+            let partition = "qbit_share_ledger_p0";
+            let attached = format!("SELECT EXISTS(SELECT 1 FROM pg_inherits WHERE inhparent='{schema}.qbit_share_ledger'::regclass AND inhrelid='{schema}.{partition}'::regclass)");
+            let before: bool = sqlx::query_scalar(&attached).fetch_one(&db.admin).await?;
+            ensure!(before, "{partition} is not attached");
+            let mut connection = CustomBegin::checked_out(db.ledger.acquire().await?);
+            let bound = Duration::from_secs(2);
+            let mut tx =
+                HintTransaction::open_hint(&mut connection, HintDeadline::after(bound)).await?;
+            let found = tx.hint_evidence_at_ms("worker:absent").await?;
+            // The server's timer started as it sent the last probe's reply.
+            let idle_since = Instant::now();
+            ensure!(found.is_none(), "{found:?}");
+            let pid = stalled(db).await?;
+            let state = stalled_state(db, pid).await?;
+            for relation in ["qbit_share_ledger", partition] {
+                ensure!(
+                    state.locks.contains(&format!("{relation} AccessShareLock")),
+                    "no ACCESS SHARE on {relation}: {:?}",
+                    state.locks
+                );
+            }
+            the_runbook_tells_a_hint(&state)?;
+            let ddl = format!("ALTER TABLE {schema}.qbit_share_ledger DETACH PARTITION {schema}.{partition} CONCURRENTLY");
+            let detach = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+                let admin = db.admin.clone();
+                let ddl = ddl.clone();
+                async move { sqlx::raw_sql(&ddl).execute(&admin).await }
+            }));
+            // The detach marked the partition and now waits for the hint.
+            tokio::time::timeout(ms(1_500), async {
+                loop {
+                    let waits: Option<bool> = sqlx::query_scalar("SELECT $1=ANY(pg_blocking_pids(pid)) FROM pg_stat_activity WHERE query=$2 AND wait_event_type='Lock' AND wait_event='virtualxid'")
+                        .bind(pid)
+                        .bind(&ddl)
+                        .fetch_optional(&db.admin)
+                        .await?;
+                    if waits == Some(true) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(ms(5)).await;
+                }
+            })
+            .await
+            .context("the detach did not wait for the stalled hint")??;
+            ensure!(!detach.is_finished(), "the detach did not wait");
+            ensure!(
+                db.gone(pid).await?,
+                "the stalled hint's session outlived its idle bound"
+            );
+            // Not before the idle bound (less the last reply's way here),
+            // and not long after it.
+            let ended = idle_since.elapsed();
+            ensure!(
+                ended >= bound - ms(100) && ended < bound + ms(3_000),
+                "ended {ended:?} after the hint idled, under a {bound:?} idle bound"
+            );
+            tokio::time::timeout(Duration::from_secs(5), detach)
+                .await
+                .context("the detach still waits")???;
+            let after: bool = sqlx::query_scalar(&attached).fetch_one(&db.admin).await?;
+            ensure!(!after, "{partition} is still attached");
+            // The server closed the connection: the pool's release ping
+            // finds it so and drops it.
+            drop(tx);
+            Ok(())
+        })
+    })
+    .await
+}
+
+// #930, the row a stalled hint changed: a decrease whose writer stops
+// sending after its update holds the hint row's lock. PostgreSQL ends the
+// stalled session at its idle bound and rolls the update back, so the next
+// hint for that worker, under a 3 s bound, lowers the committed row and
+// commits; before, it waited for the lock until its own timeout ended it.
+// The stalled, earlier write loses: its value is never committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_a_stalled_hint_releases_its_row_to_the_next_hint() -> Result<()> {
+    run(|db| {
+        Box::pin(async move {
+            db.ledger
+                .record_worker_difficulty("primary", "rig", 64.0, now_ms())
+                .await?;
+            let mut connection = CustomBegin::checked_out(db.ledger.acquire().await?);
+            let mut tx =
+                HintTransaction::open_hint(&mut connection, HintDeadline::after(ms(300))).await?;
+            tx.hint_guard().await?;
+            tx.run_hint_statement(LOWER_SQL, |query| {
+                query.bind("primary").bind("rig").bind("32")
+            })
+            .await?;
+            let idle_since = Instant::now();
+            let pid = stalled(db).await?;
+            the_runbook_tells_a_hint(&stalled_state(db, pid).await?)?;
+            let next = db
+                .ledger
+                .write_worker_difficulty_hint(
+                    "primary",
+                    "rig",
+                    48.0,
+                    None,
+                    900,
+                    HintDeadline::after(Duration::from_secs(3)),
+                )
+                .await
+                .context("the next hint did not commit")?;
+            let waited = idle_since.elapsed();
+            // Lowered from the committed 64, not the stalled 32.
+            ensure!(
+                next.as_ref().map(|hint| hint.difficulty) == Some(48.0),
+                "{next:?}"
+            );
+            ensure!(
+                waited >= ms(600),
+                "the next hint did not wait for the stalled row ({waited:?})"
+            );
+            ensure!(
+                db.gone(pid).await?,
+                "the stalled hint's session is still open"
+            );
+            let kept = db.ledger.worker_difficulty("primary", "rig", 900).await?;
+            ensure!(
+                kept.as_ref().map(|hint| hint.difficulty) == Some(48.0),
+                "{kept:?}"
+            );
+            drop(tx);
             Ok(())
         })
     })

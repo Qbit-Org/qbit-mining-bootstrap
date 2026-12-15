@@ -494,6 +494,8 @@ pub fn prepare() -> Result<impl std::future::Future<Output = Result<()>>> {
 }
 
 async fn run(command: Command, transition: Option<(Config, Config)>) -> Result<()> {
+    // #886: before any command opens a PostgreSQL connection.
+    crate::ledger::Ledger::install_tcp_liveness();
     match command {
         Command::Run => {
             config::check_environment()?;
