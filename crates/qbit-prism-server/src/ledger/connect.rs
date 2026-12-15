@@ -5,6 +5,7 @@ use sqlx::PgConnection;
 
 mod acquire;
 mod liveness;
+mod session_settings;
 
 const SESSION_ALLOCATION_ATTEMPTS: usize = 1024;
 /// How long a ledger checkout may wait for a connection.
@@ -364,21 +365,10 @@ impl Ledger {
     ) -> Result<Self> {
         Self::install_tcp_liveness();
         ensure!(!instance_id.is_empty(), "instance ID must not be empty");
-        let timeout_setting = |name: &str, default: u64| -> Result<String> {
-            let millis = std::env::var(name)
-                .ok()
-                .map(|value| value.parse::<u64>())
-                .transpose()?
-                .unwrap_or(default);
-            ensure!(
-                (1..=600_000).contains(&millis),
-                "{name} must be between 1 and 600000 milliseconds"
-            );
-            Ok(millis.to_string())
-        };
-        let statement_timeout = timeout_setting("PRISM_DATABASE_STATEMENT_TIMEOUT_MS", 15_000)?;
-        let lock_timeout = timeout_setting("PRISM_DATABASE_LOCK_TIMEOUT_MS", 5_000)?;
-        let probe_idle = acquire::probe_idle_setting()?;
+        let session = Self::ledger_session_settings_from_env()?;
+        let statement_timeout = session.statement_timeout_ms.to_string();
+        let lock_timeout = session.lock_timeout_ms.to_string();
+        let probe_idle = session.probe_idle;
         let pool = PgPoolOptions::new()
             .max_connections(max_connections.max(2))
             .acquire_timeout(ACQUIRE_TIMEOUT)

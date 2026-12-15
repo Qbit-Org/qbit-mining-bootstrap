@@ -27,6 +27,42 @@ const LEASE: i64 = 120;
 const ATTEMPT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(90);
 const _: () = assert!(ATTEMPT_DEADLINE.as_secs() < LEASE as u64);
 
+/// The numeric settings a pass reads (scan budget, limit, sponsor fee), for
+/// the start-up validation that `run` and `check-config` share and for
+/// `broadcast-ctv` (#881). A pass reads each one where it needs it, through
+/// the same loaders. `PRISM_CTV_BROADCASTER_WALLET` is not judged here.
+pub(crate) fn validate_pass_settings() -> Result<()> {
+    spend_scan_blocks_from_env()?;
+    pass_limit_from_env()?;
+    sponsor_fee_from_env()?;
+    Ok(())
+}
+
+fn spend_scan_blocks_from_env() -> Result<u64> {
+    let budget = config::number("PRISM_CTV_SPEND_SCAN_BLOCKS", 32u64)?;
+    ensure!(
+        (1..=256).contains(&budget),
+        "PRISM_CTV_SPEND_SCAN_BLOCKS must be 1..256"
+    );
+    Ok(budget)
+}
+
+/// Clamped rather than refused above 1000; 0 claims nothing.
+fn pass_limit_from_env() -> Result<usize> {
+    Ok(config::number("PRISM_CTV_BROADCASTER_LIMIT", 100usize)?.min(1000))
+}
+
+fn sponsor_fee_from_env() -> Result<u64> {
+    config::number(
+        if config::optional("PRISM_CTV_BROADCASTER_FEE_BITS").is_some() {
+            "PRISM_CTV_BROADCASTER_FEE_BITS"
+        } else {
+            "PRISM_CTV_BROADCASTER_FEE_SATS"
+        },
+        0u64,
+    )
+}
+
 pub async fn run(coordinator: Arc<Coordinator>, mut shutdown: watch::Receiver<bool>) -> Result<()> {
     let mut tick = tokio::time::interval(coordinator.config.ctv_broadcast_interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -116,7 +152,7 @@ pub async fn run_pass(
                 .context("cumulative chainwork missing")?,
         )
         .await?;
-    let limit = config::number("PRISM_CTV_BROADCASTER_LIMIT", 100usize)?.min(1000);
+    let limit = pass_limit_from_env()?;
     let pass_tip = chain["bestblockhash"]
         .as_str()
         .context("chain tip missing")?;
@@ -385,14 +421,7 @@ async fn process_view(
             5,
         ));
     }
-    let fee = config::number(
-        if config::optional("PRISM_CTV_BROADCASTER_FEE_BITS").is_some() {
-            "PRISM_CTV_BROADCASTER_FEE_BITS"
-        } else {
-            "PRISM_CTV_BROADCASTER_FEE_SATS"
-        },
-        0u64,
-    )?;
+    let fee = sponsor_fee_from_env()?;
     let result = if manifest.precommitment.fanout_fee_sats > 0 {
         // Built-in-fee fanouts are anchorless and need no wallet sponsorship.
         coordinator.ledger.renew_fanout_claim(claim, LEASE).await?;
@@ -445,11 +474,7 @@ async fn scan_spender(
     tip_hash: &Value,
 ) -> Result<(&'static str, Value)> {
     let rpc = &coordinator.rpc;
-    let budget = config::number("PRISM_CTV_SPEND_SCAN_BLOCKS", 32u64)?;
-    ensure!(
-        (1..=256).contains(&budget),
-        "PRISM_CTV_SPEND_SCAN_BLOCKS must be 1..256"
-    );
+    let budget = spend_scan_blocks_from_env()?;
     let mut next = claim.progress["scan_next_height"]
         .as_u64()
         .unwrap_or(mature_height)

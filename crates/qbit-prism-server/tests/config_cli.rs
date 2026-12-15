@@ -1457,3 +1457,214 @@ async fn index_build_memory_is_checked_before_connecting() {
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("--index-build-memory"), "{help}");
 }
+
+/// #881: each refusal must name its setting and say nothing of the value.
+async fn refuses_naming(subcommand: &str, settings: &[(&str, &str)], name: &str) {
+    let output = configured_command(subcommand, false, settings).await;
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "{subcommand} accepted {settings:?}"
+    );
+    assert!(error.contains(name), "{subcommand} {settings:?}: {error}");
+    assert!(!error.contains("sentinel"), "{error}");
+    assert!(!error.contains("test-only-password"), "{error}");
+}
+
+async fn passes(settings: &[(&str, &str)]) {
+    let output = check(false, settings).await;
+    assert!(
+        output.status.success(),
+        "{settings:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn check_config_refuses_what_the_ledger_connect_refuses() {
+    for name in [
+        "PRISM_DATABASE_STATEMENT_TIMEOUT_MS",
+        "PRISM_DATABASE_LOCK_TIMEOUT_MS",
+    ] {
+        // An empty value is refused too, unlike other settings: 3.1.2's
+        // connect refuses it, so accepting it would stop a rollback.
+        for value in ["0", "600001", "-1", "sentinel", "", "1.5", " 5000"] {
+            refuses_naming("check-config", &[(name, value)], name).await;
+        }
+        for value in ["1", "600000"] {
+            passes(&[(name, value)]).await;
+        }
+    }
+    let name = "PRISM_DATABASE_ACQUIRE_PROBE_IDLE_MS";
+    for value in ["600001", "-1", "sentinel", ""] {
+        refuses_naming("check-config", &[(name, value)], name).await;
+    }
+    for value in ["0", "600000"] {
+        passes(&[(name, value)]).await;
+    }
+}
+
+#[tokio::test]
+async fn check_config_refuses_what_the_readiness_endpoint_refuses() {
+    const PORT: &str = "PRISM_READINESS_PORT";
+    const TOKEN: &str = "PRISM_READINESS_TOKEN";
+    const TOKEN_FILE: &str = "PRISM_READINESS_TOKEN_FILE";
+    const GRACE: &str = "PRISM_READINESS_GRACE_SECONDS";
+    const GOOD: &str = "sentinel-token16";
+    assert_eq!(GOOD.len(), 16);
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("sentinel-file");
+    std::fs::write(&file, GOOD).unwrap();
+    let file = file.to_str().unwrap();
+    for (settings, name) in [
+        (vec![(PORT, "9084")], TOKEN),
+        (vec![(PORT, "65536"), (TOKEN, GOOD)], PORT),
+        (vec![(PORT, "sentinel"), (TOKEN, GOOD)], PORT),
+        (vec![(PORT, "9084"), (TOKEN, &GOOD[1..])], TOKEN),
+        (vec![(PORT, "9084"), (TOKEN, "sentinel with spaces")], TOKEN),
+        (
+            vec![(PORT, "9084"), (TOKEN_FILE, "/nonexistent/sentinel")],
+            TOKEN_FILE,
+        ),
+        (
+            vec![(PORT, "9084"), (TOKEN, GOOD), (TOKEN_FILE, file)],
+            TOKEN_FILE,
+        ),
+        (vec![(GRACE, "121")], GRACE),
+        (vec![(GRACE, "300")], GRACE),
+        (vec![(GRACE, "-1")], GRACE),
+    ] {
+        refuses_naming("check-config", &settings, name).await;
+    }
+    for settings in [
+        vec![(PORT, "0")],
+        vec![(PORT, "9084"), (TOKEN, GOOD)],
+        vec![(PORT, "9084"), (TOKEN_FILE, file)],
+        vec![(GRACE, "0")],
+        vec![(GRACE, "120")],
+    ] {
+        passes(&settings).await;
+    }
+}
+
+const BROADCASTER: (&str, &str) = ("PRISM_CTV_BROADCASTER_ENABLED", "1");
+
+#[tokio::test]
+async fn check_config_refuses_broadcaster_values_only_where_it_is_enabled() {
+    for (name, value) in [
+        ("PRISM_CTV_SPEND_SCAN_BLOCKS", "0"),
+        ("PRISM_CTV_SPEND_SCAN_BLOCKS", "257"),
+        ("PRISM_CTV_SPEND_SCAN_BLOCKS", "sentinel"),
+        ("PRISM_CTV_BROADCASTER_LIMIT", "sentinel"),
+        ("PRISM_CTV_BROADCASTER_LIMIT", "-1"),
+        ("PRISM_CTV_BROADCASTER_FEE_BITS", "sentinel"),
+        ("PRISM_CTV_BROADCASTER_FEE_SATS", "sentinel"),
+    ] {
+        refuses_naming("check-config", &[BROADCASTER, (name, value)], name).await;
+        // Held by the kill switch it is still enabled: a rehearsal must not
+        // pass a value that stops the frontend once the switch is back on.
+        refuses_naming(
+            "check-config",
+            &[
+                BROADCASTER,
+                ("PRISM_BLOCK_SUBMIT_ENABLED", "0"),
+                (name, value),
+            ],
+            name,
+        )
+        .await;
+        // Nothing reads it while the broadcaster is off, the default.
+        passes(&[(name, value)]).await;
+    }
+    for (name, value) in [
+        ("PRISM_CTV_SPEND_SCAN_BLOCKS", "1"),
+        ("PRISM_CTV_SPEND_SCAN_BLOCKS", "256"),
+        ("PRISM_CTV_SPEND_SCAN_BLOCKS", ""),
+        // A pass clamps the limit to 1000 and 0 claims nothing; neither is
+        // refused.
+        ("PRISM_CTV_BROADCASTER_LIMIT", "0"),
+        ("PRISM_CTV_BROADCASTER_LIMIT", "1000"),
+        ("PRISM_CTV_BROADCASTER_LIMIT", "1001"),
+        ("PRISM_CTV_BROADCASTER_FEE_BITS", "0"),
+        ("PRISM_CTV_BROADCASTER_FEE_SATS", "500"),
+    ] {
+        passes(&[BROADCASTER, (name, value)]).await;
+    }
+    // The bits setting shadows the sats one, which is then never read.
+    passes(&[
+        BROADCASTER,
+        ("PRISM_CTV_BROADCASTER_FEE_BITS", "0"),
+        ("PRISM_CTV_BROADCASTER_FEE_SATS", "sentinel"),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn check_config_judges_the_downgrade_flag_only_for_a_single_writer() {
+    const DOWNGRADE: &str = "PRISM_DUAL_WRITER_DOWNGRADE";
+    refuses_naming("check-config", &[(DOWNGRADE, "sentinel")], DOWNGRADE).await;
+    passes(&[(DOWNGRADE, "1")]).await;
+    passes(&[
+        (DOWNGRADE, "sentinel"),
+        ("PRISM_DUAL_WRITER", "1"),
+        ("PRISM_NODE_INDEX", "0"),
+        ("PRISM_CARRY_OWNER", "1"),
+        (
+            "PRISM_PEER_DATABASE_URL",
+            "postgresql://peer:test-only-password@127.0.0.2:1/offline",
+        ),
+    ])
+    .await;
+}
+
+/// #881: `run` and `check-config` load one list, so `run` refuses these too,
+/// before it binds, connects or writes anything.
+#[tokio::test]
+async fn run_refuses_the_same_startup_values_before_connecting() {
+    // A Stratum port no listener can bind: a refusal after the binds would
+    // name that instead.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port().to_string();
+    let port = ("PRISM_STRATUM_PORT", port.as_str());
+    for (settings, name) in [
+        (
+            vec![port, BROADCASTER, ("PRISM_CTV_SPEND_SCAN_BLOCKS", "0")],
+            "PRISM_CTV_SPEND_SCAN_BLOCKS",
+        ),
+        (
+            vec![port, ("PRISM_DATABASE_STATEMENT_TIMEOUT_MS", "sentinel")],
+            "PRISM_DATABASE_STATEMENT_TIMEOUT_MS",
+        ),
+        (
+            vec![port, ("PRISM_DUAL_WRITER_DOWNGRADE", "sentinel")],
+            "PRISM_DUAL_WRITER_DOWNGRADE",
+        ),
+        (
+            vec![port, ("PRISM_READINESS_GRACE_SECONDS", "121")],
+            "PRISM_READINESS_GRACE_SECONDS",
+        ),
+    ] {
+        refuses_naming("run", &settings, name).await;
+    }
+    // With the broadcaster off the scan value is not read, so `run` gets past
+    // its settings and fails at the held port.
+    refuses_naming(
+        "run",
+        &[port, ("PRISM_CTV_SPEND_SCAN_BLOCKS", "0")],
+        "bind primary Stratum listener",
+    )
+    .await;
+}
+
+/// #881: `broadcast-ctv` runs a pass whatever the flag, so it judges the
+/// values whatever the flag, before it reaches the node or the database.
+#[tokio::test]
+async fn broadcast_ctv_refuses_bad_scan_settings_before_reaching_services() {
+    for (name, value) in [
+        ("PRISM_CTV_SPEND_SCAN_BLOCKS", "257"),
+        ("PRISM_CTV_BROADCASTER_LIMIT", "sentinel"),
+        ("PRISM_CTV_BROADCASTER_FEE_BITS", "sentinel"),
+    ] {
+        refuses_naming("broadcast-ctv", &[(name, value)], name).await;
+    }
+}
