@@ -217,6 +217,17 @@ as typed (addresses the node refused, which resolved to the configured
 fallback, `PRISM_USERNAME_FALLBACK_ADDRESS`), then entries older than five
 minutes, and if it is still full, every entry.
 
+A validation that does not complete is answered `backend-rpc-unavailable` as
+before and counted, by reason, in
+`qbit_prism_stratum_authorize_failures_total` (#933): `node_unavailable` when
+the node's `validateaddress` call fails or gets no reply within
+`PRISM_RPC_TIMEOUT_SECONDS`, `node_answer_invalid` when its reply cannot be
+used, and `session_deadline` when `PRISM_STRATUM_INITIAL_JOB_TIMEOUT_SECONDS`
+passes first. A WARN beginning `mining.authorize failed: payout address
+validation did not complete` reports them at most once per 10 s, its `failed`
+field counting the failures since the previous such line and split by reason,
+so a node outage that fails every authorization costs one line per 10 s.
+
 The per-source cap keys on the address this listener observed, which is the
 last hop. Leave it at 0 unless the deployment preserves miner source addresses.
 This repository has no PROXY-protocol support, so behind a load balancer that
@@ -261,7 +272,9 @@ connections, and about ten for the runtime. Compose gives each frontend
 `PRISM_COORDINATOR_NOFILE_HARD` (default 524288). `grep 'open files'
 /proc/<pid>/limits` shows the running process's limit, and
 `qbit_prism_process_open_fds` its use; that gauge reads -1 when it cannot
-count, as it cannot with no descriptor left.
+count, as it cannot with no descriptor left. `qbit_prism_process_max_fds`
+(#933) exports the soft limit, read in the same 10 s collection as the use
+and -1 when unknown.
 
 Out of descriptors (`EMFILE`, `ENFILE`) or kernel memory (`ENOBUFS`,
 `ENOMEM`), a Stratum listener keeps its sessions and the frontend keeps
@@ -270,7 +283,10 @@ running:
 - An accept that fails is tried again after 100 ms (#901, 3.1.2): the WARN
   `Stratum listener accept failed: the listener keeps its sessions and
   accepts again`, at most once per 10 s per listener, then the INFO `Stratum
-  listener accepting again after failed accepts`.
+  listener accepting again after failed accepts`. Every such accept is also
+  counted in `qbit_prism_stratum_accept_failures_total` (#933), under
+  `kind="descriptors"` or `kind="kernel_memory"`, whether or not a line
+  reports it.
 - In dual-writer mode a listener that closes at a withdrawal binds its
   address again to hold it, and one that opens at an admission first binds an
   address it does not hold; each bind takes a descriptor, and listening
