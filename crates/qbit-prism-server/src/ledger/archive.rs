@@ -915,22 +915,191 @@ async fn intersecting_audits(
     Ok((row.try_get("intersecting")?, row.try_get("unsealed")?))
 }
 
+/// How many block hashes the refusal names for one case of
+/// [`DeferredPin`] before it gives the rest as a count.
+const NAMED_BLOCKS: usize = 5;
+
+/// Why a deferred share whose `share_id` the partition holds keeps the
+/// partition online: the share can still be credited again, or nothing here
+/// shows that it cannot.
+///
+/// A deferred share is in the ledger only once it has been credited, and it
+/// is credited again whenever its block is confirmed again: by the reorg
+/// reconciler when an immature block returns to the active chain
+/// (`ledger/blocks.rs`, `reconcile_blocks_in`), and by every finish of its
+/// candidate as submitted (`finish_candidate_counted_at_revision`), which
+/// needs only a live claim on an unfinished outbox row, whatever the block's
+/// maturity. A repeat credit is recognised as the exact replay it is only
+/// while the share's earlier row is online; once that row has left, the
+/// append refuses the share as an archived duplicate
+/// (`ledger/window.rs`, `append_probed`) and the confirmation's transaction
+/// fails, on every retry. So a deferred share stops pinning its partition
+/// only when neither path can reach it again: its block is `confirmed` and
+/// `mature`, which no writer of `qbit_pool_blocks` reverses (every chain
+/// state change requires an immature block, and a mature block that leaves
+/// the active chain sets the fatal state instead), and its candidate is
+/// terminal (`submitted`, `abandoned` or `orphaned`), which no transition
+/// reopens (every write of an unfinished state requires an unfinished row).
+/// Both only ever move one way, so a partition `plan` found clear of them
+/// stays clear until `detach` acts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferredPin {
+    /// The candidate is unfinished: its finish credits the share again.
+    CandidateUnfinished,
+    /// The block is `prepared` or `confirmed` and not yet mature: a
+    /// reorganisation can take it out and bring it back, and the return
+    /// credits the share. (A credited share's block is `confirmed`; a
+    /// `prepared` one has not been confirmed yet.)
+    Immature,
+    /// The block is immature and off the active chain: a reorganisation that
+    /// brings it back credits the share again. Nothing releases it today.
+    Inactive,
+    /// No `qbit_pool_blocks` row for the block on this node: whether a later
+    /// landing or adoption could credit the share is unknown.
+    NoBlock,
+    /// A candidate or block state this rule does not know: unknown.
+    Unrecognised,
+}
+
+impl DeferredPin {
+    /// In the order the refusal names them.
+    const ALL: [Self; 5] = [
+        Self::CandidateUnfinished,
+        Self::Immature,
+        Self::Inactive,
+        Self::NoBlock,
+        Self::Unrecognised,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::CandidateUnfinished => "candidate_unfinished",
+            Self::Immature => "immature",
+            Self::Inactive => "inactive",
+            Self::NoBlock => "no_block",
+            Self::Unrecognised => "unrecognised",
+        }
+    }
+
+    /// EP-OBSERVABILITY: a state this node cannot read is reported unknown,
+    /// never clear. The condition as a whole is `unknown` only when every
+    /// part of it is; beside a known blocker it is `blocked`, and the unknown
+    /// part still says so in its own words in the detail.
+    fn unknown(self) -> bool {
+        matches!(self, Self::NoBlock | Self::Unrecognised)
+    }
+
+    fn deferred_pin_detail(self, shares: i64, named: &str) -> String {
+        match self {
+            Self::CandidateUnfinished => format!(
+                "{shares} deferred share(s) belong to block candidates that are still unfinished ({named}): finishing a candidate credits its share again, which needs the share's row online, so let the outbox settle each one as submitted, abandoned or orphaned, or land a stuck one with candidates recover"
+            ),
+            Self::Immature => format!(
+                "{shares} deferred share(s) belong to blocks that are not yet mature ({named}): a reorganisation can still take such a block out and bring it back, which credits its share again, so wait until the reorg reconciler marks each one mature"
+            ),
+            Self::Inactive => format!(
+                "{shares} deferred share(s) belong to immature blocks that are off the active chain ({named}): a reorganisation that brings one back credits its share again, so each pins the partition until its block returns and matures; no command releases it"
+            ),
+            Self::NoBlock => format!(
+                "{shares} deferred share(s) belong to blocks with no qbit_pool_blocks row on this node ({named}): a later landing or adoption of such a block credits its share, so whether it can be credited again is unknown; find out why the block never landed here before this partition leaves"
+            ),
+            Self::Unrecognised => format!(
+                "{shares} deferred share(s) belong to a candidate or block in a state this rule does not recognise ({named}), so whether they can be credited again is unknown; investigate them before this partition leaves"
+            ),
+        }
+    }
+}
+
+/// What still refers to the rows of one partition: the fifth condition.
+#[derive(Debug, Default)]
+struct PendingReferences {
+    /// Unfinished outbox rows naming a `share_id` in the partition or
+    /// reading their payout window from it.
+    outbox: i64,
+    /// Deferred shares in the partition that keep it online, by case: the
+    /// count and the first [`NAMED_BLOCKS`] block hashes.
+    pinned: Vec<(DeferredPin, i64, Vec<String>)>,
+    /// Deferred shares in the partition that no longer pin it.
+    released: i64,
+    /// Pool blocks with no solver stored whose solving share is in the
+    /// partition: the count and the first [`NAMED_BLOCKS`] block hashes.
+    unattributed: (i64, Vec<String>),
+    /// The partition, for the command the refusal names.
+    partition_name: String,
+}
+
+impl PendingReferences {
+    fn pending_references_condition(&self) -> Condition {
+        const NAME: &str = "pending_references";
+        let mut parts = Vec::new();
+        if self.outbox > 0 {
+            parts.push(format!(
+                "{} unfinished block candidate(s) name a share_id in this partition or read their payout window from it; let the outbox finish or reconcile it first",
+                self.outbox
+            ));
+        }
+        for (pin, shares, hashes) in &self.pinned {
+            let mut named = hashes.join(", ");
+            let more = shares - i64::try_from(hashes.len()).unwrap_or(i64::MAX);
+            if more > 0 {
+                named.push_str(&format!(" and {more} more"));
+            }
+            parts.push(pin.deferred_pin_detail(*shares, &named));
+        }
+        let (blocks, hashes) = &self.unattributed;
+        if *blocks > 0 {
+            let mut named = hashes.join(", ");
+            let more = blocks - i64::try_from(hashes.len()).unwrap_or(i64::MAX);
+            if more > 0 {
+                named.push_str(&format!(" and {more} more"));
+            }
+            parts.push(format!(
+                "{blocks} pool block(s) have no solver stored, and their solving share is in this partition ({named}): the blocks page and both leaderboards read the solver from here until it is stored, so run share-archive seal {}, which stores it",
+                self.partition_name
+            ));
+        }
+        if parts.is_empty() {
+            let mut detail = "no unfinished block candidates name a share_id in this partition or read their payout window from it, no deferred share in it can be credited again, and every pool block whose solving share is in it has its solver stored".to_owned();
+            if self.released > 0 {
+                detail.push_str(&format!(
+                    " ({} deferred share(s) in it belong to mature blocks whose candidates are settled)",
+                    self.released
+                ));
+            }
+            return Condition::clear(NAME, detail);
+        }
+        let detail = parts.join("; ");
+        if self.outbox > 0
+            || self.unattributed.0 > 0
+            || self.pinned.iter().any(|(pin, ..)| !pin.unknown())
+        {
+            Condition::blocked(NAME, detail)
+        } else {
+            Condition::unknown(NAME, detail)
+        }
+    }
+}
+
 /// Unfinished outbox rows and deferred shares that name a `share_id` the
-/// partition holds. Both probes go through the leaf's own `UNIQUE (share_id)`
-/// index, one descent per referencing row.
+/// partition holds, each deferred share classified by [`DeferredPin`], and
+/// the pool blocks whose solver is not stored and whose solving share the
+/// partition holds. The first two probes go through the leaf's own
+/// `UNIQUE (share_id)` index, one descent per referencing row, and the third
+/// through its accepted-block-suffix index, one per block without a solver. The deferred shares, their candidates and their
+/// blocks' chain and maturity states are this node's own (the first two are
+/// local tables, and peer sync keeps the third's states local), so on a dual
+/// writer each node judges its partitions by its own rows.
 async fn pending_references(
     connection: &mut PgConnection,
     record: &PartitionRecord,
-) -> Result<(i64, i64)> {
-    let row = sqlx::query(&format!(
-        "SELECT (SELECT count(*)::bigint FROM qbit_block_candidate_outbox o \
+) -> Result<PendingReferences> {
+    let outbox: i64 = sqlx::query_scalar(&format!(
+        "SELECT count(*)::bigint FROM qbit_block_candidate_outbox o \
            WHERE o.state IN {states} \
              AND (EXISTS(SELECT 1 FROM {partition_name} p WHERE p.share_id=o.share_id) \
                OR (o.window_first_share_seq IS NOT NULL AND o.window_last_share_seq IS NOT NULL \
                  AND o.window_first_share_seq<$1 \
-                 AND o.window_last_share_seq>=COALESCE($2,o.window_first_share_seq)))) AS outbox,\
-         (SELECT count(*)::bigint FROM qbit_prism_deferred_shares d \
-           WHERE EXISTS(SELECT 1 FROM {partition_name} p WHERE p.share_id=d.share->>'share_id')) AS deferred",
+                 AND o.window_last_share_seq>=COALESCE($2,o.window_first_share_seq)))",
         partition_name = record.partition_name,
         states = crate::ledger::CandidateState::UNFINISHED_SQL,
     ))
@@ -938,7 +1107,90 @@ async fn pending_references(
     .bind(record.lower_seq)
     .fetch_one(&mut *connection)
     .await?;
-    Ok((row.try_get("outbox")?, row.try_get("deferred")?))
+    // Released only by the one combination that no path can credit again;
+    // every other combination, a missing row included, keeps the partition.
+    let rows = sqlx::query(&format!(
+        "SELECT pin,count(*)::bigint AS shares,\
+           (array_agg(label ORDER BY block_hash COLLATE \"C\"))[1:{NAMED_BLOCKS}] AS named \
+         FROM (SELECT d.block_hash,pinned.pin,\
+             CASE WHEN pinned.pin='unrecognised' THEN d.block_hash||' (candidate '||COALESCE(o.state,'missing')\
+               ||', block '||COALESCE(b.chain_state||' and '||b.maturity_state,'missing')||')' \
+             ELSE d.block_hash END AS label \
+           FROM qbit_prism_deferred_shares d \
+           LEFT JOIN qbit_block_candidate_outbox o ON o.block_hash=d.block_hash \
+           LEFT JOIN qbit_pool_blocks b ON b.block_hash=d.block_hash \
+           CROSS JOIN LATERAL (SELECT CASE \
+             WHEN o.state IN {unfinished} THEN 'candidate_unfinished' \
+             WHEN o.state IS NULL OR o.state NOT IN ('submitted','abandoned','orphaned') THEN 'unrecognised' \
+             WHEN b.block_hash IS NULL THEN 'no_block' \
+             WHEN b.chain_state='confirmed' AND b.maturity_state='mature' THEN 'released' \
+             WHEN b.chain_state IN ('prepared','confirmed') AND b.maturity_state='immature' THEN 'immature' \
+             WHEN b.chain_state='inactive' AND b.maturity_state='immature' THEN 'inactive' \
+             ELSE 'unrecognised' END AS pin) pinned \
+           WHERE EXISTS(SELECT 1 FROM {partition_name} p WHERE p.share_id=d.share->>'share_id')) held \
+         GROUP BY pin",
+        partition_name = record.partition_name,
+        unfinished = crate::ledger::CandidateState::UNFINISHED_SQL,
+    ))
+    .fetch_all(&mut *connection)
+    .await
+    .with_context(|| {
+        format!(
+            "reading the deferred shares {} holds and their blocks",
+            record.partition_name
+        )
+    })?;
+    // A block whose solver columns are NULL is attributed by the dashboards
+    // from the attached ledger (the same lookup as migration 016's landing
+    // trigger and its batch): its solver would be lost with this partition.
+    let unattributed = sqlx::query(&format!(
+        "SELECT count(*)::bigint AS blocks,\
+           (array_agg(b.block_hash ORDER BY b.block_hash COLLATE \"C\"))[1:{NAMED_BLOCKS}] AS named \
+         FROM qbit_pool_blocks b WHERE b.solver_share_id IS NULL \
+           AND EXISTS(SELECT 1 FROM {partition_name} p WHERE p.accepted AND length(p.share_id)>=65 \
+             AND lower(right(p.share_id,64))=b.block_hash)",
+        partition_name = record.partition_name,
+    ))
+    .fetch_one(&mut *connection)
+    .await
+    .with_context(|| {
+        format!(
+            "reading the pool blocks whose unstored solver is in {}",
+            record.partition_name
+        )
+    })?;
+    let mut references = PendingReferences {
+        outbox,
+        unattributed: (
+            unattributed.try_get("blocks")?,
+            unattributed
+                .try_get::<Option<Vec<String>>, _>("named")?
+                .unwrap_or_default(),
+        ),
+        partition_name: record.partition_name.clone(),
+        ..PendingReferences::default()
+    };
+    let mut counted = std::collections::HashMap::new();
+    for row in rows {
+        let pin: String = row.try_get("pin")?;
+        let shares: i64 = row.try_get("shares")?;
+        if pin == "released" {
+            references.released = shares;
+        } else {
+            counted.insert(pin, (shares, row.try_get::<Vec<String>, _>("named")?));
+        }
+    }
+    for pin in DeferredPin::ALL {
+        if let Some((shares, named)) = counted.remove(pin.key()) {
+            references.pinned.push((pin, shares, named));
+        }
+    }
+    ensure!(
+        counted.is_empty(),
+        "unclassified deferred shares in {}: {counted:?}",
+        record.partition_name
+    );
+    Ok(references)
 }
 
 // ---------------------------------------------------------------------------
@@ -1430,20 +1682,11 @@ async fn partition_plan(
             )
         });
 
-        let (outbox, deferred) = pending_references(connection, &record).await?;
-        conditions.push(if outbox == 0 && deferred == 0 {
-            Condition::clear(
-                "pending_references",
-                "no unfinished block candidates name a share_id in this partition or read their payout window from it, and no deferred shares name a share_id in it",
-            )
-        } else {
-            Condition::blocked(
-                "pending_references",
-                format!(
-                    "{outbox} unfinished block candidate(s) name a share_id in this partition or read their payout window from it, and {deferred} deferred share(s) name a share_id in it; let the outbox finish or reconcile it first"
-                ),
-            )
-        });
+        conditions.push(
+            pending_references(connection, &record)
+                .await?
+                .pending_references_condition(),
+        );
     }
 
     let blockers: Vec<String> = conditions
@@ -1487,9 +1730,15 @@ async fn partition_plan(
 /// [`maintenance_connection`] and not through the pool: a seal that timed
 /// out on every attempt would leave `sealed_at` unset and the partition
 /// impossible to detach.
+///
+/// First it stores the solver of every pool block that has none and whose
+/// solving share is online ([`attribute_block_solvers`]), so the dashboards
+/// keep a block's solver once the partition holding its solving share is
+/// gone: the fifth condition refuses the partition until they are stored.
 pub async fn seal(ledger: &Ledger, partition_name: &str) -> Result<Value> {
     check_partition_name(partition_name)?;
     let record = catalog_row(&mut *ledger.acquire().await?, partition_name).await?;
+    let solvers_attributed = attribute_block_solvers(ledger).await?;
     let mut sealed = 0i64;
     let mut sealed_bytes = 0i64;
     let mut cursor = String::new();
@@ -1562,7 +1811,118 @@ pub async fn seal(ledger: &Ledger, partition_name: &str) -> Result<Value> {
         "sealed_bytes": sealed_bytes,
         "unsealed_remaining": unsealed,
         "sealed_at": recorded,
+        "solvers_attributed": solvers_attributed,
     }))
+}
+
+/// Store the solver of every pool block that has none and whose solving
+/// share is online: migration 016's own attribution statement
+/// (`block_solvers::BATCH`), the lookup its landing
+/// trigger and the dashboards' fallback make, at most
+/// `block_solvers::BLOCKS` blocks per statement in
+/// `block_hash` order. Returns how many it stored.
+///
+/// A block lands with its solver columns NULL when no accepted share ending
+/// in its hash is online yet: a deferred share is credited at confirmation,
+/// after the landing, and nothing writes the columns later. Until they are
+/// written the dashboards read the solver from the ledger, so they would
+/// lose it with the partition. On a dual writer the peer sync carries a
+/// block's columns as the peer had them and never updates the row, so each
+/// node stores its own.
+///
+/// Beside a serving frontend: each batch is its own short transaction on a
+/// pooled connection, under the pool's statement timeout, and one
+/// `REPEATABLE READ` snapshot (`attribute_block_solver_batch`). It first
+/// locks the rows the statement's batch selects (`FOR NO KEY UPDATE`, at
+/// most a batch and only blocks with NULL columns) in the reorg
+/// reconciler's own order, `block_height` then `block_hash`, and the
+/// statement, in the same snapshot, selects and updates exactly those rows.
+/// A settlement or an orphan disposition locks one block row, and the
+/// reconciler locks the blocks it observes (every immature one, on a
+/// frontend's pass) in that same order before it changes or matures any of
+/// them, so neither can deadlock with a batch, as the statement alone,
+/// locking in `block_hash` order, could. A row another transaction changed
+/// after the snapshot (a concurrent seal, a confirmation) fails the batch
+/// with a serialization failure instead of letting the statement select a
+/// different batch, and the batch runs again in a new snapshot, at most
+/// `SOLVER_BATCH_ATTEMPTS` times. A writer of one of those rows (the
+/// reconciler's or a settlement's `FOR UPDATE` read, a confirmation or a
+/// deactivation) waits for the batch to commit, and the batch waits in turn
+/// for such a writer's transaction. The update changes no chain state, so
+/// the carry-forward trigger does nothing, and a confirmed block already has
+/// its publication ordinal. The `WHERE solver_share_id IS NULL` keeps it
+/// idempotent.
+pub async fn attribute_block_solvers(ledger: &Ledger) -> Result<i64> {
+    let mut after = String::new();
+    let mut attributed = 0i64;
+    loop {
+        let mut attempt = 1;
+        let (last, solved) = loop {
+            match attribute_block_solver_batch(ledger, &after).await {
+                Ok(batch) => break batch,
+                Err(error)
+                    if attempt < SOLVER_BATCH_ATTEMPTS && solver_batch_conflicted(&error) =>
+                {
+                    attempt += 1;
+                }
+                Err(error) => {
+                    return Err(error.context(format!(
+                        "storing the solvers of pool blocks without one, after block_hash {after:?}"
+                    )))
+                }
+            }
+        };
+        let Some(last) = last else { break };
+        attributed += solved;
+        after = last;
+    }
+    Ok(attributed)
+}
+
+/// How many snapshots one solver batch is tried in before the seal fails.
+const SOLVER_BATCH_ATTEMPTS: u32 = 8;
+
+/// One batch of [`attribute_block_solvers`]: migration 016's statement
+/// after the rows its batch selects are locked in the reconciler's order,
+/// both in one `REPEATABLE READ` snapshot, so the statement updates exactly
+/// the rows locked. Returns the statement's last block and count.
+async fn attribute_block_solver_batch(
+    ledger: &Ledger,
+    after: &str,
+) -> Result<(Option<String>, i64)> {
+    use super::migration::block_solvers::{BATCH, BLOCKS};
+    let mut tx = ledger.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await?;
+    // The rows BATCH's own batch selects, locked in the reconciler's order.
+    sqlx::query(
+        "SELECT 1 FROM qbit_pool_blocks WHERE block_hash IN (\
+           SELECT block_hash FROM qbit_pool_blocks WHERE solver_share_id IS NULL AND block_hash>$1 \
+           ORDER BY block_hash LIMIT $2) \
+         ORDER BY block_height,block_hash FOR NO KEY UPDATE",
+    )
+    .bind(after)
+    .bind(BLOCKS)
+    .execute(&mut *tx)
+    .await?;
+    let batch: (Option<String>, i64) = sqlx::query_as(BATCH)
+        .bind(after)
+        .bind(BLOCKS)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(batch)
+}
+
+/// Whether a solver batch failed only because a row it reads changed after
+/// its snapshot (SQLSTATE 40001), which a new snapshot resolves.
+fn solver_batch_conflicted(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<sqlx::Error>()
+        .and_then(sqlx::Error::as_database_error)
+        .and_then(|database| database.code())
+        .is_some_and(|code| code == "40001")
 }
 
 // ---------------------------------------------------------------------------

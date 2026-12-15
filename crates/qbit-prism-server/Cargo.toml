@@ -40,6 +40,9 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "chrono", "json"] }
+# #886: the TCP keepalive and user timeout setter of the vendored sqlx-core
+# (vendor/sqlx-core.patches/0005), the version sqlx itself uses.
+sqlx-core = "=0.8.6"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec", "rt"] }

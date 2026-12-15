@@ -42,7 +42,7 @@ impl Listener {
         let settings = json!({
             "connection_limit":config.connection_limit.capacity(),
             "job_build_admission_permits":config.initial_job_limit.available_permits(),
-            "initial_job_timeout_seconds_per_phase":config.initial_job_timeout_seconds,
+            "initial_job_timeout_seconds":config.initial_job_timeout_seconds,
             "write_timeout_seconds":config.write_timeout_seconds,
             "job_retention_seconds":config.job_retention_seconds,
             "vardiff_enabled":config.vardiff.enabled
