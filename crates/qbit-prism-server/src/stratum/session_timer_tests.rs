@@ -202,7 +202,8 @@ async fn mature_session_keeps_newer_retained_work_after_real_resumed_job_expires
     let mut live = LiveSession::new(false).await;
     live.login().await;
     let original = live.delivered().await;
-    for (id, difficulty) in [(3, 1e-10), (4, 2e-10)] {
+    // Each must change the difficulty (floor 1e-9; #882); the second waits out the 1 s spacing.
+    for (id, difficulty) in [(3, 2e-9), (4, 4e-9)] {
         assert_eq!(
             live.request(id, "mining.suggest_difficulty", json!([difficulty]))
                 .await["result"],
@@ -301,7 +302,8 @@ async fn a_resume_stalled_on_the_database_times_out_as_the_databases() {
     let original = live.delivered().await;
     // N=1: two retargets leave the original durable-only, so a submit for
     // it resumes it.
-    for (id, difficulty) in [(3, 1e-10), (4, 2e-10)] {
+    // Each must change the difficulty (floor 1e-9; #882); the second waits out the 1 s spacing.
+    for (id, difficulty) in [(3, 2e-9), (4, 4e-9)] {
         assert_eq!(
             live.request(id, "mining.suggest_difficulty", json!([difficulty]))
                 .await["result"],

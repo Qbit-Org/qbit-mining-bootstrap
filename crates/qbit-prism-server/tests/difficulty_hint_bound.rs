@@ -88,10 +88,15 @@ fn statements(executions: &[Execution]) -> Result<Vec<(Protocol, String)>> {
 /// Whether `sent` opens its transaction with the hint's settings and writes
 /// nothing but the hint row: every statement but the `BEGIN`, the write and
 /// `COMMIT` is a `SELECT`, and the write is the hint row's (#872: the hint
-/// commits at `synchronous_commit = local`).
+/// commits at `synchronous_commit = local`). The `BEGIN` also sets the
+/// transaction's own idle bound, the write's 300 s bound (#930), in its one
+/// round trip.
 fn writes_only_the_hint_row(sent: &[(Protocol, String)]) -> bool {
-    sent.first()
-        .is_some_and(|(_, begin)| begin.ends_with("; SET LOCAL synchronous_commit = local"))
+    sent.first().is_some_and(|(_, begin)| {
+        begin.ends_with(
+            "; SET LOCAL idle_in_transaction_session_timeout = 300000; SET LOCAL synchronous_commit = local",
+        )
+    })
         && sent[1..].iter().all(|(_, sql)| {
             sql.starts_with("SELECT ")
                 || sql == "COMMIT"
