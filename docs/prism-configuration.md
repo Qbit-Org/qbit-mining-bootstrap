@@ -188,7 +188,8 @@ authenticated, and an address the frontend has not seen costs a node
 `validateaddress` call. An explicit value wins over the default, and
 `.env.example` up to 3.1.1 set
 `PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL=0`, so an `.env` copied
-from it keeps the budget off: delete the line, or set 32. A session's 33rd
+from it keeps the budget off: delete the line, or set 32. `make doctor` warns
+when a production PRISM environment sets 0. A session's 33rd
 attempt in an interval is answered with error 20 `too many authorization
 attempts`, and the session is closed and counted as
 `qbit_prism_stratum_connection_refusals_total{reason="authorize_budget"}`. A
