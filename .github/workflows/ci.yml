@@ -764,6 +764,13 @@ jobs:
       - name: Set up Rust
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
         uses: ./.github/actions/rust-toolchain
+      # Without this the install below replaces the image's postgresql-16,
+      # PostgreSQL's own build, with Ubuntu's, which has no message catalogs:
+      # the lib suite's test of a German server then fails on every run, as it
+      # did from 2026-12-08 (.github/scripts/prepare-postgresql-16.sh).
+      - name: Take postgresql-16 from PostgreSQL's own apt repository
+        if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
+        run: bash .github/scripts/prepare-postgresql-16.sh
       - name: Install tools for disposable primary and standby failover test
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
         uses: ./.github/actions/apt-install
