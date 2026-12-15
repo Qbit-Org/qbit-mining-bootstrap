@@ -319,6 +319,167 @@ async fn pending_initial_work_moves_and_cancellation_does_not_fabricate_share_ev
     assert!(!metrics.runtime().snapshot().stalled());
 }
 
+/// #888: what the first-work and coverage gauges read for one session, as a
+/// health publication would publish them.
+fn first_work_gauges(metrics: &Metrics, stats: &StratumStats) -> [f64; 6] {
+    metrics.publish_stratum(&stats.snapshot(0), true, 1, 0);
+    metrics.publish_delivery(stats.delivery_metrics());
+    [
+        "qbit_prism_connections",
+        "qbit_prism_authorized_clients",
+        "qbit_prism_authorized_missing_current_work",
+        "qbit_prism_stratum_semantic_current_work_ratio",
+        "qbit_prism_stratum_pending_initial_jobs",
+        "qbit_prism_stratum_oldest_pending_initial_job_seconds",
+    ]
+    .map(|name| sample(metrics, name))
+}
+
+async fn gate_entered(gate: &Gate) {
+    timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the session's job build never started");
+}
+
+async fn until_covered(stats: &StratumStats) {
+    timeout(Duration::from_secs(5), async {
+        while stats.snapshot(0).authorized_with_current_work != 1
+            || stats.delivery_metrics().pending_initial_jobs != Some(0)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the session never held current work");
+}
+
+/// #888: a connection that authorizes but never subscribes can be sent no
+/// job, so it is neither an authorized client, nor missing current work, nor
+/// waiting for its first job. It is still a connection.
+#[tokio::test]
+async fn an_authorized_session_that_never_subscribes_is_not_pending_first_work() {
+    let config = StratumConfig::default();
+    let metrics = Arc::new(Metrics::default());
+    let stats = config.stats.clone();
+    let (address, _backend, _refresh, shutdown, task) =
+        start_with_metrics(config, metrics.clone()).await;
+    let mut client = Client::connect(address).await;
+    client
+        .send(json!({"id":1,"method":"mining.authorize","params":["miner.probe","x"]}))
+        .await;
+    assert_eq!(client.response(1).await["result"], true);
+    assert_eq!(
+        first_work_gauges(&metrics, &stats),
+        [1., 0., 0., 1., 0., 0.],
+        "connections, authorized, missing, ratio, pending, oldest pending"
+    );
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+}
+
+/// #888: a session that authorizes first is counted from its subscribe, and
+/// waits for its first job from then until the job is written.
+#[tokio::test]
+async fn authorize_then_subscribe_counts_the_session_from_its_subscribe() {
+    let config = StratumConfig::default();
+    let metrics = Arc::new(Metrics::default());
+    let stats = config.stats.clone();
+    let (address, backend, _refresh, shutdown, task) =
+        start_with_metrics(config, metrics.clone()).await;
+    let gate = Arc::new(Gate::default());
+    *backend.build_gate.lock().unwrap() = Some(gate.clone());
+    let mut client = Client::connect(address).await;
+    client
+        .send(json!({"id":1,"method":"mining.authorize","params":["miner.late","x"]}))
+        .await;
+    assert_eq!(client.response(1).await["result"], true);
+    assert_eq!(
+        stats.snapshot(0).authorized,
+        0,
+        "counted before its subscribe"
+    );
+    client
+        .send(json!({"id":2,"method":"mining.subscribe","params":[]}))
+        .await;
+    client.extranonce1 = client.response(2).await["result"][1]
+        .as_str()
+        .unwrap()
+        .into();
+    gate_entered(&gate).await;
+    let [_, authorized, missing, _, pending, _] = first_work_gauges(&metrics, &stats);
+    assert_eq!((authorized, missing, pending), (1., 1., 1.));
+    gate.release.notify_one();
+    client.next_job().await;
+    until_covered(&stats).await;
+    assert_eq!(
+        first_work_gauges(&metrics, &stats),
+        [1., 1., 0., 1., 0., 0.]
+    );
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+}
+
+/// #888: a repeat subscribe of a session that holds current work does not
+/// make it wait for a first job again, while its next job is built.
+#[tokio::test]
+async fn a_repeat_subscribe_keeps_the_session_covered() {
+    let config = StratumConfig::default();
+    let metrics = Arc::new(Metrics::default());
+    let stats = config.stats.clone();
+    let (address, backend, _refresh, shutdown, task) =
+        start_with_metrics(config, metrics.clone()).await;
+    let mut client = Client::connect(address).await;
+    client.login("miner.again").await;
+    until_covered(&stats).await;
+    let gate = Arc::new(Gate::default());
+    *backend.build_gate.lock().unwrap() = Some(gate.clone());
+    client
+        .send(json!({"id":3,"method":"mining.subscribe","params":[]}))
+        .await;
+    assert_eq!(
+        client.response(3).await["result"][1].as_str(),
+        Some(client.extranonce1.as_str())
+    );
+    gate_entered(&gate).await;
+    assert_eq!(
+        first_work_gauges(&metrics, &stats),
+        [1., 1., 0., 1., 0., 0.],
+        "a repeat subscribe made a covered session wait for first work"
+    );
+    gate.release.notify_one();
+    client.next_job().await;
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+}
+
+/// #888 keeps reauthorization as before: a subscribed session that
+/// authorizes as another worker waits for that worker's first job.
+#[tokio::test]
+async fn reauthorizing_as_another_worker_after_subscribe_is_pending_again() {
+    let config = StratumConfig::default();
+    let metrics = Arc::new(Metrics::default());
+    let stats = config.stats.clone();
+    let (address, backend, _refresh, shutdown, task) =
+        start_with_metrics(config, metrics.clone()).await;
+    let mut client = Client::connect(address).await;
+    client.login("miner.first").await;
+    until_covered(&stats).await;
+    let gate = Arc::new(Gate::default());
+    *backend.build_gate.lock().unwrap() = Some(gate.clone());
+    client
+        .send(json!({"id":3,"method":"mining.authorize","params":["miner.second","x"]}))
+        .await;
+    assert_eq!(client.response(3).await["result"], true);
+    gate_entered(&gate).await;
+    let [_, authorized, missing, _, pending, _] = first_work_gauges(&metrics, &stats);
+    assert_eq!((authorized, missing, pending), (1., 1., 1.));
+    gate.release.notify_one();
+    client.next_job().await;
+    until_covered(&stats).await;
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+}
+
 /// #621: a request that changes what the session's job is built from waits
 /// for the delivery in flight, and so does everything sent after it; that
 /// wait is observed once, when the request is handled. A health probe ahead

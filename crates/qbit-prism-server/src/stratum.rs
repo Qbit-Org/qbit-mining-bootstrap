@@ -977,6 +977,9 @@ struct Session<C> {
     worker: Option<Worker>,
     extranonce1: Option<String>,
     _session_id: Option<SessionId>,
+    /// The server has tried to allocate this session's ID (#888). A
+    /// subscribe the request handling rejects before that never sets it.
+    subscribe_attempted: bool,
     miner_version_mask: Option<u32>,
     advertised_version_mask: u32,
     difficulty: f64,
@@ -1020,6 +1023,7 @@ impl<C> Session<C> {
             worker: None,
             extranonce1: None,
             _session_id: None,
+            subscribe_attempted: false,
             miner_version_mask: None,
             advertised_version_mask: 0,
             difficulty: config
@@ -1593,6 +1597,14 @@ async fn request<B: MiningBackend>(
             }
             "mining.subscribe" => {
                 if session.extranonce1.is_none() {
+                    // From its first allocation attempt, failed or not, an
+                    // authorized session is a miner that wants work (#888).
+                    if !session.subscribe_attempted {
+                        session.subscribe_attempted = true;
+                        if session.worker.is_some() {
+                            session.observation.authorize();
+                        }
+                    }
                     let id = within_session_deadline(
                         config.initial_job_timeout_seconds,
                         backend.new_session_id(),
@@ -1750,7 +1762,13 @@ async fn request<B: MiningBackend>(
                     session.last_hint = None;
                 }
                 session.worker = Some(worker);
-                session.observation.authorize();
+                // A session counts as authorized, and as waiting for its
+                // first job, only once it has also attempted to subscribe:
+                // a client that never does can be sent no job (#888). A
+                // later subscribe attempt counts it then.
+                if session.subscribe_attempted {
+                    session.observation.authorize();
+                }
                 session.retry_job = session.extranonce1.is_some();
                 result(writer, id.clone(), json!(true), config).await?;
             }
@@ -2630,7 +2648,8 @@ mod difficulty_hint_tests;
 mod stale_grace_tests;
 
 /// The landing tracker counts the sessions `serve_connection` authorizes
-/// (#758): without them its mature checkpoint would retire a stall's waits.
+/// (#758), once they have also attempted to subscribe (#888): without them
+/// its mature checkpoint would retire a stall's waits.
 #[cfg(test)]
 mod landing_session_tests {
     use super::*;
@@ -2640,7 +2659,7 @@ mod landing_session_tests {
     impl MiningBackend for Authorizing {
         type Context = ();
         async fn new_session_id(&self) -> Result<SessionId, StratumError> {
-            Err(StratumError::backend("no session in this test"))
+            Ok(1u32.into())
         }
         async fn authorize(&self, username: &str) -> Result<Worker, StratumError> {
             Ok(Worker {
@@ -2703,15 +2722,29 @@ mod landing_session_tests {
             metrics.clone(),
         ));
         let (client_reader, mut client_writer) = tokio::io::split(client);
-        client_writer
-            .write_all(b"{\"id\":1,\"method\":\"mining.authorize\",\"params\":[\"rig\",\"x\"]}\n")
-            .await
-            .unwrap();
         let mut client_reader = BufReader::new(client_reader);
-        let mut line = String::new();
-        client_reader.read_line(&mut line).await.unwrap();
-        let reply: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(reply["result"], true, "{reply}");
+        // Subscribed and authorized (#888): only such a session can be sent
+        // work, so only it is counted.
+        for (request, subscribed) in [
+            (
+                "{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[]}\n",
+                true,
+            ),
+            (
+                "{\"id\":2,\"method\":\"mining.authorize\",\"params\":[\"rig\",\"x\"]}\n",
+                false,
+            ),
+        ] {
+            client_writer.write_all(request.as_bytes()).await.unwrap();
+            let mut line = String::new();
+            client_reader.read_line(&mut line).await.unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            if subscribed {
+                assert!(reply["result"].is_array(), "{reply}");
+            } else {
+                assert_eq!(reply["result"], true, "{reply}");
+            }
+        }
         // The session is authorized: the checkpoint keeps the wait it may need.
         metrics.revision_work_matured(1);
         drop((client_reader, client_writer));
@@ -2728,6 +2761,50 @@ mod landing_session_tests {
             1.,
             "the tracker missed the session's authorization or its end"
         );
+    }
+
+    /// #888: a session that authorizes but never subscribes can be sent no
+    /// work, so it does not keep the waits of an idle frontend open.
+    #[tokio::test]
+    async fn an_authorize_only_session_does_not_hold_landing_waits() {
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        metrics.revision_work_sessions_tracked();
+        let unattended = "33".repeat(32);
+        metrics.accepted_block(&unattended, 1);
+        metrics.landed_block(&unattended, 1);
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(server);
+        let (_refresh, refresh) = watch::channel(0);
+        let (_shutdown, shutdown) = watch::channel(false);
+        let session = tokio::spawn(serve_connection(
+            reader,
+            writer,
+            Arc::new(Authorizing),
+            StratumConfig::default(),
+            refresh,
+            shutdown,
+            metrics.clone(),
+        ));
+        let (client_reader, mut client_writer) = tokio::io::split(client);
+        client_writer
+            .write_all(b"{\"id\":1,\"method\":\"mining.authorize\",\"params\":[\"rig\",\"x\"]}\n")
+            .await
+            .unwrap();
+        let mut client_reader = BufReader::new(client_reader);
+        let mut line = String::new();
+        client_reader.read_line(&mut line).await.unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["result"], true, "{reply}");
+        // Still connected, never subscribed: the checkpoint retires the wait.
+        metrics.revision_work_matured(1);
+        metrics.revision_work_delivered(1);
+        assert_eq!(
+            published(&metrics),
+            0.,
+            "an authorize-only session held a wait no job could close"
+        );
+        drop((client_reader, client_writer));
+        let _ = timeout(Duration::from_secs(5), session).await.unwrap();
     }
 }
 
