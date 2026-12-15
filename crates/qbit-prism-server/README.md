@@ -87,11 +87,11 @@ cache budgets, schema readiness, and read-role configuration.
 | `PRISM_RUNTIME_WORKERS` | Available CPU parallelism | Tokio worker threads |
 | `PRISM_JOB_BUILD_EXECUTOR_WORKERS` | Up to 4, bounded by runtime workers by default | Concurrent blocking CPU builds |
 | `PRISM_DATABASE_MAX_CONNECTIONS` | 16 | Per-instance pool size, minimum 4 |
-| `PRISM_DATABASE_STATEMENT_TIMEOUT_MS` | 15000 | PostgreSQL statement timeout |
-| `PRISM_DATABASE_LOCK_TIMEOUT_MS` | 5000 | PostgreSQL lock wait timeout |
+| `PRISM_DATABASE_STATEMENT_TIMEOUT_MS` | 15000 | PostgreSQL statement timeout; 1 to 600000, an integer (an empty value is refused) |
+| `PRISM_DATABASE_LOCK_TIMEOUT_MS` | 5000 | PostgreSQL lock wait timeout; 1 to 600000, an integer (an empty value is refused) |
 | `PRISM_IMPORT_AUDITS_WRITE_TIMEOUT_MS` | 60000 | `import-audits` only: how long one row's write may take before `SETTLEMENT_LOCK` (sending the statement, waiting for the row, running it); 1000 to 600000 |
 | `PRISM_IMPORT_AUDITS_LOCK_TIMEOUT_MS` | 5000 | `import-audits` only: how long it waits for `SETTLEMENT_LOCK`, and, once it holds it, the longest a statement or a client pause may last before the server ends the session and the lock with it; 100 to 600000 |
-| `PRISM_DATABASE_ACQUIRE_PROBE_IDLE_MS` | 100 | Idle gap after which a pool checkout probes the connection first; `0` probes every checkout |
+| `PRISM_DATABASE_ACQUIRE_PROBE_IDLE_MS` | 100 | Idle gap after which a pool checkout probes the connection first; `0` probes every checkout; 0 to 600000 |
 | `PRISM_PAYOUT_ARTIFACT_REANCHOR_SECONDS` | 60 | Periodic reward snapshot renewal |
 | `PRISM_BLOCKPOLL_SECONDS` | 2 | Template polling interval |
 | `PRISM_RPC_TIMEOUT_SECONDS` | 15 | General node and wallet RPC deadline |
@@ -108,7 +108,7 @@ cache budgets, schema readiness, and read-role configuration.
 | `QBIT_EXPECTED_GENESIS_HASH` | absent | Required 64-hex mainnet genesis pin; optional pins on other chains are also checked |
 | `PRISM_BLOCKWAIT_ENABLED` | true | Additional node tip-change wakeup; it also polls the node for readiness while a rebuild holds the refresh loop (#622), so turning it off leaves readiness to age with the refresh as before |
 | `PRISM_HEALTH_TIP_POLL_MAX_AGE_SECONDS` | 15 | Maximum healthy tip-poll age |
-| `PRISM_CTV_SPEND_SCAN_BLOCKS` | 32 | Maximum historical blocks per no-txindex CTV scan pass |
+| `PRISM_CTV_SPEND_SCAN_BLOCKS` | 32 | Maximum historical blocks per no-txindex CTV scan pass; 1 to 256, checked at start while `PRISM_CTV_BROADCASTER_ENABLED` is on and by `broadcast-ctv` |
 | `PRISM_STRATUM_PORT` | 3340 | Primary Stratum listener |
 | `PRISM_AUDIT_PORT` | 3341 | HTTP listener |
 | `PRISM_STRATUM_STALE_GRACE_SECONDS` | 3 | Share-only grace for the immediately previous parent, anchored to each miner's new-tip delivery; supported on mainnet |
