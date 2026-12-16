@@ -1,7 +1,7 @@
 # qbit-mining-bootstrap 3.1.2 Release Notes
 
-Release date: not yet set. Prepared on `3.x.x`; the tag `v3.1.2` goes on
-its promotion into `main`, as 3.1.1's did.
+Release date: 2026-12-04. Prepared on `3.x.x` (#943) and tagged `v3.1.2` on
+its promotion into `main`, as 3.1.1 was.
 
 3.1.2 is a patch release of [3.1.1](release-notes-3.1.1.md): fixes, bounds
 and measurements, with no migration and no new setting. One default changes:
@@ -971,11 +971,19 @@ No metric counts these yet; match them in the frontends' logs:
 
 Each fix's tests are in its pull request. For this release, CI runs on the
 version-bump and promotion pull requests, and `prism-load-l3.yml` runs the
-L3 production-window matrix (`l3-full`) on the version bump; the tag
-promotes the run whose tree it matches (#608). No ruleset makes CI a
+L3 production-window matrix (`l3-full`) on both; the tag promotes the run
+whose tree it matches (#608). No ruleset makes CI a
 required check: `signed-landing` is the only required check on a version
-line, so these runs are the release coordinator's to read. Their results
-are recorded here when the release is cut.
+line, so these runs are the release coordinator's to read.
+
+On the version bump (#943), whose tree `3.x.x` has at `80110898`, CI passed
+and `l3-full` passed all 33 planned runs. One of them,
+`dense-cadence-400k-window-2fe-async`'s second repeat, failed its gated
+phase on the first attempt and passed when it was run again; its two other
+repeats passed the first time. The promotion adds only the release date,
+this paragraph and the release guide's record, so it runs `l3-full` once
+more, on the released tree. That run is the one the tag promotes, and the
+release block refuses to tag a commit whose tree has no passing verdict.
 
 ## Known issues
 
