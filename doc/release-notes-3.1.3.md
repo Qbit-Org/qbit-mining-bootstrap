@@ -1,7 +1,7 @@
 # qbit-mining-bootstrap 3.1.3 Release Notes
 
-Release date: not yet set. Prepared on `3.x.x`; the tag `v3.1.3` goes on
-its promotion into `main`, as 3.1.2's did.
+Release date: 2026-12-16. Prepared on `3.x.x` (#966) and tagged `v3.1.3` on
+its promotion into `main`, as 3.1.2 was.
 
 3.1.3 is a patch release of [3.1.2](release-notes-3.1.2.md): fixes, bounds
 and counters, with no migration, no new setting and no changed default.
@@ -478,11 +478,28 @@ metrics are unchanged.
 
 Each fix's tests are in its pull request. For this release, CI runs on the
 version-bump and promotion pull requests, and `prism-load-l3.yml` runs the
-L3 production-window matrix (`l3-full`) on the version bump; the tag
-promotes the run whose tree it matches (#608). No ruleset makes CI a
+L3 production-window matrix (`l3-full`) on both; the tag promotes the run
+whose tree it matches (#608). No ruleset makes CI a
 required check: `signed-landing` is the only required check on a version
-line, so these runs are the release coordinator's to read. Their results
-are recorded here when the release is cut.
+line, so these runs are the release coordinator's to read.
+
+On the version bump (#966), whose tree `3.x.x` has at `9c81bbcb`, `l3-full`
+passed all 33 planned runs, each on its first attempt, and CI passed on its
+second attempt. Its first attempt failed in two jobs, neither on a fault in
+the server, and both passed when they were run again:
+- the qbitd image build got `404 Not Found` from Ubuntu's package archive,
+  which had replaced a package version during the build;
+- one migration test,
+  `a_migrate_that_cannot_lock_027s_tables_by_its_deadline_names_the_holder_and_changes_nothing`,
+  failed with "the deadline of 1 s took 5.36 s" on a slow runner. It has
+  failed this way three times in 16 days, in code this release doesn't
+  change.
+
+The promotion adds only the release date, these paragraphs, the release
+guide's record and the two documents 3.1.2's promotion edited on `main`, so
+it runs `l3-full` once more, on the released tree. That run is the one the
+tag promotes, and the release block refuses to tag a commit whose tree has
+no passing verdict.
 
 What no test covers:
 - **#886's kernel timers.** Nothing in CI can drop packets, and on one
@@ -499,8 +516,8 @@ What no test covers:
   the classifier's test alone.
 - **#882** was not run against real firmware.
 
-One test is known to fail now and then on a slow runner without a fault in
-the server: the load harness's CTV settlement test
+Another test is known to fail now and then on a slow runner without a fault
+in the server: the load harness's CTV settlement test
 (`a_ctv_run_pays_the_direct_overflow_through_fanout_and_counts_the_split`)
 stops its frontend at the end of the run without waiting for the block's
 landing, and reports `measured_blocks` 0.
