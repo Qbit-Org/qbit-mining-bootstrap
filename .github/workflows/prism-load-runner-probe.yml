@@ -179,7 +179,7 @@ jobs:
       sha: ${{ steps.pin.outputs.sha }}
     steps:
       - name: Check out the ref under test
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref }}
       - name: Pin the ref to one commit
@@ -238,7 +238,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.probe) }}
     steps:
       - name: Check out the ref under test
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
       - name: Name the probe's directories
@@ -269,14 +269,14 @@ jobs:
           date +%s.%N > "${PROBE}/restore-started"
       - name: Restore the target directory from the Actions cache
         if: ${{ matrix.target_cache == 'actions-cache' }}
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
           key: ${{ steps.key.outputs.prefix }}${{ github.run_id }}
           restore-keys: ${{ steps.key.outputs.prefix }}
       - name: Mount the target directory's sticky disk
         if: ${{ matrix.target_cache == 'sticky-disk' }}
-        uses: useblacksmith/stickydisk@v1
+        uses: useblacksmith/stickydisk@61dac6a8aa5927f7d3343d9dbdc8153787d08a1c # v1
         with:
           key: ${{ steps.key.outputs.sticky }}
           path: ${{ env.CARGO_TARGET_DIR }}
@@ -317,7 +317,7 @@ jobs:
         run: date +%s.%N > "${PROBE}/save-started"
       - name: Save the target directory to the Actions cache
         if: ${{ matrix.target_cache == 'actions-cache' && matrix.repeat == 1 }}
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
           key: ${{ steps.key.outputs.prefix }}${{ github.run_id }}
@@ -404,7 +404,7 @@ jobs:
           python3 scripts/prism_load_probe.py table "${PROBE}/row" >> "${GITHUB_STEP_SUMMARY}"
       - name: Upload the class's row
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-probe-row-${{ matrix.class }}-${{ matrix.target_cache }}-${{ matrix.repeat }}
           overwrite: true
@@ -413,7 +413,7 @@ jobs:
           if-no-files-found: error
       - name: Upload the harness reports
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-probe-${{ matrix.class }}-${{ matrix.target_cache }}-${{ matrix.repeat }}
           overwrite: true
@@ -443,7 +443,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.fsync) }}
     steps:
       - name: Check out the ref under test
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
       - name: Install PostgreSQL 16 server binaries
@@ -468,7 +468,7 @@ jobs:
             --host "${out}/host.json" --fsync "${out}/pg_test_fsync.txt"
           cat "${out}/pg_test_fsync.txt"
       - name: Upload the VM's row
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-probe-row-fsync-${{ matrix.class }}-${{ matrix.vm }}
           overwrite: true
@@ -507,14 +507,14 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out the ref under test
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
       - name: Download every row
         # A run in which every job failed before its row has nothing to
         # download; the table then names each job as missing.
         continue-on-error: true
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: prism-probe-row-*
           path: ${{ runner.temp }}/rows
@@ -547,7 +547,7 @@ jobs:
         # The rows are the evidence even when the table or the variance
         # step failed on them.
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-probe-table
           overwrite: true

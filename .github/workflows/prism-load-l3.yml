@@ -247,7 +247,7 @@ jobs:
       marker_save: ${{ steps.marker-lookup.outputs.save }}
     steps:
       - name: Check out the ref under test
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.changes.outputs.ref }}
       # For a pull request, refs/pull/N/merge can have moved since the event.
@@ -349,7 +349,7 @@ jobs:
         if: steps.marker-lookup.outputs.lookup == 'true'
         timeout-minutes: 2
         continue-on-error: true
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: tree-pass-marker
           key: ${{ steps.marker-lookup.outputs.prefix }}
@@ -398,7 +398,7 @@ jobs:
             --latest-job "Collate the suite into" \
             --promotion "${RUNNER_TEMP}/marker-promotion.json" --tree "${TREE}"
       - name: Upload the plan
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-l3-plan
           overwrite: true
@@ -414,7 +414,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Check out the pinned commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
       - name: Set up Rust
@@ -431,7 +431,7 @@ jobs:
             qbit-prism-server qbit-prism-server.d \
             qbit-prism-load qbit-prism-load.d qbit-prism-load-gate qbit-prism-load-compare
       - name: Upload the binaries
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-load-binaries
           overwrite: true
@@ -450,7 +450,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - name: Check out the pinned commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
       - name: Install PostgreSQL 16 server binaries
@@ -458,7 +458,7 @@ jobs:
         with:
           packages: postgresql-16
       - name: Restore the pinned qbit release from the cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/prism-qbit
           key: prism-qbit-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-prism-qbit.sh') }}
@@ -468,7 +468,7 @@ jobs:
           PRISM_QBIT_CACHE_DIR="${HOME}/.cache/prism-qbit" \
             bash .github/scripts/install-prism-qbit.sh "${RUNNER_TEMP}/prism-qbit"
       - name: Download the binaries built once
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: prism-load-binaries
           path: ${{ runner.temp }}
@@ -545,7 +545,7 @@ jobs:
           exit 1
       - name: Upload the harness reports
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-l3-run-${{ matrix.id }}
           overwrite: true
@@ -570,19 +570,19 @@ jobs:
       verdict: ${{ steps.collate.outputs.verdict }}
     steps:
       - name: Check out the pinned commit
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.plan.outputs.sha }}
       # A failed build leaves no binaries; the collate step then lists every
       # planned run as never run instead of failing on the download.
       - name: Download the binaries built once
         continue-on-error: true
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: prism-load-binaries
           path: ${{ runner.temp }}
       - name: Download the plan
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: prism-l3-plan
           path: ${{ runner.temp }}/plan
@@ -590,7 +590,7 @@ jobs:
       # not a download failure.
       - name: Download every run's reports
         continue-on-error: true
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: prism-l3-run-*
           path: ${{ runner.temp }}/runs
@@ -631,7 +631,7 @@ jobs:
           cat "${RUNNER_TEMP}/collated/collated.md" >> "${GITHUB_STEP_SUMMARY}"
       - name: Upload the tables and the verdict
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-l3-collated
           overwrite: true
@@ -641,7 +641,7 @@ jobs:
       # Named for the tree, so a tag's promotion lists only its candidates.
       - name: Upload the verdict for the tag's promotion
         if: ${{ !cancelled() && steps.collate.outputs.verdict == 'true' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-l3-verdict-${{ needs.plan.outputs.tree }}
           overwrite: true
@@ -709,7 +709,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
           printf 'passed=%s\n' "$(jq -r '.passed' "${verdict}")" >> "${GITHUB_OUTPUT}"
       - name: Upload the promoted tables and verdict
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: prism-l3-collated
           overwrite: true
@@ -746,7 +746,7 @@ jobs:
       contents: read
     steps:
       - name: Check out the marker script
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           sparse-checkout: scripts
           persist-credentials: false
@@ -773,7 +773,7 @@ jobs:
         id: upload
         if: steps.save.outputs.save == 'true'
         continue-on-error: true
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ steps.save.outputs.artifact }}
           path: tree-pass-marker/marker.json
@@ -783,7 +783,7 @@ jobs:
       - name: Save the marker
         if: steps.save.outputs.save == 'true' && steps.upload.outcome == 'success'
         continue-on-error: true
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: tree-pass-marker
           key: ${{ steps.save.outputs.key }}

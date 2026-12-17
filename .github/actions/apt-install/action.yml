@@ -32,7 +32,7 @@ runs:
 
     - name: Restore the package cache
       id: restore
-      uses: actions/cache/restore@v6
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: ~/.cache/apt-install
         key: ${{ steps.key.outputs.key }}
@@ -50,7 +50,7 @@ runs:
 
     - name: Save the package cache
       if: steps.restore.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: ~/.cache/apt-install
         key: ${{ steps.key.outputs.key }}
