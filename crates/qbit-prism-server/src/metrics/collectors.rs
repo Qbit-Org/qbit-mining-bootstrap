@@ -17,7 +17,20 @@ pub fn process(proc_path: &Path) -> Result<ProcessMetrics> {
     Ok(ProcessMetrics {
         resident_bytes,
         open_fds,
+        max_fds: max_fds(proc_path),
     })
+}
+
+/// The soft limit on open descriptors (`RLIMIT_NOFILE`) from the
+/// `Max open files` row of the directory's `limits` (#933), the limit
+/// `process_open_fds` runs into: `None` when the file cannot be read or the
+/// row gives no number (Linux never sets this limit unlimited).
+fn max_fds(proc_path: &Path) -> Option<u64> {
+    let limits = std::fs::read_to_string(proc_path.join("limits")).ok()?;
+    let row = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max open files"))?;
+    row.split_whitespace().next()?.parse().ok()
 }
 
 /// The resident set (`VmRSS`) of one procfs process directory, in bytes;

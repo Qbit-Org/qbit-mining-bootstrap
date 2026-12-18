@@ -213,3 +213,66 @@ fn a_dual_writer_peer_sync_starts_every_counter_at_zero() {
         assert!(body.contains(&line), "missing {line}");
     }
 }
+
+/// #933: the failed-authorization report logs at most once per interval,
+/// drops no failure, and splits each line by reason; a flush waits out the
+/// interval and ends once nothing is left unreported.
+#[test]
+fn the_authorize_failure_report_logs_at_most_once_per_interval_and_drops_no_failure() {
+    use AuthorizeFailureReason::{NodeAnswerInvalid, NodeUnavailable, SessionDeadline};
+    let start = tokio::time::Instant::from_std(std::time::Instant::now());
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut report = AuthorizeFailureReport::default();
+    assert_eq!(report.flush(at(0)), AuthorizeFailureFlush::Done);
+    assert_eq!(
+        report.failed(NodeUnavailable, at(0)),
+        AuthorizeFailureLine::Now([1, 0, 0]),
+        "the first logs"
+    );
+    assert_eq!(
+        report.failed(SessionDeadline, at(1)),
+        AuthorizeFailureLine::Flush
+    );
+    for ms in 2..100 {
+        assert_eq!(
+            report.failed(NodeAnswerInvalid, at(ms)),
+            AuthorizeFailureLine::Pending
+        );
+    }
+    assert_eq!(
+        report.flush(at(1)),
+        AuthorizeFailureFlush::Until(at(10_000))
+    );
+    assert_eq!(
+        report.flush(at(10_000)),
+        AuthorizeFailureFlush::Line([0, 98, 1])
+    );
+    assert_eq!(report.flush(at(10_001)), AuthorizeFailureFlush::Done);
+    // A failure due on its own writes the line for what came before it; the
+    // flush still waiting then finds nothing left.
+    assert_eq!(
+        report.failed(NodeUnavailable, at(10_500)),
+        AuthorizeFailureLine::Flush
+    );
+    assert_eq!(
+        report.failed(NodeUnavailable, at(20_000)),
+        AuthorizeFailureLine::Now([2, 0, 0])
+    );
+    assert_eq!(report.flush(at(20_000)), AuthorizeFailureFlush::Done);
+    // With no runtime to flush in, the next failure that finds a line due
+    // reports the ones before it.
+    assert_eq!(
+        report.failed(SessionDeadline, at(21_000)),
+        AuthorizeFailureLine::Flush
+    );
+    report.flush_abandoned();
+    assert_eq!(
+        report.failed(SessionDeadline, at(22_000)),
+        AuthorizeFailureLine::Flush
+    );
+    report.flush_abandoned();
+    assert_eq!(
+        report.failed(NodeUnavailable, at(30_000)),
+        AuthorizeFailureLine::Now([1, 0, 2])
+    );
+}

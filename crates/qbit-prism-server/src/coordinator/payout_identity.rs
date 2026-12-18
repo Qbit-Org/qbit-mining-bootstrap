@@ -15,7 +15,7 @@
 //! "payout_validation_busy"}`, and a WARN reports them at most once per
 //! [`BUSY_REPORT_INTERVAL`], as the Stratum listener reports failed accepts.
 use super::*;
-use crate::metrics::ConnectionRefusalReason;
+use crate::metrics::{AuthorizeFailureReason, ConnectionRefusalReason};
 use std::sync::{Mutex as StdMutex, MutexGuard, Weak};
 use tracing::instrument::WithSubscriber;
 
@@ -261,4 +261,18 @@ impl PayoutIdentities {
 /// [`PayoutIdentities::refuse`] gives it.
 fn busy() -> StratumError {
     StratumError::backend("payout address validation is busy; retry")
+}
+
+/// The answer to an authorization whose payout address validation did not
+/// complete: the node call failed (`NodeUnavailable`) or its answer was
+/// unusable (`NodeAnswerInvalid`). It is counted here, so the count and the
+/// answer are one event, and answered `message` as before #933's count; the
+/// session's own deadline is counted where it passes.
+pub(super) fn payout_validation_incomplete(
+    metrics: &Metrics,
+    reason: AuthorizeFailureReason,
+    message: &'static str,
+) -> StratumError {
+    metrics.record_stratum_authorize_failure(reason);
+    StratumError::backend(message)
 }

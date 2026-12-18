@@ -3729,7 +3729,8 @@ impl Coordinator {
             }
             Landing::LeftActiveChain(tip) => {
                 let reason = format!(
-                    "block left the active chain (tip {tip}) while its landing retried a lost payout revision race after the offer ({offer}); nothing landed; kept for reconciliation, never offered again"
+                    "{} (tip {tip}) while its landing retried a lost payout revision race after the offer ({offer}); nothing landed; kept for reconciliation, never offered again",
+                    crate::ledger::LEFT_ACTIVE_CHAIN_REASON_PREFIX
                 );
                 tracing::warn!(%block, %reason, "offered candidate awaits chain reconciliation");
                 return self.ledger.reconcile_candidate(claim, &reason).await;
@@ -3798,7 +3799,8 @@ impl Coordinator {
             }
             Settled::NotActive => {
                 let reason = format!(
-                    "block is not on the active chain after the offer ({offer}); kept for reconciliation, never offered again"
+                    "{} ({offer}); kept for reconciliation, never offered again",
+                    crate::ledger::NOT_ACTIVE_AFTER_OFFER_REASON_PREFIX
                 );
                 tracing::warn!(%block, %reason, "offered candidate awaits chain reconciliation");
                 self.ledger.reconcile_candidate(claim, &reason).await
@@ -4405,22 +4407,38 @@ impl MiningBackend for Coordinator {
             .validation_slot(deadline)
             .await
             .ok_or_else(|| self.identities.refuse(&self.metrics))?;
+        // #933: a validation that does not complete is counted, by reason,
+        // with its unchanged answer.
+        use crate::metrics::AuthorizeFailureReason::{NodeAnswerInvalid, NodeUnavailable};
+        let incomplete = |reason, message| {
+            payout_identity::payout_validation_incomplete(&self.metrics, reason, message)
+        };
         let resolve = |address: String| async move {
             let validation = self
                 .rpc
                 .call("validateaddress", json!([address]))
                 .await
-                .map_err(|_| StratumError::backend("payout address validation unavailable"))?;
+                .map_err(|_| {
+                    incomplete(NodeUnavailable, "payout address validation unavailable")
+                })?;
             match validation["isvalid"].as_bool() {
                 Some(false) => return Ok(None),
                 Some(true) => {}
-                None => return Err(StratumError::backend("invalid address validation response")),
+                None => {
+                    return Err(incomplete(
+                        NodeAnswerInvalid,
+                        "invalid address validation response",
+                    ))
+                }
             }
-            let script = validation["scriptPubKey"]
-                .as_str()
-                .ok_or_else(|| StratumError::backend("address validation has no payout script"))?;
+            let script = validation["scriptPubKey"].as_str().ok_or_else(|| {
+                incomplete(NodeAnswerInvalid, "address validation has no payout script")
+            })?;
             let script = hex::decode(script).map_err(|_| {
-                StratumError::backend("address validation has an invalid payout script")
+                incomplete(
+                    NodeAnswerInvalid,
+                    "address validation has an invalid payout script",
+                )
             })?;
             if script.len() == 34 && script.starts_with(&[0x52, 0x20]) {
                 return Ok(Some((address, hex::encode(&script[2..]))));
@@ -4441,7 +4459,8 @@ impl MiningBackend for Coordinator {
             if unsupported {
                 Ok(None)
             } else {
-                Err(StratumError::backend(
+                Err(incomplete(
+                    NodeAnswerInvalid,
                     "address validation has an unrecognized payout script",
                 ))
             }

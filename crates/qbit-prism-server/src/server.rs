@@ -26,24 +26,75 @@ use tokio::{
 
 const BLOB_PRUNE_BUDGET: Duration = Duration::from_secs(5);
 
+/// Every setting beyond [`Config`] that a frontend judges at start, loaded
+/// here alone so that `run` and `check-config` cannot drift apart (#881).
+pub(crate) struct StartupSettings {
+    rollup: Option<crate::rollups::Settings>,
+    partition: crate::partitions::Settings,
+    landing_trim: bool,
+    stratum: StratumConfig,
+    highdiff: Option<StratumConfig>,
+    api: ApiConfig,
+    /// 3.1: the readiness endpoint (decision D-7) and the grace that it and
+    /// the dual-writer Stratum gate decide admission with.
+    readiness_endpoint: Option<endpoint::EndpointConfig>,
+    admission_grace: Duration,
+    dual_writer_downgrade: bool,
+}
+
+impl StartupSettings {
+    pub(crate) fn from_env(config: &Config) -> Result<Self> {
+        config.ensure_pool_fee_settles_dust()?;
+        let rollup = crate::rollups::settings_from_env()?;
+        let partition = crate::partitions::settings_from_env()?;
+        let landing_trim = crate::memory::landing_trim_from_env()?;
+        let stratum = StratumConfig::from_env()?;
+        let highdiff = stratum.highdiff_config()?;
+        let api = ApiConfig::from_env()?;
+        let readiness_endpoint = endpoint::EndpointConfig::from_env()?;
+        let admission_grace = crate::readiness::admission::grace_from_env()?;
+        // The connect loads these again through the same loader.
+        crate::ledger::Ledger::ledger_session_settings_from_env()?;
+        // Held by PRISM_BLOCK_SUBMIT_ENABLED the broadcaster is still
+        // enabled: a rehearsal judges what the live start will read.
+        if config.ctv_broadcast {
+            crate::broadcaster::validate_pass_settings()?;
+        }
+        // Only a single writer reads it.
+        let dual_writer_downgrade =
+            config.dual_writer.is_none() && config::dual_writer_downgrade()?;
+        Ok(Self {
+            rollup,
+            partition,
+            landing_trim,
+            stratum,
+            highdiff,
+            api,
+            readiness_endpoint,
+            admission_grace,
+            dual_writer_downgrade,
+        })
+    }
+}
+
 pub async fn run(config: Config) -> Result<()> {
-    config.ensure_pool_fee_settles_dust()?;
-    let rollup_settings = crate::rollups::settings_from_env()?;
-    let partition_settings = crate::partitions::settings_from_env()?;
-    let landing_trim = crate::memory::landing_trim_from_env()?;
-    let stratum_config = StratumConfig::from_env()?;
+    let StartupSettings {
+        rollup: rollup_settings,
+        partition: partition_settings,
+        landing_trim,
+        stratum: stratum_config,
+        highdiff,
+        api: mut api_config,
+        readiness_endpoint,
+        admission_grace,
+        dual_writer_downgrade,
+    } = StartupSettings::from_env(&config)?;
     let stats = stratum_config.stats.clone();
     // Validate and bind both Stratum listeners before coordinator startup can
     // write cluster state: a restart that loses the bind race to its
     // predecessor must exit without a `starting` instance row, which
     // `fatal-state clear` would refuse on. The audit listener binds later
     // because it serves the coordinator's ledger.
-    let highdiff = stratum_config.highdiff_config()?;
-    let mut api_config = ApiConfig::from_env()?;
-    // 3.1: the readiness endpoint (decision D-7) and the grace that it and
-    // the dual-writer Stratum gate decide admission with.
-    let readiness_endpoint = endpoint::EndpointConfig::from_env()?;
-    let admission_grace = crate::readiness::admission::grace_from_env()?;
     // 3.1: a dual-writer frontend binds its Stratum addresses without
     // listening; they accept connections only while it admits miners.
     let gated = config.dual_writer.is_some();
@@ -174,7 +225,7 @@ pub async fn run(config: Config) -> Result<()> {
         None => {
             coordinator
                 .ledger
-                .refuse_single_writer_on_dual_ledger(config::dual_writer_downgrade()?)
+                .refuse_single_writer_on_dual_ledger(dual_writer_downgrade)
                 .await?;
             coordinator.ledger.recorded_node_identity().await?.is_some()
         }

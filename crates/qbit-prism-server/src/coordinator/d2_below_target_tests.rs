@@ -111,6 +111,10 @@ enum SubmitMode {
     LoseReply,
     /// The node refuses the block and its tip does not move.
     Reject,
+    /// The node holds the block as valid but off its best chain, as qbit's
+    /// `submitblock` answers a block that lost a tip race (`inconclusive`),
+    /// and its tip does not move (#885).
+    SideChain,
 }
 
 impl SubmitMode {
@@ -212,6 +216,7 @@ async fn node_reply(
             node.submissions += 1;
             match node.submit {
                 SubmitMode::Reject => json!("rejected"),
+                SubmitMode::SideChain => json!("inconclusive"),
                 mode => {
                     node.adopt(tip_height + 1, hash);
                     if mode == SubmitMode::LoseReply {
@@ -943,6 +948,90 @@ async fn block_only_proof_the_node_rejects_fails_the_submission_without_credit()
         ensure!(
             fixture.credit_rows(&share_id).await? == 0,
             "{name}: reconciliation credited a refused block"
+        );
+        assert_projection(name, &expectation(&case)?, &fixture.projection().await?)?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    settle(outcome, fixture.close().await)
+}
+
+/// #885: a block-only proof whose block the node holds only off its best chain
+/// (a lost tip race, `inconclusive`) is answered `stale-job`, cause
+/// `parent_grace`, as a race lost before the offer is: the ledger recorded and
+/// offered the block, so it is not `ledger-confirmation-failed`, which feeds
+/// the share-append failure warning, and no persistence WARN is logged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn block_only_proof_whose_block_loses_the_tip_race_is_stale_job_without_credit() -> Result<()>
+{
+    let Some(raw) = database_url()? else {
+        return Ok(());
+    };
+    let _serial = TEST_LOCK.lock().await;
+    let case = vector_case("block-only-proof-rejected")?;
+    let fixture = Fixture::open(&raw, &case).await?;
+    let outcome = async {
+        let name = "block-only-proof-side-chain";
+        fixture.node.lock().await.submit = SubmitMode::SideChain;
+        let solved = solve(&fixture, &case).await?;
+        assert_uncredited_intent(&fixture, &solved, name).await?;
+
+        fixture.drive_candidate().await??;
+        ensure!(
+            fixture.submissions().await == 1,
+            "{name}: the block reached submitblock more than once"
+        );
+        ensure!(
+            fixture.outbox_state(&solved.block_hash).await?.as_deref() == Some("reconciliation"),
+            "{name}: a side-chain block must stay in reconciliation after its offer"
+        );
+        let log = solved.log.clone();
+        let share_id = solved.share_id.clone();
+        let error = submission_result(solved, name)
+            .await?
+            .expect_err("a block off the best chain cannot produce an accepted share");
+        ensure!(
+            error.code == 21
+                && error.reason_id.as_deref() == Some("stale-job")
+                && error.message == "stale job",
+            "{name}: the miner saw {} {:?} {:?}",
+            error.code,
+            error.message,
+            error.reason_id
+        );
+        let metrics = fixture.coordinator.metrics.render();
+        for (series, want) in [
+            (
+                "qbit_prism_stale_job_rejections_total{cause=\"parent_grace\"} ",
+                "1",
+            ),
+            (
+                "qbit_prism_stale_job_rejections_total{cause=\"payout_revision\"} ",
+                "0",
+            ),
+        ] {
+            let got = metrics.lines().find_map(|line| line.strip_prefix(series));
+            ensure!(
+                got == Some(want),
+                "{name}: {series}is {got:?}, wanted {want}"
+            );
+        }
+        ensure!(
+            !log.text().contains("share persistence failed"),
+            "{name}: a lost tip race was logged as a ledger failure:\n{}",
+            log.text()
+        );
+
+        // The network moves on without the side-chain block.
+        {
+            let mut node = fixture.node.lock().await;
+            let height = node.tip_height() + 1;
+            node.adopt(height, "bb".repeat(32));
+        }
+        fixture.coordinator.refresh_once().await?;
+        ensure!(
+            fixture.credit_rows(&share_id).await? == 0,
+            "{name}: a block off the best chain was credited"
         );
         assert_projection(name, &expectation(&case)?, &fixture.projection().await?)?;
         Ok::<_, anyhow::Error>(())

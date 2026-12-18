@@ -1,7 +1,7 @@
 # Publishing a release
 
 `main` is the release promotion branch. `3.x.x` is the development branch and
-production line for the 3.x series, whose current release is 3.1.2; `2.x.x` is
+production line for the 3.x series, whose current release is 3.1.3; `2.x.x` is
 the maintenance branch of the 2.x series. A release cut from an earlier point
 of a development branch gets its own branch at that cutoff, as `3.0.x` does
 for 3.0.0. A version is published only when its tag and GitHub release exist.
@@ -66,6 +66,15 @@ undated at #943's squash. `3.x.x` already carried everything `main` had,
 since #875 and #918 merged `main` back after 3.1.1, so the promotion gives
 `main` `3.x.x`'s tree at `80110898` plus the release date, the version
 bump's CI and L3 results in the notes and this record.
+
+3.1.3, a patch release of 3.1.2, was prepared on `3.x.x` (#966, `9c81bbcb`)
+and is tagged on the promoted `main` commit, as 3.1.2 was: its notes were
+undated at #966's squash. No synchronization had merged 3.1.2's promotion
+back, so the promotion's branch first merges `main` at `96e6097f` into
+`3.x.x` at `9c81bbcb`: that merge keeps `3.x.x`'s tree and takes the two
+documents 3.1.2's promotion edited, its notes and this guide. The promotion
+gives `main` that tree plus the release date, the version bump's CI and L3
+results in the 3.1.3 notes and this record.
 
 Merge the intended development cutoff into the promotion branch and retain
 fixes already made during promotion review. The repository squash-merges
@@ -549,6 +558,12 @@ release.
 For 3.1.2 this step merges the released `main` back into `3.x.x`. It brings
 only the promotion's edits: the release date and the version bump's CI and
 L3 results in the 3.1.2 notes, and this guide's 3.1.2 record. `3.0.x` takes
+nothing from it.
+
+That synchronization was not made, so for 3.1.3 this step is 3.1.2's too.
+It merges the released `main` back into `3.x.x` and brings both promotions'
+edits: the release dates and the version bumps' CI and L3 results in the
+3.1.2 and 3.1.3 notes, and this guide's records of the two. `3.0.x` takes
 nothing from it.
 
 #826, the 3.1.1 synchronization, was squashed like the earlier ones, so

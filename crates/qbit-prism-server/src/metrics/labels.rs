@@ -109,6 +109,21 @@ labels!(ConnectionRefusalReason {
     MalformedFrameBudget => "malformed_frame_budget", UnknownJobBudget => "unknown_job_budget",
     AuthorizeBudget => "authorize_budget", PayoutValidationBusy => "payout_validation_busy"
 });
+// #933: a Stratum listener's `accept()` failure it rode out, by what was
+// short: descriptors (`EMFILE`, `ENFILE`), kernel memory (`ENOBUFS`,
+// `ENOMEM`), a connection the kernel had already dequeued or a signal
+// (`ECONNABORTED`, `EINTR`), or anything else. Never a listener or a peer.
+labels!(AcceptFailureKind {
+    Descriptors => "descriptors", KernelMemory => "kernel_memory", Aborted => "aborted",
+    Other => "other"
+});
+// #933: a `mining.authorize` whose payout address validation did not
+// complete: the node call failed, the node's answer was unusable, or the
+// session's deadline passed first. Never a username or an address.
+labels!(AuthorizeFailureReason {
+    NodeUnavailable => "node_unavailable", NodeAnswerInvalid => "node_answer_invalid",
+    SessionDeadline => "session_deadline"
+});
 // #856: what became of a vardiff resume hint a Stratum session handed to its
 // listener's difficulty-hint writer.
 labels!(DifficultyHintOutcome {
@@ -183,6 +198,20 @@ labels!(StandbyWaitOutcome {
 // share-pass append that carries the block, or a block-only, deferred or
 // captured proof's wait for its enqueue and landing.
 labels!(BlockAckPath { Share => "share", BlockOnly => "block_only" });
+// #932: why a found block ended with nothing recorded, so that nothing will
+// offer it. The found-block retry's endings (#904), as its ERROR log names
+// them; `refused`, a deliberate refusal (a window this primary does not hold,
+// #619, a CTV fee below the relay floor, or, with capture off, a moved payout
+// revision or block-only work);
+// `aborted`, a submission dropped before its append was spawned (#892); and
+// `submit-check`, a block-bearing proof refused because its submit checks
+// could not reach the ledger or the node.
+labels!(FoundBlockStop {
+    NotTransient => "not-transient", Shutdown => "shutdown", OwnLog => "own-log",
+    ParentChanged => "parent-changed", Attempts => "attempts", Window => "window",
+    RebuildFailed => "rebuild-failed", Refused => "refused", Aborted => "aborted",
+    SubmitCheck => "submit-check"
+});
 // #602: the transaction that held ORDER_LOCK, one value per kind of holder:
 // the share append, a block-only candidate insert, the offering frontend's
 // settlement (first_confirmation when that transaction confirmed the block
