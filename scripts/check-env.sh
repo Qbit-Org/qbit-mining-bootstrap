@@ -113,6 +113,8 @@ ENV_PRISM_STRATUM_VARDIFF_RETARGET_TOLERANCE="${PRISM_STRATUM_VARDIFF_RETARGET_T
 ENV_PRISM_SHARE_COMMIT_TIMEOUT_SECONDS="${PRISM_SHARE_COMMIT_TIMEOUT_SECONDS:-}"
 ENV_PRISM_STRATUM_SEND_TIMEOUT_SECONDS="${PRISM_STRATUM_SEND_TIMEOUT_SECONDS:-}"
 ENV_PRISM_STRATUM_STALE_GRACE_SECONDS="${PRISM_STRATUM_STALE_GRACE_SECONDS:-}"
+ENV_PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL_IS_SET="${PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL+x}"
+ENV_PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL="${PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL-}"
 ENV_AUXPOW_STRATUM_ACCEPT_DIAGNOSTIC_VARIANT="${AUXPOW_STRATUM_ACCEPT_DIAGNOSTIC_VARIANT:-}"
 ENV_AUXPOW_STRATUM_HEADER_VARIANT="${AUXPOW_STRATUM_HEADER_VARIANT:-}"
 source "${ROOT_DIR}/.env.example"
@@ -368,6 +370,11 @@ if [[ -n "${ENV_PRISM_STRATUM_VARDIFF_START_DIFF}" ]]; then
 fi
 if [[ -n "${ENV_PRISM_STRATUM_STALE_GRACE_SECONDS}" ]]; then
   PRISM_STRATUM_STALE_GRACE_SECONDS="${ENV_PRISM_STRATUM_STALE_GRACE_SECONDS}"
+fi
+# Compose prefers a process value over the env files even when it is empty,
+# which then selects compose.yaml's default.
+if [[ "${ENV_PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL_IS_SET}" == "x" ]]; then
+  PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL="${ENV_PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL}"
 fi
 if [[ -n "${ENV_AUXPOW_STRATUM_ACCEPT_DIAGNOSTIC_VARIANT}" ]]; then
   AUXPOW_STRATUM_ACCEPT_DIAGNOSTIC_VARIANT="${ENV_AUXPOW_STRATUM_ACCEPT_DIAGNOSTIC_VARIANT}"
@@ -965,6 +972,21 @@ check_pool_fee_config() {
   fi
 }
 
+# #894: .env.example set PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL=0
+# from 3.0.0 to 3.1.1, so an .env copied from it keeps off the budget 3.1.2 turns on
+# by default. 0 stays supported, so this warns and never refuses. The server
+# reads 0, 00 and +0 as zero, and an empty value as its default, 32.
+warn_prism_authorize_budget_disabled() {
+  mining_lane_enabled prism || return 0
+  if [[ "${QBIT_CHAIN:-regtest}" != "mainnet" ]] && ! production_mode_enabled; then
+    return 0
+  fi
+  if [[ "${PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL:-}" =~ ^[+]?0+$ ]]; then
+    printf 'doctor: warning: PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL=%s turns off the per-session mining.authorize budget (default 32 since 3.1.2; .env.example from 3.0.0 to 3.1.1 set 0). Remove it from the env file or the environment, or set 32; keep it if this is deliberate.\n' \
+      "${PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL}" >&2
+  fi
+}
+
 check_bitcoin_peer_bootstrap() {
   mining_lane_enabled auxpow || return 0
   local chain="${BITCOIN_CHAIN:-regtest}"
@@ -1106,6 +1128,7 @@ check_pool_fee_config
 
 check_production_gate
 check_release_provenance_gate
+warn_prism_authorize_budget_disabled
 if mining_lane_enabled auxpow; then
   check_bitcoin_peer_bootstrap
 fi

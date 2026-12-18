@@ -89,6 +89,7 @@ families! {
     CollectorAge: Gauge, "collector_age_seconds", "Monotonic age of the last successful collector observation, or -1 before success.";
     Rss: Gauge, "process_resident_memory_bytes", "Process resident memory bytes from procfs, or -1 when unknown.";
     OpenFds: Gauge, "process_open_fds", "Process open file descriptors counted in procfs, the collector's own read included, or -1 when unknown.";
+    MaxFds: Gauge, "process_max_fds", "Process soft limit on open file descriptors (RLIMIT_NOFILE) read from procfs, or -1 when unknown.";
     RuntimeLag: Gauge, "runtime_lag_seconds", "Latest observed runtime sampler wake lateness, or -1 before the first observation.";
     PollLag: Gauge, "runtime_poll_lag_seconds", "Maximum active poll duration or completed poll duration retained for 60 to 61 seconds, by task.";
     ProgressAge: Gauge, "runtime_progress_age_seconds", "Oldest active operation time since progress; zero when idle.";
@@ -98,6 +99,8 @@ families! {
     SnapshotAge: Gauge, "metrics_snapshot_age_seconds", "Monotonic age of the metrics snapshot, or -1 before the first publication.";
     LateConfirmed: Counter, "late_confirmed_shares_total", "Shares accepted after the share commit deadline once their in-flight ledger commit was confirmed.";
     ConnectionRefusals: Counter, "stratum_connection_refusals_total", "Stratum connections or authorizations refused by an admission limit or bound, or sessions disconnected by a per-session budget, by closed reason.";
+    AcceptFailures: Counter, "stratum_accept_failures_total", "Failed accept() calls the Stratum listeners rode out (#933), by what was short; an error that stops a listener is not counted.";
+    AuthorizeFailures: Counter, "stratum_authorize_failures_total", "mining.authorize requests answered backend-rpc-unavailable because their payout address validation did not complete (#933), by reason.";
     ConnectionLimit: Gauge, "stratum_connection_limit", "Configured global Stratum connection limit, not currently available permits; -1 before a listener starts.";
     StaleJobRejections: Counter, "stale_job_rejections_total", "Stale-job share rejections by the internal decision that refused them.";
     CandidatesOrphaned: Counter, "block_candidates_orphaned_total", "Offered block candidates this instance settled as proven orphans since process start.";
@@ -106,6 +109,7 @@ families! {
     RefreshSeconds: Histogram, "refresh_seconds", "Template refresh from entry to published work, in seconds, by what triggered the rebuild and how its window was acquired.";
     CaptureOfferDecisions: Counter, "capture_offer_decisions_total", "Offer decisions this instance made for pending blocks on the current tip whose payout revision was superseded (#478 block capture), by decision.";
     BlockAckCapped: Counter, "block_proof_ack_capped_total", "Block-bearing submissions answered ledger-outcome-unknown because their acknowledgement bound (#574: share_commit_timeout, plus the share grace for an append whose COMMIT was in flight) passed before the append, enqueue or landing finished, by the wait that was cut short; the block and any deferred share are still landed and credited.";
+    FoundBlocksNotRecorded: Counter, "found_blocks_not_recorded_total", "Found blocks this instance admitted that ended with nothing recorded, so that nothing will offer them to the node, by why they stopped (#932).";
     OfferStandbyWaits: Counter, "block_offer_standby_wait_total", "Found-block offers that waited for the failover standby's WAL flush first (#529, PRISM_OFFER_STANDBY_APPLICATION_NAME), by how the wait ended; every one was offered.";
     DivergentLandings: Counter, "divergent_landings_total", "Confirmations this instance committed whose landed rows started to count on canonical balances other than their as-issued prior balances.";
     DivergentOverpay: Counter, "divergent_landing_overpay_sats_total", "Carry-forward debt, in sats, created by the divergent confirmations this instance committed.";
@@ -142,10 +146,10 @@ families! {
     PeerSyncFailures: Counter, "peer_sync_failures_total", "3.1 dual writer: peer sync passes that failed, by the path they used; the next pass tries the other path.";
     PeerSyncOfferWaits: Counter, "peer_sync_offer_waits_total", "3.1 dual writer (D-19): found-block offers that first waited, up to PRISM_PEER_INGEST_WAIT_MS, for the peer to hold this node's shares through the block's window and its prepared record, by how the wait ended (unreachable: neither path to the peer answered, or this node could not read the record); every one was offered.";
     DualWriterOriginIndexMissing: Gauge, "dual_writer_origin_index_missing", "3.1 dual writer: 1 while this frontend refuses to take window snapshots because qbit_share_ledger has no valid (origin_node, share_seq) index (migration 031), so it publishes no new work; 0 once a snapshot found one. No sample on a single writer.";
-    AdmissionAdmitting: Gauge, "admission_admitting", "Whether this frontend admits miners (3.1): 1 while its readiness endpoint answers ready and, in dual-writer mode, its Stratum listeners accept connections; 0 before its first admission, after a withdrawal and in a stale snapshot; no sample unless dual-writer mode or the readiness endpoint is on.";
+    AdmissionAdmitting: Gauge, "admission_admitting", "Whether this frontend admits miners (3.1): 1 while its readiness endpoint answers ready and, in dual-writer mode, its Stratum listeners accept connections, unless a listener cannot bind its address for want of descriptors or kernel memory (qbit_prism_stratum_listener_accepting reads 0 then); 0 before its first admission, after a withdrawal and in a stale snapshot; no sample unless dual-writer mode or the readiness endpoint is on.";
     AdmissionState: Gauge, "admission_state", "This frontend's admission state (3.1), 1 on the current state's series and 0 on the others: starting (never admitted), admitting, grace (still admitting through a readiness dip shorter than PRISM_READINESS_GRACE_SECONDS) or withdrawn; the last decision, also in a stale snapshot, where qbit_prism_admission_admitting reads 0; no samples unless dual-writer mode or the readiness endpoint is on.";
     AdmissionWithdrawals: Counter, "admission_withdrawals_total", "Times this frontend stopped admitting miners since process start (3.1), by what withdrew it: own-log-behind or writer-not-local without waiting for the grace, not-ready once readiness stayed false for the whole grace; no samples unless dual-writer mode or the readiness endpoint is on.";
-    StratumListenerAccepting: Gauge, "stratum_listener_accepting", "Dual-writer mode (3.1): whether a Stratum listener accepts connections (1) or refuses every connection (0) because the frontend does not admit miners, by listener; no samples in single-writer mode, whose listeners always accept.";
+    StratumListenerAccepting: Gauge, "stratum_listener_accepting", "Dual-writer mode (3.1): whether a Stratum listener accepts connections (1) or refuses every connection (0), because the frontend does not admit miners or, since 3.1.3, because it admits them but the listener cannot bind its address for want of descriptors or kernel memory, by listener; no samples in single-writer mode, whose listeners always accept.";
     DualWriterWriterPath: Gauge, "dual_writer_writer_path", "Dual-writer mode (3.1): where this frontend's writes go as its database last answered, 1 on the current path's series and 0 on the others: local (this node's writable primary), remote (a database that identifies as the peer), unidentified (no node identity recorded), read_only (a standby, or read-only sessions) or unanswered (the probe failed or timed out); all 0 before the first probe. The frontend admits no miner unless it is local.";
     DualWriterNodeIndex: Gauge, "dual_writer_node_index", "Dual-writer mode (3.1): this node's configured PRISM_NODE_INDEX, 0 for A and 1 for B.";
     DualWriterCarryOwner: Gauge, "dual_writer_carry_owner", "Dual-writer mode (3.1): this node's PRISM_CARRY_OWNER as configured, 1 on the node configured to pay down carried balances.";
@@ -220,6 +224,10 @@ impl Family {
                     // can stall the health publisher behind it.
                     | Self::PayoutRevisionListenerUp
                     | Self::PayoutRevisionAnnouncements
+                    // #933: descriptors running out can stall the health
+                    // publisher behind new database and node connections.
+                    | Self::AcceptFailures
+                    | Self::AuthorizeFailures
             )
     }
 
@@ -233,6 +241,7 @@ impl Family {
                 | Self::PartitionLead
                 | Self::Rss
                 | Self::OpenFds
+                | Self::MaxFds
                 | Self::CollectorAvailable
                 | Self::CollectorSuccess
                 | Self::CollectorAge

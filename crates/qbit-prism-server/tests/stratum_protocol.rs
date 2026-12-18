@@ -48,6 +48,8 @@ struct Backend {
     submit_error: Mutex<Option<StratumError>>,
     build_gate: Mutex<Option<Arc<observability::Gate>>>,
     hint_gate: Mutex<Option<Arc<observability::Gate>>>,
+    /// Holds the next `authorize` until released (#933).
+    authorize_gate: Mutex<Option<Arc<observability::Gate>>>,
     authorize_calls: AtomicU32,
     resume_calls: AtomicU32,
 }
@@ -111,6 +113,10 @@ impl MiningBackend for Backend {
     }
     async fn authorize(&self, username: &str) -> Result<Worker, StratumError> {
         self.authorize_calls.fetch_add(1, Ordering::SeqCst);
+        let gate = self.authorize_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
         if !username.starts_with("miner") {
             return Err(StratumError::new(
                 20,
@@ -1455,6 +1461,49 @@ async fn a_retarget_earned_during_a_held_rebuild_rides_the_next_delivery() {
     task.await.unwrap();
 }
 
+// #882: a session that loops difficulty requests no longer has a job built
+// and saved for each one. Each change is applied, the first at once and the
+// rest at most once a second with the latest value, so the jobs it saves are
+// bounded by how long it runs, not by how many requests it sends.
+#[tokio::test]
+async fn a_session_looping_difficulty_requests_saves_a_bounded_number_of_jobs() {
+    let mut config = StratumConfig::default();
+    config.vardiff.enabled = false;
+    let (address, backend, _refresh, shutdown, task) = start(config).await;
+    // A network target the requested share difficulties stay below.
+    backend.network_bits.store(0x1d00ffff, Ordering::Relaxed);
+    let mut client = Client::connect(address).await;
+    client.login("miner.looping").await;
+    let saved_at_login = backend.stored.lock().unwrap().len();
+    let started = Instant::now();
+    let requests: String = (0..200u64)
+        .map(|i| {
+            let difficulty = match i {
+                199 => 0.125,
+                _ if i % 2 == 0 => 0.5,
+                _ => 0.25,
+            };
+            let request =
+                json!({"id":100 + i,"method":"mining.suggest_difficulty","params":[difficulty]});
+            format!("{request}\n")
+        })
+        .collect();
+    client.writer.write_all(requests.as_bytes()).await.unwrap();
+    assert_eq!(client.response(299).await["result"], true);
+    // The last value is applied, within about two seconds.
+    while (client.difficulty - 0.125).abs() > 1e-9 {
+        client.read().await;
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    let saved = backend.stored.lock().unwrap().len() - saved_at_login;
+    assert!(
+        saved as f64 <= 2.0 + elapsed.ceil(),
+        "200 difficulty requests saved {saved} jobs in {elapsed:.3} s"
+    );
+    shutdown.send(true).unwrap();
+    task.await.unwrap();
+}
+
 // This runs against an in-memory backend, so it proves only that the frame is
 // forwarded: the credited amount and its timing are covered by
 // `coordinator::d2_below_target_tests` (decision D2b).
@@ -2653,7 +2702,9 @@ async fn descriptor_exhaustion_child() {
     const FAILED: &str = "Stratum listener accept failed";
     const RECOVERED: &str = "Stratum listener accepting again";
 
-    let (address, _backend, _refresh, shutdown, task) = start(StratumConfig::default()).await;
+    let metrics = Arc::new(qbit_prism_server::metrics::Metrics::default());
+    let (address, _backend, _refresh, shutdown, task) =
+        start_with_metrics(StratumConfig::default(), metrics.clone()).await;
     let mut served = Client::connect(address).await;
     served
         .send(json!({"id":1,"method":"mining.subscribe","params":[]}))
@@ -2722,6 +2773,23 @@ async fn descriptor_exhaustion_child() {
     assert!(
         (1..=pauses + 1).contains(&failures),
         "{failures} failed accepts in {window:?}"
+    );
+    // #933: every one the lines report is counted as a want of descriptors,
+    // with any of a second run that no line has reported yet.
+    let counted = |kind: &str| {
+        let key = format!("qbit_prism_stratum_accept_failures_total{{kind=\"{kind}\"}} ");
+        metrics
+            .render()
+            .lines()
+            .find_map(|line| line.strip_prefix(&key).map(str::to_owned))
+            .unwrap_or_else(|| panic!("no {key}sample"))
+            .parse::<f64>()
+            .unwrap() as u64
+    };
+    let descriptors = counted("descriptors");
+    assert!(
+        descriptors >= failures,
+        "{descriptors} failed accepts counted, {failures} logged"
     );
 
     shutdown.send(true).unwrap();

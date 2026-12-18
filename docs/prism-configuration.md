@@ -4,7 +4,14 @@ Run `qbit-prism-server check-config` before starting a frontend. The command
 validates configuration without connecting to PostgreSQL or the node. It
 checks the mining, public API, and background rollup settings together.
 Malformed API numbers and booleans fail validation instead of selecting a
-fallback value.
+fallback value. It loads the same start-up list as `run` (#881), so it also
+refuses the database session timeouts, the readiness endpoint and grace, and,
+for a single writer, `PRISM_DUAL_WRITER_DOWNGRADE`. With
+`PRISM_CTV_BROADCASTER_ENABLED` on, held by `PRISM_BLOCK_SUBMIT_ENABLED=0` or
+not, it refuses a bad `PRISM_CTV_SPEND_SCAN_BLOCKS`,
+`PRISM_CTV_BROADCASTER_LIMIT` or fee, and so does `run`; with it off only
+`broadcast-ctv`, which judges them whatever the flag says, reads them. It reads `PRISM_READINESS_TOKEN_FILE` when the readiness port is
+set, so run it with the frontend's mounts.
 
 Every environment name beginning with `PRISM_` that the native process does
 not support is listed in one diagnostic, including names whose values are
@@ -21,9 +28,10 @@ process parses its configuration or contacts the node, so a 2.x.x environment
 is reported instead of a downstream startup failure. Unset the reported names
 in the unit or Compose environment, or move them to the tool that reads them;
 a name that belongs to no tool should be removed. `check-config` remains the
-preflight, because it reports every invalid setting it covers without
-starting a frontend; the public reader's own database settings are checked
-separately by `check-public-database-config`.
+preflight, because it judges the settings it covers without starting a
+frontend. It stops at the first invalid setting, so rerun it after each fix.
+The public reader's own database settings are checked separately by
+`check-public-database-config`.
 
 The supported names live in
 [`native-settings.txt`](../crates/qbit-prism-server/src/config/native-settings.txt).
@@ -188,7 +196,8 @@ authenticated, and an address the frontend has not seen costs a node
 `validateaddress` call. An explicit value wins over the default, and
 `.env.example` up to 3.1.1 set
 `PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL=0`, so an `.env` copied
-from it keeps the budget off: delete the line, or set 32. A session's 33rd
+from it keeps the budget off: delete the line, or set 32. `make doctor` warns
+when a production PRISM environment sets 0. A session's 33rd
 attempt in an interval is answered with error 20 `too many authorization
 attempts`, and the session is closed and counted as
 `qbit_prism_stratum_connection_refusals_total{reason="authorize_budget"}`. A
@@ -215,6 +224,17 @@ hour are dropped first, then the entries whose payout address is not the text
 as typed (addresses the node refused, which resolved to the configured
 fallback, `PRISM_USERNAME_FALLBACK_ADDRESS`), then entries older than five
 minutes, and if it is still full, every entry.
+
+A validation that does not complete is answered `backend-rpc-unavailable` as
+before and counted, by reason, in
+`qbit_prism_stratum_authorize_failures_total` (#933): `node_unavailable` when
+the node's `validateaddress` call fails or gets no reply within
+`PRISM_RPC_TIMEOUT_SECONDS`, `node_answer_invalid` when its reply cannot be
+used, and `session_deadline` when `PRISM_STRATUM_INITIAL_JOB_TIMEOUT_SECONDS`
+passes first. A WARN beginning `mining.authorize failed: payout address
+validation did not complete` reports them at most once per 10 s, its `failed`
+field counting the failures since the previous such line and split by reason,
+so a node outage that fails every authorization costs one line per 10 s.
 
 The per-source cap keys on the address this listener observed, which is the
 last hop. Leave it at 0 unless the deployment preserves miner source addresses.
@@ -246,6 +266,68 @@ somaxconn is the lower.
 Before this setting the native listeners used mio's fixed backlog of 128; the
 2.x.x runtime read the same name with a default of 1024. The operator and
 public HTTP listeners use a fixed backlog of 1024.
+
+## Stratum listeners out of file descriptors
+
+Every descriptor a frontend process holds counts against its `nofile` limit:
+each Stratum session (at most `PRISM_STRATUM_MAX_CONNECTIONS`, shared by the
+primary and high-difficulty listeners), one socket per Stratum listener,
+listening or holding its address, the readiness endpoint and the operator API
+with their connections (health checks, scrapes), the ledger connections
+(`PRISM_DATABASE_MAX_CONNECTIONS` and a handful beside it), the node RPC
+connections, and about ten for the runtime. Compose gives each frontend
+`nofile` soft `PRISM_COORDINATOR_NOFILE_SOFT` (default 65536) and hard
+`PRISM_COORDINATOR_NOFILE_HARD` (default 524288). `grep 'open files'
+/proc/<pid>/limits` shows the running process's limit, and
+`qbit_prism_process_open_fds` its use; that gauge reads -1 when it cannot
+count, as it cannot with no descriptor left. `qbit_prism_process_max_fds`
+(#933) exports the soft limit, read in the same 10 s collection as the use
+and -1 when unknown.
+
+Out of descriptors (`EMFILE`, `ENFILE`) or kernel memory (`ENOBUFS`,
+`ENOMEM`), a Stratum listener keeps its sessions and the frontend keeps
+running:
+
+- An accept that fails is tried again after 100 ms (#901, 3.1.2): the WARN
+  `Stratum listener accept failed: the listener keeps its sessions and
+  accepts again`, at most once per 10 s per listener, then the INFO `Stratum
+  listener accepting again after failed accepts`. Every such accept is also
+  counted in `qbit_prism_stratum_accept_failures_total` (#933), under
+  `kind="descriptors"` or `kind="kernel_memory"`, whether or not a line
+  reports it.
+- In dual-writer mode a listener that closes at a withdrawal binds its
+  address again to hold it, and one that opens at an admission first binds an
+  address it does not hold; each bind takes a descriptor, and listening
+  registers the socket with the runtime, which takes kernel memory. Since
+  3.1.3 (#916) a bind or listen that fails so leaves the address unbound,
+  refusing connections as a held one does, and is tried again every 100 ms:
+  the WARN `Stratum address could not be bound or listened on for want of
+  descriptors or kernel memory`, at most once per 10 s per listener, whose
+  `bind` field is `hold` (withdrawn) or `listen` (admitted) and whose
+  `failed_binds` counts the failures since the previous line about binds,
+  then the INFO `Stratum address bound again after failed binds`. Failures
+  that start within 10 s of the previous line get no warning of their own;
+  they are counted in the INFO `Stratum address bound; failed binds since
+  the last report` at the first bind once the 10 s have passed, which can be
+  the next admission or withdrawal.
+  A frontend that admits miners while its address is not bound logs `Stratum
+  listener cannot listen yet` once per admission, and
+  `qbit_prism_stratum_listener_accepting` reads 0 while
+  `qbit_prism_admission_admitting` reads 1. Before 3.1.3 such a bind stopped
+  the frontend and aborted the listener's sessions without a drain.
+- Any other bind error still stops the frontend, for example `EADDRINUSE`
+  when another process listens on the Stratum port, or took it while it was
+  unbound; the error names `hold the … Stratum address` or `listen on the …
+  Stratum address`. Linux also reports a bind that ran out of kernel memory
+  for the port's bookkeeping as `EADDRINUSE`, which stops the frontend as
+  before.
+
+A condition that never clears therefore no longer restarts the frontend.
+When these lines name `EMFILE`, compare `qbit_prism_process_open_fds` with
+the limit: raise `PRISM_COORDINATOR_NOFILE_SOFT` if steady use is near it,
+and restart the frontend to clear a leak. With no descriptor left the
+operator API cannot accept a scrape either, so the frontend's `/metrics`
+reads as down (`PrismMetricsEndpointDown`).
 
 ## Block submission kill switch
 

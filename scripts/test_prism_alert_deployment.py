@@ -18,10 +18,10 @@ from jinja2.meta import find_undeclared_variables
 import yaml
 
 from check_prism_alert_uids import GRAFANA_UID
-from generate_prism_alerts import (ROOT, LISTENER_DOWN_MINUTES, PAGING_EVALUATION_SECONDS,
-                                   STANDARD_EVALUATION_MINUTES, deployment_template, listener_down, load,
-                                   miners_now, miners_recently, promql_duration, submission_held,
-                                   submission_held_carry_seconds)
+from generate_prism_alerts import (ROOT, LISTENER_DOWN_MINUTES, MINER_WINDOW, PAGING_EVALUATION_SECONDS,
+                                   STANDARD_EVALUATION_MINUTES, deployment_template, instant_target_selectors,
+                                   listener_down, load, miners_now, miners_recently, promql_duration,
+                                   scrape_carried, submission_held, submission_held_carry_seconds)
 
 
 def main():
@@ -138,6 +138,8 @@ def main():
                 fresh = "qbit_prism_metrics_snapshot_available{" in expr and "qbit_prism_metrics_snapshot_stale{" in expr
                 scraped = "up{" in expr and "== 1" in expr
                 assert fresh or scraped, uid
+                # #909: nor does one failed scrape restart its dwell or resolve it.
+                assert not instant_target_selectors(rule["data"][0]["model"]["expr"]), uid
             assert paging["qbit-prism-revision-work-pending-crit"]["for"] == "1m"
             # #525: a refresh that keeps failing pages on this frontend's own gauge.
             assert paging["qbit-prism-work-refresh-stalled-critical"]["for"] == "1m"
@@ -190,7 +192,8 @@ def main():
             def rendered(gate):
                 return json.dumps("and on(job, instance, network) " + gate.replace("__NETWORK__", "mainnet"))[1:-1]
             critical = json.dumps(after["qbit-prism-revision-work-pending-crit"])
-            assert rendered(miners_now()) in critical and "max_over_time" not in critical
+            # #909: its miners now are those of its last scrape in the carry.
+            assert rendered(scrape_carried(miners_now())) in critical and f"[{MINER_WINDOW}]" not in critical
             for uid in ["qbit-prism-revision-work-pending", "qbit-prism-revision-work-unknown"]:
                 warning = json.dumps(after[uid])
                 assert rendered(miners_recently()) in warning and rendered(miners_now()) not in warning, uid
@@ -212,7 +215,8 @@ def main():
             # #493: the candidate paging rule reads the unacknowledged age, not the all-unfinished age.
             critical = json.dumps(after["qbit-prism-candidate-oldest-critical"])
             assert "qbit_prism_block_candidate_oldest_unacknowledged_seconds{" in critical
-            assert " or on(job, instance, network) qbit_prism_block_candidate_oldest_pending_seconds{" in critical, "no mixed-version fallback"
+            assert (" or on(job, instance, network) last_over_time(qbit_prism_block_candidate_oldest_pending_seconds{"
+                    in critical), "no mixed-version fallback"
             assert paging["qbit-prism-candidate-landing-failed-crit"]["for"] == "1m"
             # #602: slow landing windows ticket and warn, and never page; the
             # pool-wide resubmission reject ratio warns.

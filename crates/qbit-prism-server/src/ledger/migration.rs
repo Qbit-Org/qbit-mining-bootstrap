@@ -2265,6 +2265,21 @@ pub(super) fn timed_out(error: &anyhow::Error) -> bool {
     error.downcast_ref::<StatementTimedOut>().is_some()
 }
 
+/// #932: whether `error`, from work that ran for `ran` on this side's clock
+/// under a session `statement_timeout` of `timeout`, is that timeout's
+/// cancel by `statement_timed_out`'s rule: SQLSTATE 57014 with all but a
+/// tenth of `timeout` gone. A found block's append applies it to a whole
+/// attempt, whose every statement ran within `ran`, so a statement the
+/// timeout cancelled always matches; a cancel request after a long wait for
+/// a connection or a lock is taken for the timeout too.
+pub(crate) fn cancelled_by_statement_timeout(
+    error: &anyhow::Error,
+    timeout: Duration,
+    ran: Duration,
+) -> bool {
+    database_error(error).is_some_and(|cause| statement_timed_out(cause, timeout, ran))
+}
+
 /// The server's error in `error`'s chain, if any: what its SQLSTATE is read
 /// from.
 pub(super) fn database_error(error: &anyhow::Error) -> Option<&dyn sqlx::error::DatabaseError> {

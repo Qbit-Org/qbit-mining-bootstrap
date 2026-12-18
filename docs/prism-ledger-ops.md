@@ -2167,7 +2167,18 @@ the tip (a lost race) is answered `stale-job` too, counted under
 `parent_grace`. An abandonment before the offer is the pool's own staleness
 decision on a block the ledger wrote correctly, so it never answers
 `ledger-confirmation-failed`. That answer feeds the share-append failure
-warning.
+warning. The same holds after the offer (#885): a block the node held only
+off its best chain (a side-chain reply, `inconclusive`, `duplicate` or
+`duplicate-inconclusive`) that the chain observation then found not active,
+or one settled as a proven orphan that the node did not refuse as invalid,
+lost a tip race, and its deferred share is
+answered `stale-job` under `parent_grace`. A block the node refused as
+invalid, or one it refused with a side-chain reply whose landing or
+post-offer processing then failed, keeps `ledger-confirmation-failed`. A race the node first accepted (a `null`
+reply) and then reorganised away is not settled within the acknowledgement
+bound at the default `PRISM_CANDIDATE_ORPHAN_CONFIRMATIONS` (6) and is still
+answered `ledger-outcome-unknown`; with that setting at 1 its orphan proof can
+arrive within the bound, and it is then answered `stale-job` too.
 
 The ceiling bounds, in every order of confirmations, each block whose payout
 revision was already superseded when its offer was reserved. It does not
@@ -2373,6 +2384,9 @@ read from the canonical balances and stay exact.
     series.
   - a capture abandoned before its offer: under `payout_revision` for a
     ceiling refusal or capture off, under `parent_grace` for a lost race.
+  - a capture that lost a tip race after its offer, by a side-chain reply or
+    a proven orphan the node did not refuse as invalid, under `parent_grace`
+    (#885).
 - **Acknowledgement.** A block captured from ordinary work defers its share:
   the miner is acknowledged when the block confirms and the share is
   credited, within the block-only acknowledgement bound (60 s), as for every
@@ -3269,10 +3283,12 @@ again, inside the task that ran it, under these rules:
 - **Only a failure proven to precede `COMMIT`.** For a share-pass append,
   its commit gate is still open: the pre-commit hook never let `COMMIT` be
   sent, and the transaction rolled back. For a block-only proof, the
-  duplicate probe failed (it writes nothing), or the enqueue failed without
-  a database connection, or with a severity-ERROR reply. An outcome that may
-  have committed (a gate at `Committing`, a lost `COMMIT` reply, a dropped
-  connection during the enqueue) keeps its existing answer and is followed,
+  duplicate probe failed (it writes nothing), or the enqueue failed while a
+  gate of its own, one per attempt, was still open (#932: whatever the
+  error, a connection terminated while the enqueue waited on `ORDER_LOCK`
+  included), or with a severity-ERROR reply. An outcome that may have
+  committed (a gate at `Committing`, a lost `COMMIT` reply, a dropped
+  connection during the `COMMIT`) keeps its existing answer and is followed,
   never run again.
 - **Only a passing database condition**: a pool timeout, a failed
   connection or TLS session, or SQLSTATE class 08 (but 08P01) or 53 (but
@@ -3284,11 +3300,21 @@ again, inside the task that ran it, under these rules:
   configuration fingerprint that is not this frontend's, a halted cluster, a
   live legacy writer, a duplicate or conflicting share or candidate, a
   candidate that fails its own checks. Neither is any other error: a closed
-  pool, a read-only database, a protocol error, or a cancelled statement
+  pool, a read-only database, or a protocol error. A cancelled statement
   (57014, which an operator's `pg_cancel_backend` and an expired
-  `statement_timeout` both send). `pg_terminate_backend` sends 57P01, as a
-  server shutting down does, so terminating a found block's append does not
-  end it: it runs again while its parent is the tip.
+  `statement_timeout` both send) is passing only when the attempt had run all
+  but a tenth of the ledger sessions' `statement_timeout` (#932): a storage
+  stall that outlasts the timeout is run again, as a lock wait past
+  `lock_timeout` is, while an operator's cancel sooner than that still ends
+  the append. A cancel after a long wait for a connection or a lock is taken
+  for the timeout too. With `PRISM_DATABASE_LOCK_TIMEOUT_MS` at or above
+  `PRISM_DATABASE_STATEMENT_TIMEOUT_MS`, a wait for `ORDER_LOCK` ends in
+  57014 and is run again by the same rule. Each attempt that runs out the
+  timeout under `ORDER_LOCK` holds that lock for the whole timeout, so a
+  block whose own statements stall can hold up other appends for several
+  timeouts inside the 60 s window. `pg_terminate_backend` sends
+  57P01, as a server shutting down does, so terminating a found block's
+  append does not end it: it runs again while its parent is the tip.
 - **Bounded.** Pauses of 0.25, 0.5, 1, 2, then 4 s between attempts; at most
   16 attempts; no pause that would end later than 60 s (one block interval)
   after the share's submit checks admitted it, enough for a lock stall, a
@@ -3305,7 +3331,14 @@ again, inside the task that ran it, under these rules:
   once the ledger pool has closed (its last step), or
   once the own log is lost (a `FrontendStop`) or behind; the shutdown signal
   and the pool's close also wake a pause at once. An attempt already running
-  finishes under its own timeouts, and its result stands.
+  finishes under its own timeouts, and its result stands, but a lost own log
+  is read again right before its `COMMIT` (#884): a share append, a found
+  block's or a plain one, and a block-only enqueue that were already past
+  their entry check when the frontend stopped roll back instead of
+  committing an own row into the database the stop declared untrustworthy.
+  The check is a read an instant before `COMMIT`, not a fence: an append
+  whose `COMMIT` was already sent, or that read the flag just before the stop
+  set it, can still commit.
 
 A retried attempt cannot credit the share twice or write a second outbox
 row: the attempt before it wrote nothing, a share-pass attempt probes the
@@ -3322,28 +3355,74 @@ still being run again at the deadline is answered `ledger-outcome-unknown`,
 counted in `block_proof_ack_capped_total`, and followed. Each attempt run
 again logs a WARN `found block's append failed before COMMIT; appending it
 again`; a block recorded by a later attempt logs a WARN `found block recorded
-after its append was run again`; a retry that ends with the block unrecorded
-logs an ERROR `found block not recorded: ...` with `block_hash`, `share_id`,
-`attempts` and `stopped` (`not-transient`, `shutdown`, `own-log`,
-`parent-changed`, `attempts`, `window` or `rebuild-failed`). That block is
-never offered.
+after its append was run again`; an append that ends with the block
+unrecorded logs an ERROR `found block not recorded: ...` with `block_hash`,
+`share_id`, `attempts` and `stopped` (`not-transient`, `refused`,
+`shutdown`, `own-log`, `parent-changed`, `attempts`, `window` or
+`rebuild-failed`). That block is never offered.
 
-**Alert on `found block not recorded`.** That ERROR line is the only trace of
-such a block: no metric counts it, no alert rule reads it, and no outbox row
-exists for the candidate gauges, `candidates list` or the claim lanes to see.
-Match the message's start, `found block not recorded`, in the frontends' logs
-and page on it: each line is a block the pool found and will never offer.
-A found block whose first attempt met a deliberate refusal or an error that
-is not a passing condition (57014, 25006, a protocol error) is not retried
-and does not log this line: it keeps the answer and the log lines it had
-before. Those are the WARN `share persistence failed`, which names no block
-hash, when the error came before the miner's answer deadline (25006 from a
-read-only database, say), or, when it came after (57014 from an expired
-`statement_timeout`, at the default settings), the WARN `share outcome
-unknown at the acknowledgement deadline` with its `block_hash`, then
-`unknown share outcome resolved` with `outcome=error`, or with
-`outcome=probe-error` when it was a block-only proof's duplicate probe that
-failed.
+Since #932 that ERROR is logged at every such end, the first attempt's
+included: a found block whose first attempt met a deliberate refusal
+(`refused`: a window this primary does not hold, #619, or a moved payout
+revision with capture off), a lost own log (`own-log`) or an error that is not
+a passing condition (`not-transient`: 25006, a protocol error, a 57014 sooner than the statement timeout) is still
+not retried and keeps its answer, but now logs the line too. So does a COMMIT
+the server refused with a severity-ERROR reply, which rolled back
+(`not-transient`). A duplicate, whose share or header is already recorded with
+its block, logs nothing, nor does an enqueue's candidate or deferred-share
+identity conflict, which means the block's outbox row already exists. Three ends before the append exists log it too,
+without `attempts` or `path`:
+
+- `aborted` (#892): the submission was dropped before its append's task was
+  spawned, in its submit checks or its candidate's build. Its session's task
+  was aborted at the end of the session drain of a shutdown (10 s) or of a
+  withdrawal for a fault (3 s), or at once at a `FrontendStop`, while a check
+  still waited on a lock, the node or the ledger. Nothing was written.
+- `submit-check`: the submit checks could not reach the ledger or the node,
+  and refused a block-bearing proof `backend-database-unavailable` or
+  `backend-rpc-unavailable` before any append: the payout revision could not
+  be read (the ledger pool timed out, the connection failed, or the database
+  is no serving primary), readiness had aged out or was revoked, or the tip
+  authority could not be proven. Its retry never starts.
+- `refused`: the submit check refuses a block on the current tip
+  `stale-job` because its job's CTV fee fails the current relay floor, or,
+  with capture off (`PRISM_CAPTURE_OVERPAY_CEILING_BPS=0`), because its
+  payout revision moved or it was found on block-only work, as before #478;
+  or it refuses it for any other reason before its append exists (a share
+  lease that no longer proves the job, say).
+
+A candidate that could not be built at all ends `rebuild-failed` the same way.
+A block-bearing proof whose parent is no longer the observed tip, or that was
+admitted on a share lease (the published tip diverged), is none of these. The
+guard errs toward a count: one dropped before its submit checks have compared
+it with the tip still counts `aborted`, and one refused while a poll or a
+publication holds the tip's lock, for microseconds, is counted too.
+A block whose outcome is unknown (its COMMIT may have been sent) is followed,
+not counted, and a block recorded and then orphaned or refused by the node is
+none of these.
+
+**Alert on `found block not recorded`.** Each line is a block the pool found
+and will never offer: no outbox row exists for the candidate gauges,
+`candidates list` or the claim lanes to see. Match the message's start,
+`found block not recorded`, in the frontends' logs and page on it.
+`qbit_prism_found_blocks_not_recorded_total{stopped}` counts the same ends,
+one per block, with `stopped` as the line names it. No alert rule reads it
+yet, and it cannot replace the line: it is process-local, and a block lost
+while the frontend stops (`shutdown`, `aborted`) may be counted after the last
+scrape before the process exits.
+
+**A block recorded while its frontend stops can wait for that frontend's
+restart.** Once the shutdown is signalled its submit loop claims no new
+candidate. Another frontend on the same database claims the row as usual, but
+when the stopping frontend is the only one on its database, as each node's
+frontend is in a dual-writer pair (whose outbox is never copied), no other
+frontend can offer it. There, a found block whose append or enqueue
+commits during the stop (a submission still in hand, or an attempt already
+running) is offered only when that node's frontend starts again and its
+own-log check has passed; if a newer block has arrived on the network by
+then, its parent is no longer the tip and it is abandoned as superseded. To
+keep that window short, take a frontend out of the balancer and let its
+miners move before stopping it, and bring it back promptly.
 
 ### Deadlines
 
@@ -3412,8 +3491,11 @@ native mechanisms that stand in for it; the last two record how
   only when a statement sent under the one in force could end later than the
   deadline less half the tenth, to what will be left, less the tenth, once
   that setting's own round trip (the last one measured) is over (at most
-  twice per statement). A statement with less than a millisecond left is not sent,
-  nor a `COMMIT` with less than the tenth and a millisecond left. PostgreSQL turns the
+  twice per statement). A statement is not sent unless it would end under
+  the timeout in force by the deadline less half the tenth, or a new timeout
+  of at least a millisecond is left for it once the tenth and that setting's
+  round trip are taken off what is left (for the first statement, the tenth
+  alone); nor is a `COMMIT` with less than the tenth and a millisecond left. PostgreSQL turns the
   statement timer off before it commits, so the transaction also sets
   `synchronous_commit = local` for itself: a hint's `COMMIT` waits for the
   local WAL flush only, never a standby (see the
@@ -3435,10 +3517,12 @@ native mechanisms that stand in for it; the last two record how
   and the local flush. While database round trips stay within that
   tenth (50 ms at 500 ms), no statement before `COMMIT`
   holds it past the bound; a local flush that stalls holds it, and its
-  connection, until the flush ends, and a connection that stalls mid-transaction holds it until
-  the session ends, as before. Another
+  connection, until the flush ends, and a connection that stalls
+  mid-transaction holds it until PostgreSQL ends the session at the
+  transaction's idle bound (#930, below). Another
   frontend's hint for the same worker waits for it under its own bound, and
-  the pruner skips locked rows. A hint ended so counts as
+  the pruner skips locked rows. A hint whose statement PostgreSQL ended at
+  its timeout counts as
   `timed_out` in `qbit_prism_stratum_difficulty_hints_total`, told from an
   operator's `pg_cancel_backend` by SQLSTATE 57014 and by having run its
   timeout, all but a tenth, never by the server's message, and PostgreSQL
@@ -3450,6 +3534,35 @@ native mechanisms that stand in for it; the last two record how
   caller is cancelled before its reply is read, closes its connection
   instead of returning it to the pool, so neither a transaction nor a hint's
   timeout outlives it.
+
+  The transaction also sets `idle_in_transaction_session_timeout` for
+  itself (#930), to the bound and at least a second (1 s at the default
+  500 ms bound). If the frontend stops sending mid-transaction (a lost or
+  paused frontend host, a network path that drops packets, a hung frontend
+  process), PostgreSQL ends the session once the transaction has waited
+  that long between statements, rolling the hint back and releasing its
+  locks. That reaches beyond the hint row: an evidence hint's probes read
+  the share ledger, so its transaction holds `ACCESS SHARE` on
+  `qbit_share_ledger` and every partition, which `share-archive detach`
+  waits for (see
+  [If `share-archive detach` waits](#if-share-archive-detach-waits)). A
+  3.1.2 frontend's hint transaction stays open in that case until TCP ends
+  the session: up to about 2 h 11 min at stock keepalive settings, or never
+  for a hung process on a host that still answers. The server starts the
+  timer each time it reports itself ready for the next statement, so it
+  never ends a hint its writer still waits for: one wait that long has
+  already outlasted the writer's bound, and the hint is counted
+  `timed_out`. PostgreSQL logs a session ended so as `terminating
+  connection due to idle-in-transaction timeout` (SQLSTATE 25P03, in the
+  language of its `lc_messages`). A frontend that can still reach the
+  server logs SQLx's `error occurred while testing the connection
+  on-release` warning as the pool replaces the connection; across a path
+  that drops packets, that release waits on TCP retransmission and holds a
+  pool slot meanwhile (#886), though the server has already released the
+  locks. Like the statement timeout, the setting replaces a lower one of
+  the role or database inside the hint's transaction, and nowhere else. A
+  transaction an error aborted has already released its locks, and its
+  `LOCAL` settings with them, so it is not covered and holds nothing.
 
 ### A ledger future cancelled inside `BEGIN` (#482)
 
@@ -3556,8 +3669,8 @@ only documented.
   completion only once the whole batch is in: a cancel after the `BEGIN`
   reply but before the end of the batch retires the connection as well. The
   test proves it by also holding only the batch's closing `ReadyForQuery`.
-- The difficulty-hint write (#872) opens its transaction with
-  `BEGIN; SET LOCAL statement_timeout = N; SET LOCAL synchronous_commit = local`
+- The difficulty-hint write (#872, #930) opens its transaction with
+  `BEGIN; SET LOCAL statement_timeout = N; SET LOCAL idle_in_transaction_session_timeout = Y; SET LOCAL synchronous_commit = local`
   as one simple query, through `connect::CustomBegin`. It borrows the
   connection as the append's guard does and retires it the same way once the
   statement has been handed to SQLx, unless the reply was read whole. A
@@ -3591,7 +3704,12 @@ costs `BEGIN`, `SET LOCAL`, one call and `COMMIT` and a ping since #802
 with the `ORDER_LOCK` hold time unchanged. `idle_in_transaction_session_timeout`
 was rejected too: it reaps an idle leftover only after its timeout, does
 nothing under load, where the leftover is reused within milliseconds, and
-would end legitimate transactions that idle between statements.
+would end legitimate transactions that idle between statements. The
+difficulty hint sets one for its own transaction only (#930), which none of
+these reasons touches: it is `LOCAL`, it bounds a stalled connection rather
+than reaping leftovers, and it is at least the hint's whole bound, which no
+wait between the hint's statements reaches while its writer still waits for
+it.
 
 **Residual.** Partition maintenance (`partitions::ensure_with_metrics`, which
 the share append's missing-partition retry also calls) and the rollup sweep
@@ -3661,12 +3779,15 @@ crash. Zero acknowledged-share loss on database-primary failure additionally
 requires synchronous standby flush and a promotion policy restricted to a
 standby containing acknowledged commits. An HA endpoint does not establish this
 by itself. Test primary failure and client reconnection using the actual
-replication, proxy, and storage configuration. The ledger's connections set no
-TCP keepalive or user timeout, so after an unclean primary loss whose fence
-leaves their established connections silent, restart both frontends once the
-writer endpoint has moved, as
+replication, proxy, and storage configuration. From 3.1.3 the ledger's
+connections set TCP keepalive and a 10 s TCP user timeout and ask the server for
+the same (#886), so after an unclean primary loss whose fence leaves their
+established connections silent, a frontend drops them within about 10 s and
+reconnects through the moved writer endpoint. Restart a frontend in the cases
 [the failover procedure's step 5](prism-ha-reference-architecture.md#promotion-fencing-and-the-stable-writer-endpoint)
-says.
+names: still failing a minute after the move, behind a proxy that keeps its
+connections open, or running 3.1.2 or earlier unless the move reset its
+connections.
 
 ### Found blocks and the failover standby (#529)
 
@@ -4532,6 +4653,147 @@ FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
 WHERE i.inhparent = 'qbit_share_ledger'::regclass
 ORDER BY c.relname;
 ```
+
+### If `share-archive detach` waits
+
+`DETACH PARTITION ... CONCURRENTLY` waits, with no timeout, for every
+transaction that held a lock on `qbit_share_ledger` when it marked the
+partition detach-pending, and `share-archive detach` holds the archive's
+lifecycle lock while it waits, so every other `share-archive` command waits
+behind it. Each node of an HA pair writes its own database: run the queries
+below on the database the command runs against.
+
+A transaction whose frontend has stopped sending (its host lost, paused or
+hung, or a network path dropping packets) stays open on the server until
+PostgreSQL ends its session. With stock settings that takes up to about
+2 h 11 min for a host that no longer answers (`tcp_keepalives_idle` 0 is the
+kernel's 7200 s, then nine probes 75 s apart; about 15 min instead when the
+server's last reply was never acknowledged, as TCP retransmission gives up),
+and never happens for a frontend process that is hung on a host that still
+answers.
+
+A 3.1.2 frontend's difficulty hint can be such a holder, in a mixed pair or
+after a rollback. A 3.1.3 frontend's hint transaction holds its locks only
+until it has waited the hint's bound, and at least a second (1 s at the
+default 500 ms bound), for its next statement: PostgreSQL then ends it
+(#930). Other ledger transactions caught the same way, such as a share
+append, still last until their session ends.
+
+Run the queries as a role with `pg_read_all_stats` (or a superuser): for
+another role's sessions PostgreSQL hides the state, the times and the
+statement, so these queries leave them out, and an empty result proves
+nothing. Ending a session also needs `pg_signal_backend` or the same role.
+Without them, escalate.
+
+```sql
+-- The waiting detach and the transactions it waits for now.
+SELECT pid, now() - query_start AS waiting, wait_event_type, wait_event,
+       pg_blocking_pids(pid) AS blocked_by, left(query, 100) AS query
+FROM pg_stat_activity
+WHERE datname = current_database()
+  AND query LIKE 'ALTER TABLE qbit_share_ledger DETACH PARTITION%';
+
+-- Transactions on this database idle far longer than any frontend
+-- transaction should be.
+SELECT pid, usename, application_name, client_addr, state, xact_start,
+       now() - xact_start AS in_transaction, now() - state_change AS idle,
+       backend_xid, left(query, 120) AS last_statement
+FROM pg_stat_activity
+WHERE datname = current_database()
+  AND state IN ('idle in transaction', 'idle in transaction (aborted)')
+  AND now() - state_change > interval '30 seconds'
+ORDER BY xact_start;
+
+-- Every relation and advisory lock each of them holds. ORDER_LOCK is the
+-- advisory lock classid 1347570003, objid 1291845634; SETTLEMENT_LOCK is
+-- classid 1347570003, objid 1291845635.
+SELECT l.pid, l.locktype, c.relname, l.classid, l.objid, l.mode
+FROM pg_locks l
+LEFT JOIN pg_class c ON c.oid = l.relation
+JOIN pg_stat_activity a ON a.pid = l.pid
+WHERE l.granted AND l.locktype IN ('relation', 'advisory')
+  AND a.datname = current_database()
+  AND a.state LIKE 'idle in transaction%'
+  AND now() - a.state_change > interval '30 seconds'
+ORDER BY l.pid, l.locktype, c.relname;
+```
+
+While the detach waits on `virtualxid`, it waits for the transactions that
+held a lock on `qbit_share_ledger` one at a time, and `blocked_by` names only
+the one it waits for now: the next one shows once that one is gone. While it
+waits for its lock on the partition, or runs `FINALIZE`, `blocked_by` can
+name several: check each in turn. A transaction in `blocked_by` is a stalled
+difficulty hint only if all of these hold:
+
+- the second query lists it (it has been idle in transaction for 30 s);
+- it holds no advisory lock. A hint takes none, while the ledger's
+  settlement, landing and share-append transactions hold `ORDER_LOCK` or
+  `SETTLEMENT_LOCK` as advisory locks and run the same write guard;
+- every relation it locks is `qbit_share_ledger` or one of its partitions,
+  `qbit_prism_share_partitions`, `qbit_prism_cluster`,
+  `qbit_ledger_writer_lease`, `qbit_worker_difficulty`, or an index of
+  one of them (each name starts with one of these; a relation lock with no
+  name is not a hint's);
+- its `last_statement` is one only a hint runs: a share probe
+  (`SELECT floor(extract(epoch FROM accepted_at)*1000)::bigint FROM qbit_share_ledger ...`),
+  its write (`INSERT INTO qbit_worker_difficulty...` or
+  `UPDATE qbit_worker_difficulty...`), or its read-back
+  (`SELECT difficulty::text AS difficulty,...`). A hint also runs the
+  write guard (`SELECT c.fatal_error,...`) and
+  `SELECT set_config('statement_timeout',$1,true)`, but other ledger
+  transactions run them too: a session whose last statement is one of
+  those two is not told apart here, so escalate it.
+
+A hint's statements follow one another within a round trip, so one idle for
+30 s has lost its frontend. End it, guarded so that only that same
+transaction is ended (its `xact_start` exactly as the second query printed
+it):
+
+```sql
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+WHERE pid = <pid> AND state = 'idle in transaction'
+  AND xact_start = '<xact_start>';
+```
+
+`t` means it was ended, which rolls back one resume hint, and resume hints
+never determine credit. No row means nothing was ended: the session moved
+on, or the value did not match. Then run all three queries again, and
+repeat for each transaction `blocked_by` names until the detach finishes,
+or until it names one that is not a stalled hint.
+
+Leave the detach running throughout: it finishes by itself once its last
+holder is gone. If it was interrupted, the partition stays detach-pending,
+its rows hidden from the parent, and running the same
+`share-archive detach <partition> --network-difficulty D` again, with the
+same retention options, finalizes it.
+
+Any other holder is outside this procedure: identify its frontend from
+`client_addr` and escalate. In particular, a session holding `ORDER_LOCK`
+blocks every share append on that database, and one holding
+`SETTLEMENT_LOCK` blocks every other ledger transaction that takes it.
+
+Optionally, as an operator action, server-side TCP settings for the
+frontends' ledger role make PostgreSQL end the session of a host that stops
+answering within about a minute, for any transaction and either frontend
+version (not for a hung process on a host that still answers). The
+keepalives cover an idle connection; `tcp_user_timeout` covers one whose
+last reply was never acknowledged:
+
+```sql
+ALTER ROLE <frontend role> SET tcp_keepalives_idle = 30;
+ALTER ROLE <frontend role> SET tcp_keepalives_interval = 10;
+ALTER ROLE <frontend role> SET tcp_keepalives_count = 3;
+ALTER ROLE <frontend role> SET tcp_user_timeout = 60000;
+```
+
+Read the production settings first: `SHOW tcp_keepalives_idle`,
+`SHOW tcp_keepalives_interval`, `SHOW tcp_keepalives_count` and
+`SHOW tcp_user_timeout` from a frontend's session, the kernel's
+`net.ipv4.tcp_keepalive_*` where PostgreSQL runs, and the idle timeout of
+any proxy between the frontends and PostgreSQL. Shorter values may already
+be in place, and the values above are an example, not a tested setting. They
+apply to sessions opened afterwards: check with the same `SHOW` from a new
+frontend session.
 
 ### What to keep outside PostgreSQL
 

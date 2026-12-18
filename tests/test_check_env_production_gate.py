@@ -18,6 +18,10 @@ FAKE_PUBLIC_VALIDATION = ('if [ "$1" = compose ]; then\n'
                           '  case " $* " in *" -f - "*) cat >/dev/null ;; esac\n'
                           '  echo "PRISM public database configuration valid; authentication is checked by readiness"\n'
                           'fi\n')
+AUTHORIZE_BUDGET = "PRISM_STRATUM_MAX_AUTHORIZE_ATTEMPTS_PER_INTERVAL"
+AUTHORIZE_BUDGET_WARNING = f"doctor: warning: {AUTHORIZE_BUDGET}="
+
+
 class CheckEnvProductionGateTests(unittest.TestCase):
     def setUp(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -173,6 +177,8 @@ class CheckEnvProductionGateTests(unittest.TestCase):
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.pop("QBIT_GIT_COMMIT", None)
+        # Set, even empty, it outranks the env files; tests opt in.
+        env.pop(AUTHORIZE_BUDGET, None)
         env["PATH"] = f"{self.docker_bin}:{env['PATH']}"
         # A deployment names its own pool fee recipient: production refuses
         # .env.example's lab program without one (#535). An empty override
@@ -1593,6 +1599,110 @@ class CheckEnvProductionGateTests(unittest.TestCase):
                     )
 
                     self.assertNotIn("requires PRISM_POOL_FEE_ENABLED=1", result.stderr)
+
+
+    def authorize_budget_check(
+        self, file_value: str | None, **overrides: str
+    ) -> subprocess.CompletedProcess[str]:
+        # #894: the value an env file (here DEPLOY_ENV_FILE) leaves for Compose.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            deploy_env = root / "deploy.env"
+            line = "" if file_value is None else f"{AUTHORIZE_BUDGET}={file_value}\n"
+            deploy_env.write_text(line, encoding="utf-8")
+            env = {**self.production_prism_env(root), **overrides}
+            return self.run_check_env(DEPLOY_ENV_FILE=str(deploy_env), **env)
+
+    def test_production_warns_when_the_authorize_budget_is_disabled(self) -> None:
+        # Every spelling the server parses as zero; it reads no sign but +.
+        for value in ("0", "00", "+0"):
+            with self.subTest(value=value):
+                result = self.authorize_budget_check(value)
+
+                self.assertIn(f"{AUTHORIZE_BUDGET_WARNING}{value} turns off", result.stderr)
+                self.assertIn("default 32", result.stderr)
+                # The gates passed: only the fake Docker daemon stops it.
+                self.assertIn("docker daemon is not reachable", result.stderr)
+
+    def test_a_disabled_authorize_budget_does_not_refuse(self) -> None:
+        # A warning, never a refusal: 0 is supported, and a lane start that
+        # runs check-env must not stop over it. A complete environment passes.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env = self.production_testnet4_env(Path(temp_dir))
+            for value, warned in (("0", True), ("32", False)):
+                with self.subTest(value=value):
+                    result = self.run_check_env(**{**env, AUTHORIZE_BUDGET: value})
+
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("qbit source checkout verified at", result.stdout)
+                    self.assertEqual(AUTHORIZE_BUDGET_WARNING in result.stderr, warned)
+                    self.assertNotIn(AUTHORIZE_BUDGET_WARNING, result.stdout)
+
+    def test_the_authorize_budget_warning_follows_the_effective_value(self) -> None:
+        # Compose prefers a process value over the env file even when it is
+        # empty, and maps empty to compose.yaml's :-32; so must the doctor.
+        for file_value, process, warned in (
+            ("0", None, True),
+            ("0", "32", False),
+            ("32", "0", True),
+            ("0", "", False),
+            ("", None, False),
+            (None, None, False),
+            ("32", None, False),
+            ("10", None, False),
+        ):
+            with self.subTest(file_value=file_value, process=process):
+                overrides = {} if process is None else {AUTHORIZE_BUDGET: process}
+                result = self.authorize_budget_check(file_value, **overrides)
+
+                self.assertEqual(AUTHORIZE_BUDGET_WARNING in result.stderr, warned, result.stderr)
+                self.assertIn("docker daemon is not reachable", result.stderr)
+
+    def test_a_repository_env_copied_from_3_1_1_warns(self) -> None:
+        # The #894 case itself: no DEPLOY_ENV_FILE, and the repository's own
+        # .env, read after .env.example, keeps 3.1.1's 0.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root, script = self.isolated_check_env_root(Path(temp_dir))
+            entrypoint = root / "docker" / "qbit" / "qbit-entrypoint.sh"
+            entrypoint.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT_DIR / "docker" / "qbit" / "qbit-entrypoint.sh", entrypoint)
+            env = self.production_prism_env(root)
+            for value, warned in (("0", True), ("32", False)):
+                with self.subTest(value=value):
+                    (root / ".env").write_text(f"{AUTHORIZE_BUDGET}={value}\n", encoding="utf-8")
+                    result = self.run_check_env(script=script, cwd=root, **env)
+
+                    self.assertEqual(AUTHORIZE_BUDGET_WARNING in result.stderr, warned, result.stderr)
+                    self.assertIn("docker daemon is not reachable", result.stderr)
+
+    def test_the_authorize_budget_warning_is_production_prism_only(self) -> None:
+        lab = self.run_check_env(MINING_LANES="prism", **{AUTHORIZE_BUDGET: "0"})
+        self.assertNotIn(AUTHORIZE_BUDGET_WARNING, lab.stderr)
+        self.assertIn("docker daemon is not reachable", lab.stderr)
+
+        not_prism = self.authorize_budget_check(
+            "0",
+            MINING_LANES="ckpool",
+            CKPOOL_IMAGE="registry.example.invalid/ckpool@sha256:" + "c" * 64,
+            CKPOOL_GIT_REF="42" * 20,
+            CKPOOL_STRATUM_PORT_HOST="0.0.0.0:3333",
+            CKPOOL_MINDIFF="1024",
+            CKPOOL_STARTDIFF="65536",
+            QBIT_MINER_ADDRESS="sq1explicitminer",
+        )
+        self.assertNotIn(AUTHORIZE_BUDGET_WARNING, not_prism.stderr)
+        self.assertIn("docker daemon is not reachable", not_prism.stderr)
+
+        # Mainnet is production whatever QBIT_PRODUCTION says.
+        mainnet = self.authorize_budget_check(
+            "0",
+            QBIT_PRODUCTION="0",
+            QBIT_CHAIN="mainnet",
+            QBIT_CHAIN_FLAG="-chain=main",
+            QBIT_EXPECTED_GENESIS_HASH="11" * 32,
+        )
+        self.assertIn(AUTHORIZE_BUDGET_WARNING, mainnet.stderr)
+        self.assertIn("docker daemon is not reachable", mainnet.stderr)
 
 
 if __name__ == "__main__":

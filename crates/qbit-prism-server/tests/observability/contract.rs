@@ -150,6 +150,7 @@ pub fn expected(populated: bool) -> Census {
         "share_ledger_partition_lead_rows",
         "process_resident_memory_bytes",
         "process_open_fds",
+        "process_max_fds",
         "runtime_lag_seconds",
         "metrics_snapshot_available",
         "metrics_snapshot_stale",
@@ -187,6 +188,23 @@ pub fn expected(populated: bool) -> Census {
         ),
         &[],
     );
+    // #933: failures ridden out by the accept loops, and authorizations
+    // whose payout address validation did not complete.
+    result.family(
+        "stratum_accept_failures_total",
+        "counter",
+        &labels("kind", "descriptors,kernel_memory,aborted,other"),
+        &[],
+    );
+    result.family(
+        "stratum_authorize_failures_total",
+        "counter",
+        &labels(
+            "reason",
+            "node_unavailable,node_answer_invalid,session_deadline",
+        ),
+        &[],
+    );
     // #856: every hint the listener's difficulty-hint writer was offered.
     result.family(
         "stratum_difficulty_hints_total",
@@ -207,6 +225,15 @@ pub fn expected(populated: bool) -> Census {
         "block_proof_ack_capped_total",
         "counter",
         &labels("path", "share,block_only"),
+        &[],
+    );
+    result.family(
+        "found_blocks_not_recorded_total",
+        "counter",
+        &labels(
+            "stopped",
+            "not-transient,shutdown,own-log,parent-changed,attempts,window,rebuild-failed,refused,aborted,submit-check",
+        ),
         &[],
     );
     result.family(

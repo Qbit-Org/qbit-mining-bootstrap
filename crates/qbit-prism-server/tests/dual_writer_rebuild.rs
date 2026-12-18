@@ -14,13 +14,19 @@ use qbit_prism_server::{
 };
 use qbit_prism_test_gate as gate;
 use serde_json::json;
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use sqlx::{
+    postgres::{PgConnectOptions, PgPoolOptions},
+    ConnectOptions, Connection, PgConnection, PgPool,
+};
+use std::time::{Duration, Instant};
 
 #[path = "support/ledger_database.rs"]
 #[allow(dead_code)]
 mod ledger_database;
 
-use ledger_database::FixtureDatabase;
+use ledger_database::{
+    template_copy_refusal, template_copy_step, FixtureDatabase, TemplateCopyStep, TemplateSession,
+};
 
 fn share(id: u64) -> qbit_prism::AcceptedShare {
     qbit_prism::AcceptedShare {
@@ -687,6 +693,373 @@ async fn repersonalise_makes_a_physical_copy_of_node_a_node_b() -> Result<()> {
     }
     .await;
     a_db.close(result).await
+}
+
+/// A session `pg_stat_activity` listed on a copy's template.
+fn listed(pid: i32, backend_type: &str, state: &str, query: &str) -> TemplateSession {
+    TemplateSession {
+        pid,
+        started: format!("2026-12-04 08:00:{:02}+00", pid % 60),
+        backend_type: Some(backend_type.into()),
+        application_name: String::new(),
+        state: state.into(),
+        query: query.into(),
+    }
+}
+
+/// A session whose backend type, start and state the copy's role may not
+/// see, as `pg_stat_activity` lists it to a role without superuser or
+/// pg_read_all_stats.
+fn hidden(pid: i32) -> TemplateSession {
+    TemplateSession {
+        pid,
+        started: String::new(),
+        backend_type: None,
+        application_name: "psql".into(),
+        state: String::new(),
+        query: "<insufficient privilege>".into(),
+    }
+}
+
+/// The idle client session and the autovacuum worker of the failed run.
+fn failed_run_sessions() -> (TemplateSession, TemplateSession) {
+    (
+        listed(
+            4395,
+            "client backend",
+            "idle",
+            "INSERT INTO qbit_prism_payout_divergences(block_hash,block_height,offer_decision,\
+             offer_decided_at,overpay_ceiling_sats,offer_observed_payout_revision) VALUES($1",
+        ),
+        listed(
+            4416,
+            "autovacuum worker",
+            "active",
+            "autovacuum: VACUUM ANALYZE pg_catalog.pg_class",
+        ),
+    )
+}
+
+/// The failed run (pull request #962, 2026-12-04): after 10 s the copy ended
+/// an idle client session still on node A's database, pid 4395, and its next
+/// look, 100 ms later, found an autovacuum worker it had never ended, pid
+/// 4416. The copy failed, saying the worker "outlived pg_terminate_backend".
+/// CREATE DATABASE ends an autovacuum worker on its template itself, so the
+/// copy now leaves one be and goes ahead. A session it ended that is still
+/// leaving holds it up only until the limit, and is not ended again; one
+/// that arrives later, or reuses an ended session's PID, is ended too. A
+/// session whose backend type the copy's role may not see is left to CREATE
+/// DATABASE as well. PostgreSQL offers no way to put an autovacuum worker on
+/// a database on demand, so this checks the copy's decision over what
+/// `pg_stat_activity` listed.
+#[test]
+fn a_copy_leaves_an_autovacuum_worker_on_its_template_to_create_database() {
+    let (grace, limit) = (Duration::from_secs(10), Duration::from_secs(30));
+    let step = |listed: &[TemplateSession], tried: &[TemplateSession], ms: u64| {
+        template_copy_step(listed, tried, Duration::from_millis(ms), grace, limit)
+    };
+    let one = std::slice::from_ref::<TemplateSession>;
+    let (client, worker) = failed_run_sessions();
+    assert_eq!(step(one(&worker), &[], 0), TemplateCopyStep::Create);
+    assert_eq!(step(one(&client), &[], 9_900), TemplateCopyStep::Wait);
+    assert_eq!(
+        step(&[client.clone(), worker.clone()], &[], 10_000),
+        TemplateCopyStep::End(vec![client.clone()])
+    );
+    // Where the failed run stopped.
+    assert_eq!(
+        step(one(&worker), one(&client), 10_100),
+        TemplateCopyStep::Create
+    );
+    assert_eq!(
+        step(&[client.clone(), worker], one(&client), 10_100),
+        TemplateCopyStep::Wait
+    );
+    let late = listed(4420, "client backend", "idle", "");
+    assert_eq!(
+        step(&[client.clone(), late.clone()], one(&client), 12_000),
+        TemplateCopyStep::End(vec![late])
+    );
+    let reused = TemplateSession {
+        started: "2026-12-04 08:01:00+00".into(),
+        ..client.clone()
+    };
+    assert_eq!(
+        step(one(&reused), one(&client), 12_000),
+        TemplateCopyStep::End(vec![reused])
+    );
+    // Neither waited for nor ended, before or after the grace.
+    let unseen = hidden(4430);
+    assert_eq!(step(one(&unseen), &[], 0), TemplateCopyStep::Create);
+    assert_eq!(step(one(&unseen), &[], 12_000), TemplateCopyStep::Create);
+    assert_eq!(
+        step(&[unseen, client.clone()], &[], 12_000),
+        TemplateCopyStep::End(vec![client.clone()])
+    );
+    // The limit holds whatever is, or is not, still there.
+    assert_eq!(
+        step(one(&client), one(&client), 30_000),
+        TemplateCopyStep::GiveUp
+    );
+    assert_eq!(step(&[], one(&client), 30_000), TemplateCopyStep::GiveUp);
+}
+
+/// A copy that runs out of time says what it saw: each session still on its
+/// template, with its backend type, which of them it ended, and the server's
+/// last refusal of CREATE DATABASE. It claims no end it did not send.
+#[test]
+fn a_copy_out_of_time_names_what_it_ended_and_what_is_still_there() {
+    let (mut client, worker) = failed_run_sessions();
+    client.query = "INSERT INTO qbit_prism_payout_divergences".into();
+    let error = template_copy_refusal(
+        "prism_fixture_b",
+        "prism_fixture_a",
+        Duration::from_secs(30),
+        &[client.clone(), worker],
+        &[client],
+        Some("source database \"prism_fixture_a\" is being accessed by other users (There is 1 other session using the database.)"),
+    );
+    assert_eq!(
+        error,
+        "could not copy prism_fixture_a to prism_fixture_b within 30s; still on prism_fixture_a: \
+         pid 4395 (client backend, idle: INSERT INTO qbit_prism_payout_divergences) [ended by this \
+         copy, not gone yet], pid 4416 (autovacuum worker, active: autovacuum: VACUUM ANALYZE \
+         pg_catalog.pg_class) [left to CREATE DATABASE, which ends it]; ended by this copy: pid \
+         4395 (client backend); the last CREATE DATABASE was refused: source database \
+         \"prism_fixture_a\" is being accessed by other users (There is 1 other session using the \
+         database.)"
+    );
+    let mut held = listed(4500, "client backend", "idle", "");
+    held.application_name = "held".into();
+    assert_eq!(
+        template_copy_refusal(
+            "prism_fixture_b",
+            "prism_fixture_a",
+            Duration::from_secs(1),
+            &[held],
+            &[],
+            None
+        ),
+        "could not copy prism_fixture_a to prism_fixture_b within 1s; still on prism_fixture_a: \
+         pid 4500 (client backend \"held\", idle); ended by this copy: none; no CREATE DATABASE \
+         was sent"
+    );
+    assert_eq!(
+        template_copy_refusal(
+            "prism_fixture_b",
+            "prism_fixture_a",
+            Duration::from_secs(30),
+            &[hidden(4430)],
+            &[],
+            Some("source database \"prism_fixture_a\" is being accessed by other users (There is 1 other session using the database.)")
+        ),
+        "could not copy prism_fixture_a to prism_fixture_b within 30s; still on prism_fixture_a: \
+         pid 4430 (backend type not visible to this role \"psql\": <insufficient privilege>) \
+         [left to CREATE DATABASE: this role cannot see its backend type]; ended by this copy: \
+         none; the last CREATE DATABASE was refused: source database \"prism_fixture_a\" is \
+         being accessed by other users (There is 1 other session using the database.)"
+    );
+}
+
+/// A session on `url`'s database, named `application_name`, and its PID.
+async fn template_session(url: &str, application_name: &str) -> Result<(PgConnection, i32)> {
+    let mut session = url
+        .parse::<PgConnectOptions>()?
+        .application_name(application_name)
+        .connect()
+        .await?;
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut session)
+        .await?;
+    Ok((session, pid))
+}
+
+/// How long past its limit a copy, or a session's exit, may take before a
+/// test calls it hung. A guard against a hang, not a margin a test needs.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// How long `copy` took, and its error. A copy that was made is dropped; one
+/// still running `HANG_GUARD` past its `limit` is reported as hung.
+async fn copy_refusal(
+    limit: Duration,
+    copy: impl std::future::Future<Output = Result<FixtureDatabase>>,
+) -> (String, Duration) {
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(limit + HANG_GUARD, copy).await;
+    let took = started.elapsed();
+    match outcome {
+        Err(_) => (
+            format!("the copy was still running after {took:?}, with a limit of {limit:?}"),
+            took,
+        ),
+        Ok(Ok(copy)) => {
+            let closed = copy.close(Ok(())).await;
+            (format!("the copy was made (dropped: {closed:?})"), took)
+        }
+        Ok(Err(error)) => (format!("{error:#}"), took),
+    }
+}
+
+/// Waits until session `pid` has left `database`.
+async fn wait_until_gone(admin: &PgPool, database: &str, pid: i32) -> Result<()> {
+    tokio::time::timeout(HANG_GUARD, async {
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND datname=$2)",
+        )
+        .bind(pid)
+        .bind(database)
+        .fetch_one(admin)
+        .await?
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .with_context(|| {
+        format!("session {pid} was still on {database} {HANG_GUARD:?} after it closed")
+    })?
+}
+
+/// Whether the copy a refusal names exists.
+async fn refused_copy_exists(admin: &PgPool, refusal: &str) -> Result<bool> {
+    let copy = refusal
+        .split(" to ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .filter(|name| name.starts_with("prism_fixture_"))
+        .with_context(|| format!("no copy named in: {refusal}"))?;
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname=$1)")
+            .bind(copy)
+            .fetch_one(admin)
+            .await?,
+    )
+}
+
+/// A session left on the template past the grace is ended, by its PID and
+/// start, and the copy is made from the template. Its admin session, which
+/// drops it later, keeps no statement timeout.
+#[tokio::test]
+async fn a_copy_ends_a_session_left_on_its_template_and_succeeds() -> Result<()> {
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    let template = FixtureDatabase::open(&raw, "copy_ends_").await?;
+    let result = async {
+        let (mut left, _) = template_session(&template.url, "left-on-the-template").await?;
+        let copy = template
+            .copy_within(&raw, Duration::from_millis(200), Duration::from_secs(30))
+            .await?;
+        let result = async {
+            ensure!(
+                sqlx::query("SELECT 1").execute(&mut left).await.is_err(),
+                "the session left on the template still answers"
+            );
+            let reset: bool = sqlx::query_scalar(
+                "SELECT setting=reset_val FROM pg_settings WHERE name='statement_timeout'",
+            )
+            .fetch_one(&copy.admin)
+            .await?;
+            ensure!(
+                reset,
+                "the copy's admin session kept the copy's statement timeout"
+            );
+            let mut session = PgConnection::connect(&copy.url).await?;
+            let schema: Option<String> = sqlx::query_scalar("SELECT current_schema()::text")
+                .fetch_one(&mut session)
+                .await?;
+            session.close().await?;
+            ensure!(
+                schema.as_deref() == Some(template.schema.as_str()),
+                "{schema:?}"
+            );
+            Ok(())
+        }
+        .await;
+        copy.close(result).await
+    }
+    .await;
+    template.close(result).await
+}
+
+/// A copy that cannot be made fails through its limit, says what was in the
+/// way and leaves no copy behind: first a session on the template that the
+/// copy may not yet end; then, with no session left, a CREATE DATABASE that
+/// waits for a lock held from another database until the limit cancels it.
+/// The time a refusal takes is checked only from below, against its limit;
+/// a copy still running a minute past it fails the test as hung.
+#[tokio::test]
+async fn a_copy_that_cannot_be_made_fails_within_its_limit_and_leaves_nothing() -> Result<()> {
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    let template = FixtureDatabase::open(&raw, "copy_refused_").await?;
+    let result = async {
+        let name = template.name();
+        let (mut held, pid) = template_session(&template.url, "held-by-the-test").await?;
+        let limit = Duration::from_secs(1);
+        let (error, took) = copy_refusal(limit, template.copy_within(&raw, limit, limit)).await;
+        ensure!(took >= limit, "{took:?}: {error}");
+        ensure!(
+            error.contains(&format!("could not copy {name} to prism_fixture_"))
+                && error.contains(&format!("within 1s; still on {name}: "))
+                && error.contains(&format!(
+                    "pid {pid} (client backend \"held-by-the-test\", idle: SELECT pg_backend_pid())"
+                ))
+                && error.ends_with("; ended by this copy: none; no CREATE DATABASE was sent")
+                && !error.contains("outlived"),
+            "{error}"
+        );
+        ensure!(
+            !refused_copy_exists(&template.admin, &error).await?,
+            "{error}"
+        );
+        sqlx::query("SELECT 1").execute(&mut held).await?;
+        held.close().await?;
+        wait_until_gone(&template.admin, name, pid).await?;
+
+        // COMMENT ON DATABASE holds a ShareUpdateExclusiveLock on the template
+        // until its transaction ends: CREATE DATABASE waits for it, while new
+        // sessions still connect.
+        let mut holder = PgConnection::connect(&raw).await?;
+        let mut lock = holder.begin().await?;
+        let blocked = async {
+            sqlx::raw_sql(&format!(
+                "COMMENT ON DATABASE \"{name}\" IS 'held by the test'"
+            ))
+            .execute(&mut *lock)
+            .await?;
+            // The copy connects and looks once before its CREATE DATABASE;
+            // the limit leaves that most of 10 s.
+            let limit = Duration::from_secs(10);
+            let (error, took) = copy_refusal(limit, template.copy_within(&raw, limit, limit)).await;
+            ensure!(took >= limit, "{took:?}: {error}");
+            ensure!(
+                error.contains(&format!("could not copy {name} to prism_fixture_"))
+                    && error.contains(&format!("within 10s; still on {name}: "))
+                    && error.ends_with(
+                        "; ended by this copy: none; the last CREATE DATABASE was refused: \
+                         canceling statement due to statement timeout"
+                    )
+                    && !error.contains("outlived"),
+                "{error}"
+            );
+            ensure!(
+                !refused_copy_exists(&template.admin, &error).await?,
+                "{error}"
+            );
+            Ok(())
+        }
+        .await;
+        let released = lock.rollback().await;
+        holder.close().await?;
+        blocked?;
+        released?;
+        Ok(())
+    }
+    .await;
+    template.close(result).await
 }
 
 /// Each refusal names its reason and changes nothing: no identity, already
