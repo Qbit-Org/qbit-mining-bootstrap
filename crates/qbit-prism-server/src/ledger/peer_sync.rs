@@ -49,6 +49,16 @@ pub const HIGHEST_SHARE: &str =
     "SELECT share_seq FROM qbit_share_ledger WHERE origin_node BETWEEN $1 AND $1 \
      ORDER BY origin_node DESC,share_seq DESC LIMIT 1";
 
+/// [`Ledger::own_shares_absent_from`]'s statement: `$1` origin, `$2` above,
+/// `$3` through, `$4` the peer's rows, `$5` limit, in the shape of
+/// [`peer::shares_of_sql`], so it walks the (origin_node, share_seq) index
+/// of 031 through that range only, and stops at the limit.
+pub const OWN_SHARES_ABSENT: &str =
+    "SELECT l.share_seq,l.share_id FROM qbit_share_ledger l WHERE l.origin_node BETWEEN $1 AND $1 \
+     AND l.share_seq>$2 AND l.share_seq<=$3 AND l.accepted AND NOT EXISTS (SELECT 1 FROM \
+     jsonb_to_recordset($4) AS i(share_seq bigint) WHERE i.share_seq=l.share_seq) \
+     ORDER BY l.origin_node,l.share_seq LIMIT $5";
+
 /// The share ledger's (origin_node, share_seq) index (migration 031), which
 /// every share read by origin needs: the sync runs only while it is a valid
 /// btree on both databases.
@@ -615,6 +625,89 @@ pub mod peer {
              SELECT (SELECT max(share_seq) FROM picked) AS through,\
                 (SELECT count(*) FROM picked) AS scanned,{PICKED_SHARES}"
         )
+    }
+
+    /// The row `origin` wrote with the highest `share_seq` at or below `at`,
+    /// as a batch of one row, or of none when the peer holds no such row:
+    /// own-log recovery compares it with the row held here, to find where
+    /// the two copies of this node's shares stop agreeing.
+    pub async fn share_at_or_below(
+        connection: &mut PgConnection,
+        at: i64,
+        origin: NodeIndex,
+    ) -> Result<ShareBatch> {
+        let row = sqlx::query(&share_at_or_below_sql())
+            .bind(origin.index())
+            .bind(at)
+            .fetch_one(&mut *connection)
+            .await?;
+        share_batch(&row)
+    }
+
+    /// [`share_at_or_below`]'s statement: `$1` origin, `$2` at, in the shape
+    /// of [`HIGHEST_SHARE`], so it reads one row through the
+    /// (origin_node, share_seq) index of 031 whatever the ledger holds.
+    pub fn share_at_or_below_sql() -> String {
+        format!(
+            "WITH picked AS MATERIALIZED (SELECT s.* FROM qbit_share_ledger s \
+                WHERE s.origin_node BETWEEN $1 AND $1 AND s.share_seq<=$2 \
+                ORDER BY s.origin_node DESC,s.share_seq DESC LIMIT 1) \
+             SELECT (SELECT max(share_seq) FROM picked) AS through,\
+                (SELECT count(*) FROM picked) AS scanned,{PICKED_SHARES}"
+        )
+    }
+
+    /// The rows `origin` wrote among `share_ids`, as the peer holds them:
+    /// own-log recovery reads back the shares it once recorded a conflict
+    /// for.
+    pub async fn shares_with_ids(
+        connection: &mut PgConnection,
+        origin: NodeIndex,
+        share_ids: &[String],
+    ) -> Result<ShareBatch> {
+        let row = sqlx::query(&shares_with_ids_sql())
+            .bind(origin.index())
+            .bind(share_ids)
+            .fetch_one(&mut *connection)
+            .await?;
+        share_batch(&row)
+    }
+
+    /// [`shares_with_ids`]'s statement: `$1` origin, `$2` the share IDs.
+    /// The IDs are looked up first, alone, so only each partition's unique
+    /// `share_id` index can serve them and the origin is a filter on the
+    /// rows found: with the origin beside them the planner may walk the
+    /// origin's rows instead.
+    pub fn shares_with_ids_sql() -> String {
+        format!(
+            "WITH found AS MATERIALIZED (SELECT s.* FROM qbit_share_ledger s WHERE s.share_id=ANY($2)),\
+             picked AS MATERIALIZED (SELECT f.* FROM found f WHERE f.origin_node=$1) \
+             SELECT (SELECT max(share_seq) FROM picked) AS through,\
+                (SELECT count(*) FROM picked) AS scanned,{PICKED_SHARES}"
+        )
+    }
+
+    /// [`shares_held`]'s statement: `$1` origin, `$2` the positions. The
+    /// positions are looked up first, alone, through the primary key, and
+    /// the origin is a filter on the rows found: with the origin beside
+    /// them a generic plan walks every row of the origin's and filters the
+    /// positions.
+    pub const SHARES_HELD: &str =
+        "WITH found AS MATERIALIZED (SELECT s.share_seq,s.origin_node FROM qbit_share_ledger s \
+            WHERE s.share_seq=ANY($2)) \
+         SELECT f.share_seq FROM found f WHERE f.origin_node=$1";
+
+    /// Which of `share_seqs` the peer holds a row of `origin`'s at.
+    pub async fn shares_held(
+        connection: &mut PgConnection,
+        origin: NodeIndex,
+        share_seqs: &[i64],
+    ) -> Result<Vec<i64>> {
+        Ok(sqlx::query_scalar(SHARES_HELD)
+            .bind(origin.index())
+            .bind(share_seqs)
+            .fetch_all(&mut *connection)
+            .await?)
     }
 
     /// [`shares_beyond`]'s statement: `$1` origin, `$2` after, `$3` cap, in
@@ -1843,6 +1936,143 @@ impl Ledger {
         .await?
         .rows_affected()
             == 1)
+    }
+
+    /// Whether this database holds every row of `batch` under its
+    /// `share_seq` with every carried column as the peer holds it: the
+    /// comparison [`Ledger::apply_share_batch`] makes of a row held already,
+    /// without writing anything.
+    pub async fn holds_shares_alike(&self, batch: &ShareBatch) -> Result<bool> {
+        let mut connection = self.acquire().await?;
+        let columns = self
+            .carried_columns_in(&mut connection, "qbit_share_ledger")
+            .await?
+            .replace('"', "");
+        Ok(sqlx::query_scalar(&format!(
+            "SELECT NOT EXISTS (SELECT 1 FROM jsonb_populate_recordset(NULL::qbit_share_ledger,$1) i \
+             WHERE NOT EXISTS (SELECT 1 FROM qbit_share_ledger l WHERE l.share_seq=i.share_seq \
+             AND ROW({local}) IS NOT DISTINCT FROM ROW({theirs})))",
+            local = prefixed(&columns, "l."),
+            theirs = prefixed(&columns, "i."),
+        ))
+        .bind(&batch.rows)
+        .fetch_one(&mut *connection)
+        .await?)
+    }
+
+    /// The lowest `share_seq` an attached partition holds: a pulled row
+    /// below it is below every attached partition, and is refused. `None`
+    /// while the partition without a lower bound is attached, or none is.
+    pub async fn lowest_attached_share_seq(&self) -> Result<Option<i64>> {
+        Ok(sqlx::query_scalar(
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM qbit_prism_share_partitions \
+                WHERE state='attached' AND lower_seq IS NULL) THEN NULL \
+             ELSE (SELECT min(lower_seq) FROM qbit_prism_share_partitions WHERE state='attached') END",
+        )
+        .fetch_one(&mut *self.acquire().await?)
+        .await?)
+    }
+
+    /// The keys, after `after` and at most `limit` in key order, of the
+    /// conflicts this database records for shares `node`, this node,
+    /// originated. Only own-log recovery records one: a pull reads only the
+    /// peer's rows.
+    pub async fn recorded_own_share_conflicts(
+        &self,
+        node: NodeIndex,
+        after: &str,
+        limit: i64,
+    ) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT row_key FROM qbit_prism_peer_sync_conflicts WHERE source_table='qbit_share_ledger' \
+             AND origin_node=$1 AND row_key>$2 ORDER BY row_key LIMIT $3",
+        )
+        .bind(node.index())
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&mut *self.acquire().await?)
+        .await?)
+    }
+
+    /// The accepted shares `node` originated that this database holds under
+    /// one of `share_ids`, with `share_seq` above `above` (when given) and
+    /// at or below `through`: `(share_seq, share_id)`, in `share_seq` order.
+    /// The IDs are looked up first, alone, as in
+    /// [`peer::shares_with_ids_sql`].
+    pub async fn recorded_own_shares_held(
+        &self,
+        node: NodeIndex,
+        share_ids: &[String],
+        above: Option<i64>,
+        through: i64,
+    ) -> Result<Vec<(i64, String)>> {
+        Ok(sqlx::query_as(
+            "WITH found AS MATERIALIZED (SELECT l.share_seq,l.share_id,l.origin_node,l.accepted \
+                FROM qbit_share_ledger l WHERE l.share_id=ANY($2)) \
+             SELECT f.share_seq,f.share_id FROM found f WHERE f.origin_node=$1 AND f.accepted \
+             AND f.share_seq>COALESCE($3,f.share_seq-1) AND f.share_seq<=$4 ORDER BY f.share_seq",
+        )
+        .bind(node.index())
+        .bind(share_ids)
+        .bind(above)
+        .bind(through)
+        .fetch_all(&mut *self.acquire().await?)
+        .await?)
+    }
+
+    /// The accepted shares `node` originated that this database holds with
+    /// `share_seq` in `(above, through]` and that are not among `peer_rows`,
+    /// the peer's rows of that range as a JSON array: at most `limit`
+    /// `(share_seq, share_id)`, in `share_seq` order.
+    pub async fn own_shares_absent_from(
+        &self,
+        node: NodeIndex,
+        above: i64,
+        through: i64,
+        peer_rows: &Value,
+        limit: i64,
+    ) -> Result<Vec<(i64, String)>> {
+        Ok(sqlx::query_as(OWN_SHARES_ABSENT)
+            .bind(node.index())
+            .bind(above)
+            .bind(through)
+            .bind(peer_rows)
+            .bind(limit)
+            .fetch_all(&mut *self.acquire().await?)
+            .await?)
+    }
+
+    /// Record as conflicts the shares `node`, this node, originated and
+    /// holds at `shares` (`(share_seq, share_id)`), which the peer has
+    /// scanned past (its cursor over this node's shares is `cursor`) and
+    /// does not hold. The peer reads this node's shares upward from its
+    /// cursor only, so it never will: they were appended after this
+    /// database was rolled back below that cursor. Each is kept, never
+    /// deleted, and the verification goes with the first.
+    pub async fn record_own_shares_the_peer_lacks(
+        &self,
+        node: NodeIndex,
+        shares: &[(i64, String)],
+        cursor: i64,
+    ) -> Result<Applied> {
+        let mut applied = Applied::default();
+        let mut tx = self.begin().await?;
+        for (share_seq, share_id) in shares {
+            Self::record_conflict(
+                &mut tx,
+                "qbit_share_ledger",
+                share_id,
+                node.index(),
+                &format!(
+                    "share_seq {share_seq} is held here and not by the peer, whose cursor over \
+                     this node's shares ({cursor}) has passed it: the peer never reads it"
+                ),
+            )
+            .await?;
+            applied.conflict("qbit_share_ledger");
+        }
+        tx.commit().await?;
+        Ok(applied)
     }
 
     /// The blocks among `keys` (hash and facts digest, as

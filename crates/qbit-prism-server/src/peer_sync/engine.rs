@@ -16,16 +16,19 @@
 //! 2. the peer, on the first path that answers, must be personalised as the
 //!    other node, hold a valid 031 index, run this cluster's fingerprint
 //!    (D-6), and carry the same columns of every copied table;
-//! 3. until the own log is caught up, this node's own rows the peer holds
-//!    and this database lacks are pulled back and the own sequences raised
-//!    above everything the peer has seen of them; then the latch is set;
+//! 3. until the own log is caught up, this node's own shares are compared
+//!    with the peer's copy of them from where the two stop agreeing, its own
+//!    rows the peer holds and this database lacks are pulled back, and the
+//!    own sequences raised above everything the peer has seen of them; then
+//!    the latch is set, unless a difference had to be recorded;
 //! 4. the peer's shares, then its journal, landed blocks and prepared jobs
 //!    (D-5: shares before landings); the last two up to the mark read at
 //!    the peer's sync barrier.
 use super::{PeerSyncPublisher, PeerSyncStatus, TableSyncStatus};
 use crate::config::DualWriterConfig;
 use crate::ledger::peer_sync::{
-    peer, Applied, BlockBundle, CarriedColumns, PeerFacts, BLOCKS, ORIGIN_INDEX, PREPARED, SHARES,
+    peer, Applied, BlockBundle, CarriedColumns, PeerCursors, PeerFacts, ShareBatch, BLOCKS,
+    ORIGIN_INDEX, PREPARED, SHARES,
 };
 use crate::ledger::{IdentityCheck, Ledger, LineageEvidence};
 use crate::metrics::Metrics;
@@ -68,6 +71,14 @@ const IDENTITY_RECHECK: Duration = Duration::from_secs(30);
 const BLOCKS_PER_PASS: i64 = 20;
 /// The most own block keys one recovery read compares.
 const BLOCK_KEYS_PER_READ: i64 = 1_000;
+/// The most recorded conflicts over own shares one recovery read meets
+/// again: each is looked up on the peer by its share ID, a probe of every
+/// partition's `share_id` index.
+const CONFLICT_KEYS_PER_READ: i64 = 500;
+/// The most own shares the peer lacks one batch of a recovery records. The
+/// rest of them are met by the next pass, once an operator has resolved
+/// these: any one of them leaves the latch unset.
+const LACKED_SHARES_PER_BATCH: i64 = 1_000;
 /// The most peer rows counted for a lag: one index-only count, well inside
 /// the peer's statement timeout even on a peer far ahead.
 const LAG_COUNT_CAP: i64 = 100_000;
@@ -493,6 +504,12 @@ impl PeerSync {
         let on_peer = self
             .pass_on_peer(&mut connection, &mut report, &local_columns)
             .await;
+        // What the pass applied and recorded is counted whether or not it
+        // completed: an own-log recovery that records a conflict ends its
+        // pass with an error, and that conflict is a sighting too.
+        if let Some(metrics) = &self.metrics {
+            metrics.record_peer_sync_applied(&report.applied);
+        }
         if let Err(error) = on_peer {
             // A peer that answers the connection but cannot be read is as
             // good as unreachable for the latch (D-8): without it, the latch
@@ -503,9 +520,6 @@ impl PeerSync {
             }
             self.publish(false, None);
             return Err(error);
-        }
-        if let Some(metrics) = &self.metrics {
-            metrics.record_peer_sync_applied(&report.applied);
         }
         self.publish(true, report.refused.as_ref());
         Ok(report)
@@ -528,9 +542,8 @@ impl PeerSync {
             return Ok(());
         }
         if !self.latch.caught_up {
-            report
-                .applied
-                .merge(self.recover_own_log(connection, &facts).await?);
+            self.recover_own_log(connection, &facts, &mut report.applied)
+                .await?;
         }
         report.own_log_caught_up = self.latch.caught_up;
         if self.latch.caught_up {
@@ -673,50 +686,117 @@ impl PeerSync {
         Ok(())
     }
 
-    /// Pull back this node's own rows the peer holds and this database
-    /// lacks, raise the own sequences and the ledger clock above everything
-    /// the peer has seen of this node, record the verification, and set the
-    /// latch (D-8, D-14). A conflict among the own rows leaves the latch
-    /// unset: the own log has diverged, and an operator must decide.
+    /// Compare this node's own shares with the peer's copy of them, pull back
+    /// this node's own rows the peer holds and this database lacks, raise
+    /// the own sequences and the ledger clock above everything the peer has
+    /// seen of this node, record the verification, and set the latch (D-8,
+    /// D-14). A conflict among the own rows leaves the latch unset: the own
+    /// log has diverged, and an operator must decide.
+    ///
+    /// The shares, in three steps (#972). A database that was rolled back
+    /// and appended before this ran holds new rows where the peer holds the
+    /// lost ones, at or below the highest own share held here, which a read
+    /// of the peer's rows above that one never meets:
+    /// 1. every own share an earlier recovery recorded a conflict for is
+    ///    met again ([`Self::remeet_recorded_share_conflicts`]), so the
+    ///    latch stays unset while any still differs;
+    /// 2. where the two copies stop agreeing is found
+    ///    ([`Self::own_shares_alike_through`]);
+    /// 3. from there up the peer's rows are applied a batch at a time: one
+    ///    missing here is inserted, one held here with other content is a
+    ///    conflict, and so is an own share held here that the peer has
+    ///    scanned past and does not hold.
     async fn recover_own_log(
         &mut self,
         connection: &mut sqlx::PgConnection,
         facts: &PeerFacts,
-    ) -> Result<Applied> {
+        applied: &mut Applied,
+    ) -> Result<()> {
         let node = self.node;
-        let mut applied = Applied::default();
         let mut clock_ms = None;
         // The server this recovery runs on: the verification is recorded
         // only while the database still shows it.
         let evidence = self.ledger.lineage_evidence().await?;
+        // The peer's cursor over this node's shares, and its refused mark,
+        // are read here, before any row the peer holds is, and what follows
+        // relies on that order. The peer inserts this node's rows and moves
+        // its cursor past them in one transaction, so every accepted share
+        // of this node's at or below the position read here, and above the
+        // refused mark read with it, is among the rows read after it. Read
+        // the other way round, a row the peer pulled between the two reads
+        // would lie at or below the cursor and be missing from its rows, as
+        // a row it will never take is.
+        let cursors = bounded(peer::cursors(connection)).await?;
         // Every own row the peer holds came through its pulls, which its
         // cursor over this node's shares covers, or was held when it was
         // personalised, below its floor: together they bound the keys taken
         // back.
-        let own_rows_through = bounded(peer::cursors(connection))
-            .await?
-            .shares
-            .max(facts.share_seq_floor);
+        let own_rows_through = cursors.shares.max(facts.share_seq_floor);
+        self.remeet_recorded_share_conflicts(
+            connection,
+            &cursors,
+            own_rows_through,
+            applied,
+            &mut clock_ms,
+        )
+        .await?;
+        let (mut after, mut held_below) = self.own_shares_alike_through(connection).await?;
         loop {
-            let (held, ..) = self.ledger.highest_held_of(node).await?;
-            let batch = bounded(peer::shares_of(
-                connection,
-                held.unwrap_or(0),
-                self.batch_rows,
-                node,
-            ))
-            .await?;
-            if batch.row_count == 0 {
-                break;
+            let batch = bounded(peer::shares_of(connection, after, self.batch_rows, node)).await?;
+            // The peer inserted this node's rows in `share_seq` order, so a
+            // batch short of its limit is the last.
+            let last = (batch.row_count as i64) < self.batch_rows;
+            if batch.row_count > 0 {
+                self.own_rows_missing().await?;
+                clock_ms = clock_ms.max(batch.highest_accepted_at_ms);
+                applied.merge(
+                    self.ledger
+                        .apply_share_batch(node, node, &batch, None, own_rows_through)
+                        .await?,
+                );
             }
-            self.own_rows_missing().await?;
-            clock_ms = clock_ms.max(batch.highest_accepted_at_ms);
-            applied.merge(
-                self.ledger
-                    .apply_share_batch(node, node, &batch, None, own_rows_through)
-                    .await?,
-            );
-            self.ensure_progress(&applied)?;
+            // The own shares held here in this batch's range that the peer
+            // has scanned past and does not hold. Four bounds, each needed:
+            // accepted (a rejected share the peer refused is in no window and
+            // leaves no mark); above a row the peer holds (below its lowest,
+            // its retention may have dropped what this node still keeps);
+            // above its refused mark (at or below it, the peer may have
+            // refused the row, and recorded that itself); at or below its
+            // cursor (above it, the peer has yet to read the row).
+            let lowest = first_share_seq(&batch);
+            if let (Some(cursor), Some(above)) = (cursors.shares, held_below.or(lowest)) {
+                let above = cursors
+                    .shares_refused
+                    .map_or(above, |refused| refused.max(above));
+                let through = match batch.highest {
+                    Some(highest) if !last => highest.min(cursor),
+                    _ => cursor,
+                };
+                if above < through {
+                    let lacked = self
+                        .ledger
+                        .own_shares_absent_from(
+                            node,
+                            above,
+                            through,
+                            &batch.rows,
+                            LACKED_SHARES_PER_BATCH,
+                        )
+                        .await?;
+                    if !lacked.is_empty() {
+                        applied.merge(
+                            self.ledger
+                                .record_own_shares_the_peer_lacks(node, &lacked, cursor)
+                                .await?,
+                        );
+                    }
+                }
+            }
+            self.ensure_progress(applied)?;
+            let Some(highest) = batch.highest.filter(|_| !last) else {
+                break;
+            };
+            (after, held_below) = (highest, Some(highest));
         }
         // Landed blocks and prepared jobs commit out of sync_seq order, so
         // the highest one held here proves no prefix: a backup can hold a
@@ -761,7 +841,7 @@ impl PeerSync {
                 for block in &blocks {
                     applied.merge(self.ledger.apply_block(block, None).await?);
                 }
-                self.ensure_progress(&applied)?;
+                self.ensure_progress(applied)?;
             }
             after = last;
         }
@@ -795,11 +875,11 @@ impl PeerSync {
                         // A conflict a chunk before the failed one committed
                         // is the divergence, whatever failed after it.
                         applied.merge(stopped.applied);
-                        self.ensure_progress(&applied)?;
+                        self.ensure_progress(applied)?;
                         return Err(stopped.error);
                     }
                 }
-                self.ensure_progress(&applied)?;
+                self.ensure_progress(applied)?;
             }
             after = last;
         }
@@ -811,7 +891,7 @@ impl PeerSync {
             self.own_rows_missing().await?;
         }
         applied.merge(journal);
-        self.ensure_progress(&applied)?;
+        self.ensure_progress(applied)?;
         // Above everything the peer has seen of this node: its cursors over
         // this node's streams, and the highest own rows it holds.
         let cursors = bounded(peer::cursors(connection)).await?;
@@ -834,7 +914,174 @@ impl PeerSync {
             evidence: Some(evidence),
             rollback_alerted: false,
         };
-        Ok(applied)
+        Ok(())
+    }
+
+    /// Meet again every share this node originated that an earlier recovery
+    /// recorded a conflict for (#972). The conflicts table is what remembers
+    /// them: once the shares the peer holds above such a row are back here,
+    /// nothing else leads a later pass, or a restart, to it. The peer's row
+    /// under each recorded ID is read back and applied: still held here with
+    /// other content, it is a conflict again. And a recorded share held
+    /// here, at or below the peer's cursor and above its refused mark, is
+    /// one again while the peer holds nothing at its `share_seq`. A share
+    /// that no longer differs is passed over, and its row in the table is
+    /// the operator's to keep or remove.
+    async fn remeet_recorded_share_conflicts(
+        &mut self,
+        connection: &mut sqlx::PgConnection,
+        cursors: &PeerCursors,
+        own_rows_through: Option<i64>,
+        applied: &mut Applied,
+        clock_ms: &mut Option<i64>,
+    ) -> Result<()> {
+        let node = self.node;
+        let mut after = String::new();
+        loop {
+            let keys = self
+                .ledger
+                .recorded_own_share_conflicts(node, &after, CONFLICT_KEYS_PER_READ)
+                .await?;
+            let Some(last) = keys.last().cloned() else {
+                return Ok(());
+            };
+            let batch = bounded(peer::shares_with_ids(connection, node, &keys)).await?;
+            if batch.row_count > 0 && !self.ledger.holds_shares_alike(&batch).await? {
+                self.own_rows_missing().await?;
+                *clock_ms = (*clock_ms).max(batch.highest_accepted_at_ms);
+                applied.merge(
+                    self.ledger
+                        .apply_share_batch(node, node, &batch, None, own_rows_through)
+                        .await?,
+                );
+            }
+            if let Some(cursor) = cursors.shares {
+                let here = self
+                    .ledger
+                    .recorded_own_shares_held(node, &keys, cursors.shares_refused, cursor)
+                    .await?;
+                if !here.is_empty() {
+                    let positions: Vec<i64> =
+                        here.iter().map(|(share_seq, _)| *share_seq).collect();
+                    let held = bounded(peer::shares_held(connection, node, &positions)).await?;
+                    let lacked: Vec<(i64, String)> = here
+                        .into_iter()
+                        .filter(|(share_seq, _)| !held.contains(share_seq))
+                        .collect();
+                    if !lacked.is_empty() {
+                        applied.merge(
+                            self.ledger
+                                .record_own_shares_the_peer_lacks(node, &lacked, cursor)
+                                .await?,
+                        );
+                    }
+                }
+            }
+            self.ensure_progress(applied)?;
+            if (keys.len() as i64) < CONFLICT_KEYS_PER_READ {
+                return Ok(());
+            }
+            after = last;
+        }
+    }
+
+    /// Where own-log recovery starts reading this node's shares on the
+    /// peer, and the `share_seq` of the row the peer holds at or below that
+    /// position, if it holds one (#972).
+    ///
+    /// A backup holds a prefix of this node's shares, which commit in
+    /// `share_seq` order, and whatever the node appends after a rollback
+    /// lies above everything the backup held. So the shares the peer holds
+    /// that this database holds as the peer does are a prefix of them, and
+    /// one comparison says whether it ends below the highest own share held
+    /// here: of the highest one the peer holds at or below it. Alike, the
+    /// read starts above the highest held here, as it always did. Missing
+    /// here or held with other content, this database was rolled back and
+    /// has appended since, and the end of the prefix is searched for, a
+    /// doubling step down and then by halves, one row of the peer's each.
+    /// Recovery applies the peer's rows upward from there and so keeps the
+    /// prefix one when it stops partway.
+    ///
+    /// Nothing below the lowest attached partition is compared: this
+    /// database dropped what it held there, and the peer may keep its copy.
+    async fn own_shares_alike_through(
+        &mut self,
+        connection: &mut sqlx::PgConnection,
+    ) -> Result<(i64, Option<i64>)> {
+        let node = self.node;
+        let (held, ..) = self.ledger.highest_held_of(node).await?;
+        let Some(held) = held else {
+            return Ok((0, None));
+        };
+        let top = bounded(peer::share_at_or_below(connection, held, node)).await?;
+        let Some(mut unlike) = top.highest else {
+            return Ok((held, None));
+        };
+        if self.ledger.holds_shares_alike(&top).await? {
+            return Ok((held, Some(unlike)));
+        }
+        // Every position at or below `alike` is one the two copies agree
+        // through, or that this database no longer keeps.
+        let mut alike = self
+            .ledger
+            .lowest_attached_share_seq()
+            .await?
+            .map_or(0, |lowest| (lowest - 1).max(0));
+        if unlike <= alike {
+            return Ok((held, Some(unlike)));
+        }
+        let mut step: i64 = 1;
+        loop {
+            let at = unlike.saturating_sub(step);
+            if at <= alike {
+                break;
+            }
+            match self.own_share_unlike_at(connection, at, alike).await? {
+                Some(share_seq) => {
+                    unlike = share_seq;
+                    step = step.saturating_mul(2);
+                }
+                None => {
+                    alike = at;
+                    break;
+                }
+            }
+        }
+        while unlike - alike > 1 {
+            let middle = alike + (unlike - alike) / 2;
+            match self.own_share_unlike_at(connection, middle, alike).await? {
+                Some(share_seq) => unlike = share_seq,
+                None => alike = middle,
+            }
+        }
+        tracing::warn!(
+            held,
+            from = alike,
+            "own shares the peer holds are missing here or held with other content at or below \
+             the highest one held here: this database was rolled back and has appended since, \
+             or a recovery stopped partway; own-log recovery reads them again from where the two \
+             copies stop agreeing"
+        );
+        let below = bounded(peer::share_at_or_below(connection, alike, node)).await?;
+        Ok((alike, below.highest))
+    }
+
+    /// The `share_seq` of the highest share of this node's the peer holds
+    /// at or below `at` and above `alike`, when this database lacks it or
+    /// holds it with other content.
+    async fn own_share_unlike_at(
+        &mut self,
+        connection: &mut sqlx::PgConnection,
+        at: i64,
+        alike: i64,
+    ) -> Result<Option<i64>> {
+        let probe = bounded(peer::share_at_or_below(connection, at, self.node)).await?;
+        match probe.highest {
+            Some(share_seq) if share_seq > alike => {
+                Ok((!self.ledger.holds_shares_alike(&probe).await?).then_some(share_seq))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// An own-log conflict: the own log has diverged from the peer's copy
@@ -1189,6 +1436,11 @@ fn start_position(held: Option<i64>, floor: Option<i64>) -> i64 {
         (Some(position), None) | (None, Some(position)) => position,
         (None, None) => 0,
     }
+}
+
+/// The lowest `share_seq` among a batch's rows, which are in that order.
+fn first_share_seq(batch: &ShareBatch) -> Option<i64> {
+    batch.rows.as_array()?.first()?.get("share_seq")?.as_i64()
 }
 
 /// One statement against the peer, bounded so a dead path fails the pass.
