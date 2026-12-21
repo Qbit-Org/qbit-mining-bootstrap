@@ -4,8 +4,8 @@
 promtool evaluates every rule a test file loads once per simulated second, and
 no rule reads another rule's result. So each scenario is run against a rule
 file that loads the alert rules it asserts and no others; scenarios that
-assert the same alerts share one test file, and the test files run in
-parallel promtool processes.
+assert the same alerts share one test file, and the test files, the
+failed-scrape suite's included, run in parallel promtool processes.
 """
 
 import argparse
@@ -256,6 +256,14 @@ def run_test_files(promtool, tests_paths, jobs):
     return [test for _, tests, _, _ in results for test in tests]
 
 
+def one_process_per_file(promtool, jobs):
+    """For the failed-scrape suite: each of its files in a process of its own, `jobs` at a time."""
+    def test_rules(paths):
+        return [([path], returncode, output)
+                for path, _, returncode, output in run_promtool_tests(promtool, paths, jobs)]
+    return test_rules
+
+
 def check_rules(promtool, path, expressions, alerts):
     """`promtool check rules` over every expression; returns how many it was given."""
     rules_path = path / "rules.yml"
@@ -353,7 +361,8 @@ def main(argv=None):
                                                  expressions[POOL_WAIT_TITLE], pool_tests)
             # #909: every rule quiet on no data rides over a failed scrape.
             with timed("failed-scrape suite"):
-                failed_scrape, controls = check_failed_scrape_scenarios(args.promtool, path / "failed-scrape", rules)
+                failed_scrape, controls = check_failed_scrape_scenarios(
+                    args.promtool, path / "failed-scrape", rules, one_process_per_file(args.promtool, jobs))
     # Counted from the tests handed to promtool, not from the fixture.
     counts = (f"{checked} expressions; {len(ran)} scenarios; "
               f"{sum(len(test['promql_expr_test']) for test in ran)} expression assertions; "

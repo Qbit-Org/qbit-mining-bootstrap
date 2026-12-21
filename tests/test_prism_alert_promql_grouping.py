@@ -22,6 +22,8 @@ import unittest
 from unittest import mock
 
 from scripts import test_prism_alert_promql as promql
+from scripts.generate_prism_alerts import SCRAPE_CARRIED_TITLES
+from scripts.prism_failed_scrape_scenarios import check_failed_scrape_scenarios
 from scripts.prism_pool_wait_scenarios import TITLE as POOL_WAIT_TITLE, pool_wait_tests
 
 
@@ -394,6 +396,87 @@ class ProcessTests(PromtoolStandIn):
         code, _, stderr = self.main("--jobs", "0")
         self.assertEqual(code, 2)
         self.assertIn("must be at least 1", stderr)
+
+
+class FailedScrapeTests(PromtoolStandIn):
+    """The failed-scrape suite, with its files spread over processes that answer as promtool would."""
+
+    def as_promtool(self, answer=None, drop=None):
+        """One process per file; a file fails every test when its rule is not the published one."""
+        def test_rules(paths):
+            results = []
+            for path in paths:
+                document = json.loads(Path(path).read_text())
+                (rule_file,) = document["rule_files"]
+                (rule,) = json.loads(Path(rule_file).read_text())["groups"][0]["rules"]
+                self.assertEqual({check["alertname"] for test in document["tests"]
+                                  for check in test["alert_rule_test"]} - {rule["alert"]}, set())
+                published = expected_alert_rule(rule["alert"])
+                self.assertEqual(rule["for"], published["for"])
+                differs = rule["expr"] != published["expr"]
+                names = [test["name"] for test in document["tests"]] if differs else []
+                result = ([path], 1 if names else 0,
+                          "".join(f"  FAILED:\n    name: {name},\n        got:[]\n" for name in names))
+                if answer:
+                    result = answer(path, differs, result)
+                if result is not None:
+                    results.append(result)
+            return results
+        return test_rules
+
+    def check(self, test_rules) -> tuple[int, int]:
+        directory = Path(tempfile.mkdtemp(dir=self.work)) / "failed-scrape"
+        with contextlib.redirect_stdout(io.StringIO()):
+            return check_failed_scrape_scenarios(str(self.promtool), directory, RULES, test_rules)
+
+    def test_each_control_process_must_fail_exactly_where_its_rule_differs(self) -> None:
+        scenarios, controls = self.check(self.as_promtool())
+        self.assertGreater(scenarios, len(SCRAPE_CARRIED_TITLES))
+        self.assertGreater(controls, len(SCRAPE_CARRIED_TITLES))
+
+    def test_a_control_that_passes_where_its_rule_differs_is_an_error(self) -> None:
+        def passes(path, differs, result):
+            return ([path], 0, "") if differs and "control-0" in str(path) else result
+        with self.assertRaisesRegex(AssertionError, "did not fail exactly where the expressions differ"):
+            self.check(self.as_promtool(passes))
+
+    def test_a_control_that_fails_where_its_rule_is_unchanged_is_an_error(self) -> None:
+        unchanged = []
+
+        def fails(path, differs, result):
+            if differs or "control-" not in str(path):
+                return result
+            unchanged.append(path)
+            return ([path], 1, "  FAILED:\n    name: some scenario,\n        got:[]\n")
+        with self.assertRaisesRegex(AssertionError, "unexpected \\['some scenario'\\]"):
+            self.check(self.as_promtool(fails))
+        self.assertTrue(unchanged, "no variant leaves a rule unchanged")
+
+    def test_a_control_process_that_dies_has_not_failed_as_required(self) -> None:
+        def killed(path, differs, result):
+            return ([path], -9, result[2]) if differs and "control-" in str(path) else result
+        with self.assertRaisesRegex(AssertionError, "did not fail exactly where the expressions differ"):
+            self.check(self.as_promtool(killed))
+
+    def test_a_failed_scrape_scenario_that_fails_is_an_error(self) -> None:
+        def fails(path, differs, result):
+            return result if "control-" in str(path) else ([path], 1, "output of the failing process")
+        with self.assertRaisesRegex(AssertionError, "output of the failing process"):
+            self.check(self.as_promtool(fails))
+
+    def test_a_failed_scrape_file_that_no_process_ran_has_not_passed(self) -> None:
+        for control in (False, True):
+            with self.subTest(dropped="a control's file" if control else "a scenario file"):
+                dropped = []
+
+                def drops(path, differs, result, control=control, dropped=dropped):
+                    if ("control-" in str(path)) == control and not dropped:
+                        dropped.append(path)
+                        return None
+                    return result
+                with self.assertRaisesRegex(AssertionError, "not each run once"):
+                    self.check(self.as_promtool(drops))
+                self.assertEqual(len(dropped), 1)
 
 
 if __name__ == "__main__":

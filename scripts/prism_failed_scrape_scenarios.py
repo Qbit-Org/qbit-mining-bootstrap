@@ -323,11 +323,31 @@ def failed_names(output):
     return set(re.findall(r"^\s*name: (.*),$", output, re.M))
 
 
-def check_failed_scrape_scenarios(promtool, directory, rules):
+def in_one_process(promtool):
+    """`promtool test rules` over every file in one process, as (files, exit status, output) per process."""
+    def test_rules(paths):
+        result = subprocess.run([promtool, "test", "rules", *map(str, paths)], capture_output=True, text=True)
+        return [(paths, result.returncode, result.stdout + result.stderr)]
+    return test_rules
+
+
+def check_failed_scrape_scenarios(promtool, directory, rules, test_rules=None):
     """Run every rule's regressions and bounds, then each negative control.
 
+    test_rules runs `promtool test rules` over the test files it is given and
+    returns (files, exit status, output) for each process it used; without
+    one, a single process runs them all.
     Returns the number of scenarios run and of negative-control runs that failed as required.
     """
+    test_rules = test_rules or in_one_process(promtool)
+
+    def run(paths):
+        results = test_rules(paths)
+        # A file that no process was given has not passed.
+        assert sorted(str(path) for files, _, _ in results for path in files) == sorted(map(str, paths)), (
+            "the failed-scrape test files were not each run once")
+        return results
+
     by_title = {rule["title"]: rule for rule in rules}
     assert set(SPECS) == set(SCRAPE_CARRIED_TITLES) <= set(by_title), sorted(set(SPECS) ^ set(SCRAPE_CARRIED_TITLES))
     directory.mkdir(parents=True, exist_ok=True)
@@ -339,29 +359,36 @@ def check_failed_scrape_scenarios(promtool, directory, rules):
         count += len(regressions) + len(bounds)
     subprocess.run([promtool, "check", "rules", *(str(rules) for rules, _ in suites)],
                    check=True, stdout=subprocess.DEVNULL)
-    result = subprocess.run([promtool, "test", "rules", *(str(tests) for _, tests in suites)],
-                            capture_output=True, text=True)
-    assert result.returncode == 0, "failed-scrape scenarios failed:\n" + result.stdout + result.stderr
+    failures = [output for _, returncode, output in run([tests for _, tests in suites]) if returncode != 0]
+    assert not failures, "failed-scrape scenarios failed:\n" + "\n".join(failures)
     controls = 0
     for index, (variant, transform) in enumerate(VARIANTS.items()):
         control = directory / f"control-{index}"
         control.mkdir()
-        paths, expected = [], set()
+        expected = {}
         for title in SCRAPE_CARRIED_TITLES:
             expr = transform(carried[title])
             regressions, _ = rule_tests(title, by_title[title]["for"], expr)
-            paths.append(write_suite(control, by_title[title], expr, regressions)[1])
+            path = write_suite(control, by_title[title], expr, regressions)[1]
             # A variant that leaves this rule's expression as it is must pass.
-            if expr != carried[title]:
-                expected |= {test["name"] for test in regressions}
-        controls += len(expected)
-        result = subprocess.run([promtool, "test", "rules", *map(str, paths)], capture_output=True, text=True)
-        output = result.stdout + result.stderr
-        failed = failed_names(output)
-        assert expected and result.returncode == 1 and failed == expected and re.search(r"got:\s*\[\]", output), (
+            expected[path] = {test["name"] for test in regressions} if expr != carried[title] else set()
+        required = set().union(*expected.values())
+        controls += len(required)
+        exact, missing, unexpected, outputs = True, set(), set(), []
+        for files, returncode, output in run(list(expected)):
+            wanted = set().union(*(expected[path] for path in files))
+            failed = failed_names(output)
+            missing |= wanted - failed
+            unexpected |= failed - wanted
+            outputs.append(output)
+            # Each process fails if and only if a rule it was given differs,
+            # on those regressions alone and because the alert was absent.
+            exact = exact and returncode == (1 if wanted else 0) and failed == wanted and (
+                not wanted or re.search(r"got:\s*\[\]", output) is not None)
+        assert required and exact, (
             f"the regressions {variant} did not fail exactly where the expressions differ: "
-            f"expected failures missing {sorted(expected - failed)}, unexpected {sorted(failed - expected)}\n{output}")
-        print(f"Rules {variant} fail {len(expected)} of the failed-scrape regressions, as expected")
+            f"expected failures missing {sorted(missing)}, unexpected {sorted(unexpected)}\n" + "\n".join(outputs))
+        print(f"Rules {variant} fail {len(required)} of the failed-scrape regressions, as expected")
     return count, controls
 
 
