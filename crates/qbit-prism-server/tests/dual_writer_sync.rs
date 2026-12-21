@@ -491,6 +491,161 @@ async fn a_restored_node_recovers_its_own_log_from_the_peer() -> Result<()> {
     .await
 }
 
+/// Node A's shares that `peer` holds and `local` neither holds identically,
+/// column for column under the same share_seq, nor records as a conflict.
+async fn own_shares_left_silently_different(local: &PgPool, peer: &PgPool) -> Result<Vec<Value>> {
+    let held: BTreeMap<i64, Value> = share_rows(local, 0)
+        .await?
+        .into_iter()
+        .filter_map(|row| Some((row.get("share_seq")?.as_i64()?, row)))
+        .collect();
+    let recorded: Vec<String> = sqlx::query_scalar(
+        "SELECT row_key FROM qbit_prism_peer_sync_conflicts WHERE source_table='qbit_share_ledger' AND origin_node=0",
+    )
+    .fetch_all(local)
+    .await?;
+    let mut silent = Vec::new();
+    for row in share_rows(peer, 0).await? {
+        let share_seq = row.get("share_seq").and_then(Value::as_i64).context("share_seq")?;
+        let share_id = row.get("share_id").and_then(Value::as_str).context("share_id")?;
+        if held.get(&share_seq) != Some(&row) && !recorded.iter().any(|key| key == share_id) {
+            silent.push(row);
+        }
+    }
+    Ok(silent)
+}
+
+/// The value of `series` in a metrics scrape, 0 when it is absent.
+fn scraped(scrape: &str, series: &str) -> f64 {
+    scrape
+        .lines()
+        .find_map(|line| line.strip_prefix(series))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0.0)
+}
+
+const SHARE_CONFLICTS: &str = "qbit_prism_peer_sync_conflicts_total{table=\"qbit_share_ledger\"}";
+
+/// #972: a node whose database was rolled back, and which appended a share
+/// before its own-log recovery ran. The new row took a share_seq the peer
+/// holds with other content, at the highest own share held here and below
+/// the peer's cursor, so neither node's pull ever offers it. Recovery never
+/// sets the latch over that: afterwards every own share the peer holds is
+/// held here identically or recorded as a conflict, the conflict is
+/// counted, the local row is kept, and the latch stays unset on the next
+/// pass, after a restart and without the peer.
+#[tokio::test]
+async fn a_restored_node_that_appended_before_recovery_never_latches_over_a_silent_difference(
+) -> Result<()> {
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    pair(&raw, async |pair| {
+        append(&pair.a, &["e1", "e2"]).await?;
+        let (mut on_a, _) = sync(&pair.a, NodeIndex::A, &pair.b_url);
+        pass_until(&mut on_a, async |report| Ok(report.own_log_caught_up)).await?;
+        // The backup: a copy of A as it is now.
+        let backup = FixtureDatabase::open(&raw, "sync_backup_").await?;
+        let result = async {
+            pg_copy(&pair.a.pool, &backup).await?;
+            // A goes on, and B pulls everything.
+            let later = append(&pair.a, &["l1", "l2", "l3"]).await?;
+            let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+            pass_until(&mut on_b, async |_| Ok(shares_of(&pair.b.pool, 0).await?.len() == 5)).await?;
+            // A is rolled back to the backup, and appends one share before
+            // its own-log recovery has run.
+            let restored = Ledger::connect(&backup.url, "node-a".into(), 8, true).await?;
+            ensure!(shares_of(&restored.pool, 0).await?.len() == 2);
+            let overwritten = append(&restored, &["n1"]).await?[0];
+            // The new row took the share_seq of the first share B holds past
+            // the backup, with another share's content: nothing here passes
+            // because the two rows happen to agree or to lie apart.
+            let kept = (overwritten, share("n1").share_id);
+            let theirs = (later[0], share("l1").share_id);
+            ensure!(overwritten == later[0], "the new row took {overwritten}, B holds {later:?}");
+            ensure!(shares_of(&pair.b.pool, 0).await?.contains(&theirs));
+            ensure!(shares_of(&restored.pool, 0).await?.last() == Some(&kept));
+            let silent = own_shares_left_silently_different(&restored.pool, &pair.b.pool).await?;
+            ensure!(silent.len() == 3, "before recovery: {silent:?}");
+
+            let (mut on_restored, metrics) = sync(&restored, NodeIndex::A, &pair.b_url);
+            let first = on_restored.pass().await;
+            // Every own share B holds is here as B holds it, or recorded.
+            let silent = own_shares_left_silently_different(&restored.pool, &pair.b.pool).await?;
+            ensure!(
+                silent.is_empty(),
+                "recovery ({first:?}) left own shares the peer holds different here with nothing recorded: {silent:?}"
+            );
+            // The overwritten one cannot be put back: it is recorded, under
+            // the share B holds, and the local row is kept, not written over.
+            let recorded: Vec<(String, i16)> = sqlx::query_as(
+                "SELECT row_key,origin_node FROM qbit_prism_peer_sync_conflicts WHERE source_table='qbit_share_ledger'",
+            )
+            .fetch_all(&restored.pool)
+            .await?;
+            ensure!(recorded == [(theirs.1.clone(), 0)], "{recorded:?}");
+            let held = shares_of(&restored.pool, 0).await?;
+            ensure!(held.contains(&kept) && !held.contains(&theirs), "{held:?}");
+            // The two B holds above it came back as B holds them.
+            ensure!(
+                held.iter().map(|(seq, _)| *seq).collect::<Vec<_>>()[2..] == later[..],
+                "{held:?}"
+            );
+            // Counted, and the latch unset.
+            let scrape = metrics.render();
+            ensure!(scraped(&scrape, SHARE_CONFLICTS) >= 1.0, "{scrape}");
+            ensure!(scrape.contains("qbit_prism_peer_sync_own_log_caught_up 0"), "{scrape}");
+            ensure!(
+                first.as_ref().is_err_and(|error| format!("{error:#}").contains("diverged")),
+                "{first:?}"
+            );
+            ensure!(!on_restored.subscribe().borrow().own_log_caught_up);
+            ensure!(
+                restored.node_lineage().await?.and_then(|lineage| lineage.verified).is_none(),
+                "the verification outlived a diverged own log"
+            );
+            // It stays unset: the next pass, which finds the two shares above
+            // the overwritten one held already, meets the difference again.
+            let sightings = scraped(&metrics.render(), SHARE_CONFLICTS);
+            let again = on_restored.pass().await;
+            ensure!(
+                again.as_ref().is_err_and(|error| format!("{error:#}").contains("diverged")),
+                "{again:?}"
+            );
+            let scrape = metrics.render();
+            ensure!(scraped(&scrape, SHARE_CONFLICTS) > sightings, "{scrape}");
+            ensure!(scrape.contains("qbit_prism_peer_sync_own_log_caught_up 0"), "{scrape}");
+            // So does a restart, with the peer and without it.
+            let (mut restarted, metrics) = sync(&restored, NodeIndex::A, &pair.b_url);
+            let refused = restarted.pass().await;
+            ensure!(
+                refused.as_ref().is_err_and(|error| format!("{error:#}").contains("diverged")),
+                "{refused:?}"
+            );
+            ensure!(metrics
+                .render()
+                .contains("qbit_prism_peer_sync_own_log_caught_up 0"));
+            let (mut cut_off, _) = sync(&restored, NodeIndex::A, &dead_url(&pair.b_url)?);
+            ensure!(!cut_off.pass().await?.own_log_caught_up);
+            ensure!(
+                own_shares_left_silently_different(&restored.pool, &pair.b.pool).await?.is_empty()
+            );
+            let seen: i64 = sqlx::query_scalar(
+                "SELECT seen_count FROM qbit_prism_peer_sync_conflicts WHERE row_key=$1",
+            )
+            .bind(&theirs.1)
+            .fetch_one(&restored.pool)
+            .await?;
+            ensure!(seen >= 3, "each pass that met the difference counts it: {seen}");
+            restored.pool.close().await;
+            Ok(())
+        }
+        .await;
+        backup.close(result).await
+    })
+    .await
+}
+
 /// Copy `source`'s database into the empty fixture `target` through
 /// pg_dump and pg_restore, the way a backup is restored.
 async fn pg_copy(source: &PgPool, target: &FixtureDatabase) -> Result<()> {
