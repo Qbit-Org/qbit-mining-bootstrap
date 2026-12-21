@@ -601,7 +601,10 @@ services:
       PRISM_PUBLIC_STRATUM_HOST: ${PRISM_PUBLIC_STRATUM_HOST:-}
       PRISM_PUBLIC_STRATUM_URL: ${PRISM_PUBLIC_STRATUM_URL:-}
       PRISM_PUBLIC_STRATUM_HIGHDIFF_URL: ${PRISM_PUBLIC_STRATUM_HIGHDIFF_URL:-}
-      PRISM_PUBLIC_POOL_FEE_BPS: ${PRISM_PUBLIC_POOL_FEE_BPS:-0}
+      # Optional cross-checks, empty unless set: the published fee and minimum
+      # payout are the applied ones, and a value here that differs stops the
+      # process at start-up.
+      PRISM_PUBLIC_POOL_FEE_BPS: ${PRISM_PUBLIC_POOL_FEE_BPS:-}
       PRISM_PUBLIC_CONFIGURATION_LABEL: ${PRISM_PUBLIC_CONFIGURATION_LABEL:-PRISM default}
       PRISM_PUBLIC_CONFIGURATION_DESCRIPTION: ${PRISM_PUBLIC_CONFIGURATION_DESCRIPTION:-}
       PRISM_PUBLIC_BLOCK_TEMPLATE_POLICY: ${PRISM_PUBLIC_BLOCK_TEMPLATE_POLICY:-pool-selected qbit block template with PRISM payout settlement}
@@ -779,8 +782,19 @@ services:
       PRISM_PUBLIC_READINESS_PROBE_INTERVAL_SECONDS: ${PRISM_PUBLIC_READINESS_PROBE_INTERVAL_SECONDS:-5}
       PRISM_PUBLIC_READ_STATEMENT_TIMEOUT_SECONDS: ${PRISM_PUBLIC_READ_STATEMENT_TIMEOUT_SECONDS:-20}
       PRISM_RUNTIME_WORKERS: ${PRISM_PUBLIC_RUNTIME_WORKERS:-2}
+      # The minimum payout and pool fee this process publishes are the floor
+      # and rate the coordinator applies, read from the coordinator's own
+      # settings, so the two services must be given the same values here: the
+      # floor and the fee-rate settings it is derived from while it is unset,
+      # and the pool fee's switch and rate. The fee recipient is not passed.
       PRISM_PAYOUT_MIN_OUTPUT_BITS: ${PRISM_PAYOUT_MIN_OUTPUT_BITS:-}
       PRISM_PAYOUT_MIN_OUTPUT_SATS: ${PRISM_PAYOUT_MIN_OUTPUT_SATS:-}
+      PRISM_PAYOUT_P2MR_SPEND_INPUT_BYTES: ${PRISM_PAYOUT_P2MR_SPEND_INPUT_BYTES:-3680}
+      PRISM_PAYOUT_TARGET_FEERATE_BITS_PER_BYTE: ${PRISM_PAYOUT_TARGET_FEERATE_BITS_PER_BYTE:-1}
+      PRISM_PAYOUT_TARGET_FEERATE_SATS_PER_BYTE: ${PRISM_PAYOUT_TARGET_FEERATE_SATS_PER_BYTE:-1}
+      PRISM_PAYOUT_SAFETY_MULTIPLIER: ${PRISM_PAYOUT_SAFETY_MULTIPLIER:-4}
+      PRISM_POOL_FEE_ENABLED: ${PRISM_POOL_FEE_ENABLED:-0}
+      PRISM_POOL_FEE_BPS: ${PRISM_POOL_FEE_BPS:-}
       PRISM_PUBLIC_POOL_NAME: ${PRISM_PUBLIC_POOL_NAME:-PRISM}
       # This process runs no Stratum listener, but /public/v1/mining-configuration
       # still renders from these: PRISM_STRATUM_PORT is the primary endpoint's
@@ -794,7 +808,10 @@ services:
       # pool's endpoint and refuses to start rather than advertise 127.0.0.1.
       PRISM_PUBLIC_STRATUM_URL: ${PRISM_PUBLIC_STRATUM_URL:-}
       PRISM_PUBLIC_STRATUM_HIGHDIFF_URL: ${PRISM_PUBLIC_STRATUM_HIGHDIFF_URL:-}
-      PRISM_PUBLIC_POOL_FEE_BPS: ${PRISM_PUBLIC_POOL_FEE_BPS:-0}
+      # Optional cross-checks, empty unless set: the published fee and minimum
+      # payout are the applied ones, and a value here that differs stops the
+      # process at start-up.
+      PRISM_PUBLIC_POOL_FEE_BPS: ${PRISM_PUBLIC_POOL_FEE_BPS:-}
       PRISM_PUBLIC_CONFIGURATION_LABEL: ${PRISM_PUBLIC_CONFIGURATION_LABEL:-PRISM default}
       PRISM_PUBLIC_CONFIGURATION_DESCRIPTION: ${PRISM_PUBLIC_CONFIGURATION_DESCRIPTION:-}
       PRISM_PUBLIC_BLOCK_TEMPLATE_POLICY: ${PRISM_PUBLIC_BLOCK_TEMPLATE_POLICY:-pool-selected qbit block template with PRISM payout settlement}
