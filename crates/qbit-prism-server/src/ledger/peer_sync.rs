@@ -50,13 +50,12 @@ pub const HIGHEST_SHARE: &str =
      ORDER BY origin_node DESC,share_seq DESC LIMIT 1";
 
 /// [`Ledger::own_shares_absent_from`]'s statement: `$1` origin, `$2` above,
-/// `$3` through, `$4` the peer's rows, `$5` limit, in the shape of
-/// [`peer::shares_of_sql`], so it walks the (origin_node, share_seq) index
-/// of 031 through that range only, and stops at the limit.
+/// `$3` through, `$4` the positions of the peer's rows, `$5` limit, in the
+/// shape of [`peer::shares_of_sql`], so it walks the (origin_node,
+/// share_seq) index of 031 through that range only, and stops at the limit.
 pub const OWN_SHARES_ABSENT: &str =
     "SELECT l.share_seq,l.share_id FROM qbit_share_ledger l WHERE l.origin_node BETWEEN $1 AND $1 \
-     AND l.share_seq>$2 AND l.share_seq<=$3 AND l.accepted AND NOT EXISTS (SELECT 1 FROM \
-     jsonb_to_recordset($4) AS i(share_seq bigint) WHERE i.share_seq=l.share_seq) \
+     AND l.share_seq>$2 AND l.share_seq<=$3 AND l.accepted AND l.share_seq<>ALL($4) \
      ORDER BY l.origin_node,l.share_seq LIMIT $5";
 
 /// The share ledger's (origin_node, share_seq) index (migration 031), which
@@ -2021,22 +2020,22 @@ impl Ledger {
     }
 
     /// The accepted shares `node` originated that this database holds with
-    /// `share_seq` in `(above, through]` and that are not among `peer_rows`,
-    /// the peer's rows of that range as a JSON array: at most `limit`
+    /// `share_seq` in `(above, through]` and at none of `peer_positions`,
+    /// the positions of the peer's rows of that range: at most `limit`
     /// `(share_seq, share_id)`, in `share_seq` order.
     pub async fn own_shares_absent_from(
         &self,
         node: NodeIndex,
         above: i64,
         through: i64,
-        peer_rows: &Value,
+        peer_positions: &[i64],
         limit: i64,
     ) -> Result<Vec<(i64, String)>> {
         Ok(sqlx::query_as(OWN_SHARES_ABSENT)
             .bind(node.index())
             .bind(above)
             .bind(through)
-            .bind(peer_rows)
+            .bind(peer_positions)
             .bind(limit)
             .fetch_all(&mut *self.acquire().await?)
             .await?)

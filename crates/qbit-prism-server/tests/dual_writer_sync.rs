@@ -574,7 +574,11 @@ async fn a_restored_node_that_appended_before_recovery_never_latches_over_a_sile
             let silent = own_shares_left_silently_different(&restored.pool, &pair.b.pool).await?;
             ensure!(silent.len() == 3, "before recovery: {silent:?}");
 
-            let (mut on_restored, metrics) = sync(&restored, NodeIndex::A, &pair.b_url);
+            // B's three shares past the backup come in two batches, the
+            // overwritten one in the first: the second is applied all the
+            // same.
+            let (mut on_restored, metrics) =
+                sync_in_batches(&restored, NodeIndex::A, &pair.b_url, 2);
             let first = on_restored.pass().await;
             // Every own share B holds is here as B holds it, or recorded.
             let silent = own_shares_left_silently_different(&restored.pool, &pair.b.pool).await?;
@@ -2563,7 +2567,7 @@ async fn the_origin_share_reads_never_walk_the_other_nodes_rows() -> Result<()> 
              PREPARE at_or_below(smallint,bigint) AS {}; \
              PREPARE with_ids(smallint,text[]) AS {}; \
              PREPARE held(smallint,bigint[]) AS {}; \
-             PREPARE absent(smallint,bigint,bigint,jsonb,bigint) AS {OWN_SHARES_ABSENT}",
+             PREPARE absent(smallint,bigint,bigint,bigint[],bigint) AS {OWN_SHARES_ABSENT}",
             peer::shares_scanned_sql(),
             peer::shares_of_sql(),
             peer::SHARES_BEYOND,
@@ -2606,7 +2610,7 @@ async fn the_origin_share_reads_never_walk_the_other_nodes_rows() -> Result<()> 
             // up to a position far into B's run: the read stops at A's last.
             (
                 format!(
-                    "absent(0::smallint,{},{},'[{{\"share_seq\":{}}},{{\"share_seq\":{}}}]',1000)",
+                    "absent(0::smallint,{},{},ARRAY[{},{}]::bigint[],1000)",
                     last_own - 10,
                     last_own + RUN / 2,
                     last_own - 3,
