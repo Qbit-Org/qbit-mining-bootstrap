@@ -137,14 +137,28 @@ count verified in a green run.
 
 The job has four shards, each with its own PostgreSQL service and qbitd.
 [scripts/run_rust_test_shard.py](../scripts/run_rust_test_shard.py) discovers
-all workspace targets from Cargo metadata and assigns them longest first,
-each to the shard with the least estimated time so far. The estimates are
-measured durations for the few heavy targets and 20 seconds for the rest; each
-shard's job summary lists its per-command durations for the next re-measure.
+the workspace targets from Cargo metadata and runs, in the shards, only those
+that can hold a gated test: a target the expected list names, a target with an
+explicit `--ignored` selection, or a target whose sources can reach the gate
+crate, directly or through a workspace library that links and names it. Every
+other target stays with the `rust-tests` job, which runs it in full; a target
+is left there only when its whole module tree was read and names none of
+those, so a new gated test that is not yet in the list still executes here
+and fails the proof. The selected targets are assigned longest first, each to
+the shard with the least estimated time so far. The estimates are the measured
+seconds in
+[test/prism-rust-shard-durations.json](../test/prism-rust-shard-durations.json),
+which names the runs they came from; a target the file does not hold gets the
+default the file states. Each command prints a `rust-test-shard-duration:`
+line into the shard log, and
+`python3 scripts/run_rust_test_shard.py --refresh-durations <shard logs>`
+rebuilds the file from the logs of the `prism-gate-shard-<n>` artifacts.
 Each test binary stays intact, preserving its fixtures and process-wide locks.
-New workspace targets join automatically.
-The three explicit `--ignored` targets run only on the shards owning them.
-Use `--shard-index 0 --shard-count 4 --dry-run` to inspect a shard's commands.
+A failing target does not stop its shard: the remaining commands run, the
+failures are listed together at the end, and the shard exits non-zero.
+The explicit `--ignored` selections run only on the shards owning them.
+Use `--shard-index 0 --shard-count 4 --dry-run` to inspect a shard's commands,
+the reason each target runs there, and the targets left to `rust-tests`.
 
 Each shard's PostgreSQL service keeps its data directory on a tmpfs, so a
 busy disk on the shared runner host cannot stall its commits; `fsync`,
