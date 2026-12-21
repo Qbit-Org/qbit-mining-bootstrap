@@ -169,20 +169,35 @@ coordinator and by the independent `public-api` process alike:
 
 The `public-api` process therefore needs the same values for these settings as
 the coordinator; `compose.yaml` passes them to both services from one `.env`.
-A deployment that starts `public-api` another way must pass them too: with
-none of them set it publishes the built-in defaults, a floor of 14720 and a
-fee of 0. It does not need the fee recipient (`PRISM_POOL_FEE_ADDRESS`,
+A deployment that starts `public-api` another way, or from an earlier
+`compose.yaml`, which passed it the floor but neither the fee-rate settings
+nor the pool fee, must pass them too: with none of them set it publishes the
+built-in defaults, a floor of 14720 and a fee of 0, whatever
+`PRISM_PUBLIC_POOL_FEE_BPS` says. It does not need the fee recipient (`PRISM_POOL_FEE_ADDRESS`,
 `PRISM_POOL_FEE_P2MR_PROGRAM_HEX`) and Compose does not pass it. The settings
 are validated as the coordinator validates them, so `PRISM_POOL_FEE_BPS` set
 while `PRISM_POOL_FEE_ENABLED` is off, or a floor of 0, stops either process.
 
 `PRISM_PUBLIC_MINIMUM_PAYOUT_BITS` and `PRISM_PUBLIC_POOL_FEE_BPS` choose
-nothing. Leave them unset or empty. One that is set must equal the applied
-value: otherwise the coordinator and the `public-api` process refuse to start,
-with a message naming the public setting, the applied setting, and both
-values. An `.env` written for an earlier release that carries
-`PRISM_PUBLIC_POOL_FEE_BPS=0` beside a non-zero `PRISM_POOL_FEE_BPS` is such a
-contradiction: remove the line, or set it to the fee the pool charges.
+nothing: they are ignored in favour of the applied values. Leave them unset or
+empty. One that is set to something else than the applied value does not stop
+start-up. The applied value is published, and the coordinator, the
+`public-api` process and `check-config` each say so once per differing
+setting, naming the public setting and its value, the applied setting and its
+value:
+
+```
+PRISM_PUBLIC_POOL_FEE_BPS=0 is ignored: the public API publishes the pool fee the pool charges, 200 (PRISM_POOL_FEE_BPS while PRISM_POOL_FEE_ENABLED is on, 0 while it is off); remove PRISM_PUBLIC_POOL_FEE_BPS or set it to 200
+```
+
+The line is a `WARN` log line when `RUST_LOG` lets warnings through, and
+otherwise a `WARNING:` line on standard error, so it is seen with no
+`RUST_LOG` set and from `check-config`, which still exits 0. An `.env` written
+for an earlier release that carries `PRISM_PUBLIC_POOL_FEE_BPS=0` beside a
+non-zero `PRISM_POOL_FEE_BPS`, or an earlier `compose.yaml`, which passed that
+0 by default, produces this warning: remove the line, or take this release's
+`compose.yaml`. A malformed public value (not a number, or a fee above 10000)
+is still refused.
 
 ## Share ledger partition maintenance
 

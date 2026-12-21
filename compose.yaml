@@ -601,9 +601,9 @@ services:
       PRISM_PUBLIC_STRATUM_HOST: ${PRISM_PUBLIC_STRATUM_HOST:-}
       PRISM_PUBLIC_STRATUM_URL: ${PRISM_PUBLIC_STRATUM_URL:-}
       PRISM_PUBLIC_STRATUM_HIGHDIFF_URL: ${PRISM_PUBLIC_STRATUM_HIGHDIFF_URL:-}
-      # Optional cross-checks, empty unless set: the published fee and minimum
-      # payout are the applied ones, and a value here that differs stops the
-      # process at start-up.
+      # Ignored, empty unless set: the published fee and minimum payout are
+      # the applied ones, and a value here that differs is logged at start-up
+      # and changes nothing.
       PRISM_PUBLIC_POOL_FEE_BPS: ${PRISM_PUBLIC_POOL_FEE_BPS:-}
       PRISM_PUBLIC_CONFIGURATION_LABEL: ${PRISM_PUBLIC_CONFIGURATION_LABEL:-PRISM default}
       PRISM_PUBLIC_CONFIGURATION_DESCRIPTION: ${PRISM_PUBLIC_CONFIGURATION_DESCRIPTION:-}
@@ -808,9 +808,9 @@ services:
       # pool's endpoint and refuses to start rather than advertise 127.0.0.1.
       PRISM_PUBLIC_STRATUM_URL: ${PRISM_PUBLIC_STRATUM_URL:-}
       PRISM_PUBLIC_STRATUM_HIGHDIFF_URL: ${PRISM_PUBLIC_STRATUM_HIGHDIFF_URL:-}
-      # Optional cross-checks, empty unless set: the published fee and minimum
-      # payout are the applied ones, and a value here that differs stops the
-      # process at start-up.
+      # Ignored, empty unless set: the published fee and minimum payout are
+      # the applied ones, and a value here that differs is logged at start-up
+      # and changes nothing.
       PRISM_PUBLIC_POOL_FEE_BPS: ${PRISM_PUBLIC_POOL_FEE_BPS:-}
       PRISM_PUBLIC_CONFIGURATION_LABEL: ${PRISM_PUBLIC_CONFIGURATION_LABEL:-PRISM default}
       PRISM_PUBLIC_CONFIGURATION_DESCRIPTION: ${PRISM_PUBLIC_CONFIGURATION_DESCRIPTION:-}
