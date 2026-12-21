@@ -30,6 +30,13 @@ const BLOB_PRUNE_BUDGET: Duration = Duration::from_secs(5);
 /// before the ones still running are aborted.
 const TASK_DRAIN: Duration = Duration::from_secs(30);
 
+/// How long a shutdown waits, once its last task has ended, for the runtime
+/// to drop the session tasks that were aborted on the way. It is the most
+/// this wait adds to a shutdown, and it adds it only when a session is still
+/// counted at the end: a task the runtime cannot drop, because it never
+/// returns from a poll, must not hold the shutdown open.
+pub const SESSION_DROP_WAIT: Duration = Duration::from_secs(5);
+
 /// Every setting beyond [`Config`] that a frontend judges at start, loaded
 /// here alone so that `run` and `check-config` cannot drift apart (#881).
 pub(crate) struct StartupSettings {
@@ -540,7 +547,14 @@ pub async fn run(config: Config) -> Result<()> {
 /// what `run` returns.
 ///
 /// The tasks have [`TASK_DRAIN`] to end, and what is left then is aborted; a
-/// [`crate::peer_sync::FrontendStop`] aborts every task at once.
+/// [`crate::peer_sync::FrontendStop`] aborts every task at once. Aborting a
+/// Stratum listener drops its sessions' tasks without joining them, and a
+/// listener that ends on an error does the same, so the runtime may still
+/// hold aborted session futures once the last task is joined. Each counts as
+/// a session until it is dropped, and the stopped marker refuses while one
+/// counts, so the marker waits for those drops, for at most
+/// [`SESSION_DROP_WAIT`]. Nothing drains in that wait: every task has
+/// ended, and no session is served.
 pub async fn end_tasks_and_report_stopped(
     mut tasks: JoinSet<Result<()>>,
     ledger: &Ledger,
@@ -573,6 +587,18 @@ pub async fn end_tasks_and_report_stopped(
     {
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
+    }
+    // Every task has ended, so a session still counted belongs to a task
+    // that was aborted and whose future the runtime has not dropped yet.
+    // One that outlasts the wait is counted as alive: the marker below
+    // refuses, and this incarnation's reservations are kept.
+    let counted = ledger.sessions_dropped_within(SESSION_DROP_WAIT).await;
+    if counted > 0 {
+        tracing::warn!(
+            sessions = counted,
+            waited_seconds = SESSION_DROP_WAIT.as_secs(),
+            "sessions are still counted after every task ended and the wait for their aborted tasks to be dropped ran out; while one is counted the stopped marker is refused and this incarnation's session reservations are kept"
+        );
     }
     // SessionOwner::stop() verifies that no active or pending guard remains.
     // Publish stopped first; only then is it safe to release this token's
