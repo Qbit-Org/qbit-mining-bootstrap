@@ -440,9 +440,9 @@ const COMPOSE_DEFAULTS: [(&str, &str); 10] = [
 /// environment.
 type Settings<'a> = &'a [(&'a str, &'a str)];
 
-/// What the public child writes to standard error once its entry point has
-/// returned: what a start-up logged is everything before it.
-const STARTED: &str = "--- the public entry point returned";
+/// What a child writes to standard error once its role's start-up has
+/// returned: what the start-up logged is everything before it.
+const STARTED: &str = "--- the start-up returned";
 
 /// What a start-up with one set of floor and fee settings must come to.
 #[derive(Clone, Copy)]
@@ -470,9 +470,25 @@ fn observe_payout_terms(case: &str) {
         }
     };
     let (floor, fee_bps) = (case["floor"].as_u64(), case["fee_bps"].as_u64());
+    if case["role"] == "embedded" {
+        // The API the coordinator embeds, as its start-up list loads it.
+        let loaded = ApiConfig::from_env();
+        eprintln!("{STARTED}");
+        match loaded {
+            Ok(config) => {
+                assert!(refused.is_none(), "the embedded API's configuration loaded");
+                assert_eq!(Some(config.minimum_payout_bits), floor);
+                assert_eq!(Some(u64::from(config.pool_fee_bps)), fee_bps);
+            }
+            Err(error) => refusal(error),
+        }
+        return;
+    }
     if case["role"] == "coordinator" {
         // The payout policy the coordinator pays by.
-        match Config::from_env() {
+        let loaded = Config::from_env();
+        eprintln!("{STARTED}");
+        match loaded {
             Ok(config) => {
                 assert!(refused.is_none(), "the coordinator's configuration loaded");
                 let policy = config.payout_policy;
@@ -529,6 +545,49 @@ fn observe_payout_terms(case: &str) {
     );
 }
 
+/// One role's start-up on `environment`, as `test`'s child: the standalone
+/// service ("public"), the API the coordinator embeds ("embedded"), or the
+/// coordinator's payout policy ("coordinator"). Returns what the start-up
+/// wrote to standard error.
+fn role_start_up(
+    test: &str,
+    name: &str,
+    role: &str,
+    environment: Settings<'_>,
+    expected: Terms<'_>,
+) -> String {
+    let fee_on = environment
+        .iter()
+        .any(|(name, value)| *name == "PRISM_POOL_FEE_ENABLED" && *value == "1");
+    let mut environment = environment.to_vec();
+    if role == "public" {
+        environment.extend(PUBLIC_ROLE);
+    } else {
+        environment.extend(COORDINATOR_ROLE);
+        if role == "coordinator" && fee_on {
+            // The recipient only the coordinator is given.
+            environment.extend(&pool_fee::ZERO_BPS_POOL_FEE[2..]);
+        }
+    }
+    let case = match expected {
+        Terms::Published { floor, fee_bps } => {
+            serde_json::json!({"role": role, "floor": floor, "fee_bps": fee_bps})
+        }
+        Terms::Refused(names) => serde_json::json!({"role": role, "refused": names}),
+    };
+    let output = child(test, &case.to_string(), &environment);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{name} ({role}): {}{stderr}",
+        String::from_utf8_lossy(&output.stdout),
+    );
+    let (start_up_log, _) = stderr
+        .split_once(STARTED)
+        .unwrap_or_else(|| panic!("{name} ({role}): the start-up never returned: {stderr}"));
+    start_up_log.to_string()
+}
+
 /// Start the independent public service on `settings`, as `test`'s child,
 /// and then load the coordinator's configuration on the same settings: the
 /// public values are the ones the payout policy applies, and a start-up the
@@ -540,48 +599,35 @@ fn payout_terms_case(
     settings: Settings<'_>,
     expected: Terms<'_>,
 ) -> String {
-    let mut start_up_log = String::new();
-    let fee_on = settings
-        .iter()
-        .any(|(name, value)| *name == "PRISM_POOL_FEE_ENABLED" && *value == "1");
-    for role in ["public", "coordinator"] {
-        let mut environment: Vec<(&str, &str)> = settings.to_vec();
-        if role == "public" {
-            environment.extend(PUBLIC_ROLE);
-        } else {
-            // A refusal of a public value is the API's, not the policy's.
-            if let Terms::Refused(names) = expected {
-                if names.iter().any(|name| name.starts_with("PRISM_PUBLIC_")) {
-                    continue;
-                }
-            }
-            environment.extend(COORDINATOR_ROLE);
-            if fee_on {
-                // The recipient only the coordinator is given.
-                environment.extend(&pool_fee::ZERO_BPS_POOL_FEE[2..]);
-            }
-        }
-        let case = match expected {
-            Terms::Published { floor, fee_bps } => {
-                serde_json::json!({"role": role, "floor": floor, "fee_bps": fee_bps})
-            }
-            Terms::Refused(names) => serde_json::json!({"role": role, "refused": names}),
-        };
-        let output = child(test, &case.to_string(), &environment);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success(),
-            "{name} ({role}): {}{stderr}",
-            String::from_utf8_lossy(&output.stdout),
-        );
-        if role == "public" {
-            let (before, _) = stderr
-                .split_once(STARTED)
-                .unwrap_or_else(|| panic!("{name}: the public child never started: {stderr}"));
-            start_up_log = before.to_string();
-        }
+    let start_up_log = role_start_up(test, name, "public", settings, expected);
+    // A refusal of a public value is the API's, not the policy's.
+    let public_refusal = matches!(expected, Terms::Refused(names)
+        if names.iter().any(|name| name.starts_with("PRISM_PUBLIC_")));
+    if !public_refusal {
+        role_start_up(test, name, "coordinator", settings, expected);
     }
     start_up_log
+}
+
+/// The lines of `log` that say what became of a public setting.
+fn public_setting_warnings(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|line| line.contains("is ignored") || line.contains("is published as given"))
+        .collect()
+}
+
+/// What each warning of a start-up must contain, in the order they are
+/// written: the public setting with its value, and the applied setting or
+/// value it gave way to.
+type Warning<'a> = &'a [&'a str];
+fn assert_public_setting_warnings(name: &str, log: &str, expected: &[Warning<'_>]) {
+    let warnings = public_setting_warnings(log);
+    assert_eq!(warnings.len(), expected.len(), "{name}: {log}");
+    for (warning, fragments) in warnings.iter().zip(expected) {
+        for fragment in *fragments {
+            assert!(warning.contains(fragment), "{name}: {fragment}: {warning}");
+        }
+    }
 }
 
 /// Every case at once, each in children of its own: a public service that
@@ -592,7 +638,7 @@ fn payout_terms_cases(test: &str, cases: &[(&str, Settings<'_>, Terms<'_>)]) {
             scope.spawn(move || {
                 let log = payout_terms_case(test, name, settings, *expected);
                 // Nothing here sets a public value that differs.
-                assert!(!log.contains("is ignored"), "{name}: {log}");
+                assert_public_setting_warnings(name, &log, &[]);
             });
         }
     });
@@ -776,19 +822,13 @@ fn the_public_fee_is_zero_when_the_pool_fee_is_off() {
     payout_terms_cases(TEST, cases);
 }
 
-/// The lines of `log` that say a public setting is ignored.
-fn ignored_setting_warnings(log: &str) -> Vec<&str> {
-    log.lines()
-        .filter(|line| line.contains("is ignored"))
-        .collect()
-}
-
 /// A public value that says something else than the pool applies stops
 /// nothing: releases before this one passed `PRISM_PUBLIC_POOL_FEE_BPS=0` by
 /// default, so refusing it would stop an unchanged deployment at its upgrade.
-/// The applied value is published and the ignored setting is named once, by
-/// the standalone service at its entry point and, for the coordinator with
-/// its embedded API, by `check-config`, which loads the list `run` loads.
+/// Where the applied value is known it is published and the ignored setting
+/// is named once: by the standalone service given this release's Compose
+/// settings, by the API the coordinator embeds whatever it is given, and by
+/// `check-config`, which loads the list `run` loads.
 #[test]
 fn a_public_fee_or_floor_that_contradicts_the_policy_is_ignored_with_a_warning() {
     const TEST: &str =
@@ -797,9 +837,7 @@ fn a_public_fee_or_floor_that_contradicts_the_policy_is_ignored_with_a_warning()
         return observe_payout_terms(&case);
     }
     let on = ("PRISM_POOL_FEE_ENABLED", "1");
-    // The settings, what is published, and what each warning must name: the
-    // public setting with its value, and the applied setting with its value.
-    type Warning<'a> = &'a [&'a str];
+    // The settings, what is published, and what each warning must name.
     type Ignored<'a> = (&'a str, Settings<'a>, (u64, u16), &'a [Warning<'a>]);
     let cases: &[Ignored<'_>] = &[
         (
@@ -892,15 +930,6 @@ fn a_public_fee_or_floor_that_contradicts_the_policy_is_ignored_with_a_warning()
             &[],
         ),
     ];
-    let named = |name: &str, log: &str, expected: &[Warning<'_>]| {
-        let warnings = ignored_setting_warnings(log);
-        assert_eq!(warnings.len(), expected.len(), "{name}: {log}");
-        for (warning, fragments) in warnings.iter().zip(expected) {
-            for fragment in *fragments {
-                assert!(warning.contains(fragment), "{name}: {fragment}: {warning}");
-            }
-        }
-    };
     let check_config = |settings: Settings<'_>, log_filter: Option<&str>| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_qbit-prism-server"));
         command
@@ -916,16 +945,24 @@ fn a_public_fee_or_floor_that_contradicts_the_policy_is_ignored_with_a_warning()
     };
     std::thread::scope(|scope| {
         for (name, settings, (floor, fee_bps), expected) in cases {
-            let named = &named;
             scope.spawn(move || {
-                // The standalone service starts, publishes the applied
-                // values, and says once what it ignored.
                 let published = Terms::Published {
                     floor: *floor,
                     fee_bps: *fee_bps,
                 };
-                let log = payout_terms_case(TEST, name, settings, published);
-                named(name, &log, expected);
+                // The standalone service as this release's Compose file
+                // starts it, with the applied settings: it publishes them and
+                // says once what it ignored. The coordinator's policy on the
+                // same settings applies the same values.
+                let mut given = COMPOSE_DEFAULTS.to_vec();
+                given.extend(*settings);
+                let log = payout_terms_case(TEST, name, &given, published);
+                assert_public_setting_warnings(name, &log, expected);
+                // The API the coordinator embeds, given the case's settings
+                // and nothing else: it reads the coordinator's own
+                // environment, so what is not set there is not applied.
+                let log = role_start_up(TEST, name, "embedded", settings, published);
+                assert_public_setting_warnings(name, &log, expected);
             });
         }
     });
@@ -940,10 +977,10 @@ fn a_public_fee_or_floor_that_contradicts_the_policy_is_ignored_with_a_warning()
                 String::from_utf8_lossy(&output.stdout).contains("PRISM configuration valid"),
                 "{name} {log_filter:?}"
             );
-            named(name, &stderr, expected);
+            assert_public_setting_warnings(name, &stderr, expected);
             // Through the log when it prints warnings, on standard error
             // itself when it would not, and never both.
-            for warning in ignored_setting_warnings(&stderr) {
+            for warning in public_setting_warnings(&stderr) {
                 let (logged, printed) =
                     (warning.contains("WARN"), warning.starts_with("WARNING: "));
                 assert!(logged, "{name} {log_filter:?}: {warning}");
@@ -960,6 +997,7 @@ fn a_public_fee_or_floor_that_contradicts_the_policy_is_ignored_with_a_warning()
     ] {
         let refused = Terms::Refused(std::slice::from_ref(&name));
         payout_terms_case(TEST, name, &[(name, value)], refused);
+        role_start_up(TEST, name, "embedded", &[(name, value)], refused);
         let output = check_config(&[(name, value)], None);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -968,6 +1006,195 @@ fn a_public_fee_or_floor_that_contradicts_the_policy_is_ignored_with_a_warning()
         );
         assert!(stderr.contains(name), "{name}={value}: {stderr}");
     }
+}
+
+/// The floor and fee settings as the `compose.yaml` of before this change
+/// rendered them from `env_file`, for `prism-public-api` or, with
+/// `coordinator`, for `prism-coordinator`. It passed the public service the
+/// floor but neither the fee-rate settings nor the pool fee, and both
+/// services `PRISM_PUBLIC_POOL_FEE_BPS` with a default of 0.
+fn earlier_compose<'a>(env_file: Settings<'a>, coordinator: bool) -> Vec<(&'a str, &'a str)> {
+    let rendered = |name: &'a str, default: &'a str| {
+        let set = env_file.iter().find(|(set, _)| *set == name);
+        (name, set.map_or(default, |(_, value)| *value))
+    };
+    let mut environment = vec![
+        rendered("PRISM_PAYOUT_MIN_OUTPUT_BITS", ""),
+        rendered("PRISM_PAYOUT_MIN_OUTPUT_SATS", ""),
+        rendered("PRISM_PUBLIC_POOL_FEE_BPS", "0"),
+        rendered("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS", ""),
+    ];
+    if coordinator {
+        environment.extend([
+            rendered("PRISM_PAYOUT_P2MR_SPEND_INPUT_BYTES", "3680"),
+            rendered("PRISM_PAYOUT_TARGET_FEERATE_BITS_PER_BYTE", "1"),
+            rendered("PRISM_PAYOUT_TARGET_FEERATE_SATS_PER_BYTE", "1"),
+            rendered("PRISM_PAYOUT_SAFETY_MULTIPLIER", "4"),
+            rendered("PRISM_POOL_FEE_ENABLED", "0"),
+            rendered("PRISM_POOL_FEE_BPS", ""),
+        ]);
+    }
+    environment
+}
+
+/// A standalone service that is not given the applied settings cannot know
+/// what the pool applies. That is the service of a deployment that upgraded
+/// the image and kept its Compose file. It publishes the public value as it
+/// did before, so a public fee or floor an operator kept right by hand stays
+/// right, and it says that it does. Given the pool fee's switch, at any
+/// value, or any floor setting, it knows, and publishes the applied value.
+#[test]
+fn a_standalone_service_not_given_the_applied_settings_publishes_the_public_values() {
+    const TEST: &str =
+        "a_standalone_service_not_given_the_applied_settings_publishes_the_public_values";
+    if let Ok(case) = std::env::var(CASE) {
+        return observe_payout_terms(&case);
+    }
+    let on = ("PRISM_POOL_FEE_ENABLED", "1");
+    const FEE_AS_GIVEN: Warning<'static> = &[
+        "the pool fee the pool charges is not known to this process",
+        "PRISM_POOL_FEE_ENABLED is not set here",
+        "PRISM_POOL_FEE_BPS to this service",
+    ];
+    // The `.env`, what the public service publishes on the earlier Compose
+    // file with its warnings, and what the coordinator on that file applies.
+    type Earlier<'a> = (
+        &'a str,
+        Settings<'a>,
+        (u64, u16),
+        &'a [Warning<'a>],
+        (u64, u16),
+    );
+    let cases: &[Earlier<'_>] = &[
+        (
+            "a public fee kept right by hand",
+            &[
+                on,
+                ("PRISM_POOL_FEE_BPS", "200"),
+                ("PRISM_PUBLIC_POOL_FEE_BPS", "200"),
+            ],
+            (14720, 200),
+            &[&[
+                "PRISM_PUBLIC_POOL_FEE_BPS=200 is published as given",
+                FEE_AS_GIVEN[0],
+                FEE_AS_GIVEN[1],
+                FEE_AS_GIVEN[2],
+            ]],
+            (14720, 200),
+        ),
+        (
+            // What it published before this change too: 0, and now it says
+            // that it does not know.
+            "a pool fee and the earlier default of 0",
+            &[on, ("PRISM_POOL_FEE_BPS", "200")],
+            (14720, 0),
+            &[&["PRISM_PUBLIC_POOL_FEE_BPS=0 is published as given"]],
+            (14720, 200),
+        ),
+        (
+            "a public floor kept right by hand beside a fee rate",
+            &[
+                ("PRISM_PAYOUT_TARGET_FEERATE_BITS_PER_BYTE", "2"),
+                ("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS", "29440"),
+            ],
+            (29440, 0),
+            &[
+                &[
+                    "PRISM_PUBLIC_MINIMUM_PAYOUT_BITS=29440 is published as given",
+                    "the payout floor the pool applies is not known to this process",
+                    "PRISM_PAYOUT_MIN_OUTPUT_BITS",
+                    "fee-rate settings to this service",
+                ],
+                &["PRISM_PUBLIC_POOL_FEE_BPS=0 is published as given"],
+            ],
+            (29440, 0),
+        ),
+        (
+            // Without a public floor it publishes the built-in default where
+            // it published 0, which is the pool's floor only on the default
+            // fee rate.
+            "a fee rate and no public floor",
+            &[("PRISM_PAYOUT_TARGET_FEERATE_BITS_PER_BYTE", "2")],
+            (14720, 0),
+            &[&["PRISM_PUBLIC_POOL_FEE_BPS=0 is published as given"]],
+            (29440, 0),
+        ),
+        (
+            // The earlier file passes the floor, so the applied one is known.
+            "a floor that is set beside another public floor",
+            &[
+                ("PRISM_PAYOUT_MIN_OUTPUT_BITS", "24576"),
+                ("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS", "777"),
+            ],
+            (24576, 0),
+            &[
+                &["PRISM_PUBLIC_MINIMUM_PAYOUT_BITS=777 is ignored", "24576"],
+                &["PRISM_PUBLIC_POOL_FEE_BPS=0 is published as given"],
+            ],
+            (24576, 0),
+        ),
+        (
+            // No pool pays from a floor of 0.
+            "a public floor of 0",
+            &[("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS", "0")],
+            (14720, 0),
+            &[
+                &["PRISM_PUBLIC_MINIMUM_PAYOUT_BITS=0 is ignored", "14720"],
+                &["PRISM_PUBLIC_POOL_FEE_BPS=0 is published as given"],
+            ],
+            (14720, 0),
+        ),
+        (
+            "an empty .env",
+            &[],
+            (14720, 0),
+            &[&["PRISM_PUBLIC_POOL_FEE_BPS=0 is published as given"]],
+            (14720, 0),
+        ),
+    ];
+    std::thread::scope(|scope| {
+        for (name, env_file, published, expected, applied) in cases {
+            scope.spawn(move || {
+                let terms = |(floor, fee_bps): (u64, u16)| Terms::Published { floor, fee_bps };
+                let public = earlier_compose(env_file, false);
+                let log = role_start_up(TEST, name, "public", &public, terms(*published));
+                assert_public_setting_warnings(name, &log, expected);
+                let coordinator = earlier_compose(env_file, true);
+                role_start_up(TEST, name, "coordinator", &coordinator, terms(*applied));
+            });
+        }
+        // The same public values in a service that is told: the pool fee's
+        // switch at any value, here the 0 this release's Compose file passes
+        // by default, or any floor setting, and the applied value is known.
+        scope.spawn(|| {
+            let name = "the switch given as 0";
+            let environment = [
+                ("PRISM_POOL_FEE_ENABLED", "0"),
+                ("PRISM_PUBLIC_POOL_FEE_BPS", "200"),
+            ];
+            let nothing = Terms::Published {
+                floor: 14720,
+                fee_bps: 0,
+            };
+            let log = payout_terms_case(TEST, name, &environment, nothing);
+            let ignored: Warning<'_> = &["PRISM_PUBLIC_POOL_FEE_BPS=200 is ignored"];
+            assert_public_setting_warnings(name, &log, &[ignored]);
+        });
+        scope.spawn(|| {
+            let name = "a fee-rate setting given at its default";
+            let environment = [
+                ("PRISM_PAYOUT_SAFETY_MULTIPLIER", "4"),
+                ("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS", "29440"),
+            ];
+            let derived = Terms::Published {
+                floor: 14720,
+                fee_bps: 0,
+            };
+            let log = payout_terms_case(TEST, name, &environment, derived);
+            let ignored: Warning<'_> = &["PRISM_PUBLIC_MINIMUM_PAYOUT_BITS=29440 is ignored"];
+            assert_public_setting_warnings(name, &log, &[ignored]);
+        });
+    });
 }
 
 fn state(token: Option<&str>) -> ApiState {

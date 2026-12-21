@@ -333,6 +333,30 @@ pub fn pool_fee_bps_from_env() -> Result<Option<u16>> {
         Ok(None)
     }
 }
+/// Whether this process was given the pool fee's switch at all. The
+/// coordinator's `compose.yaml` entry always carries it, 0 by default; a
+/// standalone public API started from an earlier Compose file is not
+/// given it, and so cannot tell a pool without a fee from one whose fee it
+/// was not told.
+pub fn pool_fee_switch_given() -> bool {
+    optional("PRISM_POOL_FEE_ENABLED").is_some()
+}
+/// Whether this process was given any setting the payout floor comes from:
+/// the floor itself or a fee-rate setting it is derived from. With none of
+/// them `payout_floor_policy_from_env` yields the built-in default, which is
+/// the coordinator's floor only if the coordinator runs on the defaults too.
+pub fn payout_floor_settings_given() -> bool {
+    [
+        "PRISM_PAYOUT_MIN_OUTPUT_BITS",
+        "PRISM_PAYOUT_MIN_OUTPUT_SATS",
+        "PRISM_PAYOUT_P2MR_SPEND_INPUT_BYTES",
+        "PRISM_PAYOUT_TARGET_FEERATE_BITS_PER_BYTE",
+        "PRISM_PAYOUT_TARGET_FEERATE_SATS_PER_BYTE",
+        "PRISM_PAYOUT_SAFETY_MULTIPLIER",
+    ]
+    .into_iter()
+    .any(|name| optional(name).is_some())
+}
 pub(crate) fn seconds(name: &str, default: f64) -> Result<Duration> {
     let n = number(name, default)?;
     ensure!(

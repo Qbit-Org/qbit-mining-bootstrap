@@ -154,11 +154,11 @@ fn operator_bearer_token_from_env() -> anyhow::Result<Option<String>> {
     }
     Ok(token)
 }
-/// Say once, where an operator sees it whatever the log filter is, that a
-/// public setting is ignored: through the log when it prints warnings, and on
-/// standard error otherwise, which is where `check-config` and a process
+/// Say once, where an operator sees it whatever the log filter is, what
+/// became of a public setting: through the log when it prints warnings, and
+/// on standard error otherwise, which is where `check-config` and a process
 /// started without `RUST_LOG` would have dropped it.
-fn warn_ignored_public_setting(message: &str) {
+fn warn_about_public_setting(message: &str) {
     if tracing::enabled!(tracing::Level::WARN) {
         tracing::warn!("{message}");
     } else {
@@ -168,45 +168,94 @@ fn warn_ignored_public_setting(message: &str) {
 /// The minimum payout and pool fee the public API publishes: the floor and
 /// rate the payout policy applies, read through the coordinator's own readers
 /// in every start-up path. `PRISM_PUBLIC_MINIMUM_PAYOUT_BITS` and
-/// `PRISM_PUBLIC_POOL_FEE_BPS` choose nothing. A malformed one is refused as
-/// it always was; a well-formed one that says something else than the pool
-/// does is ignored with a warning and never stops start-up, since releases
-/// before this one passed `PRISM_PUBLIC_POOL_FEE_BPS=0` by default. A miner is
-/// shown the floor and fee the pool applies either way.
-fn applied_payout_terms_from_env() -> anyhow::Result<(u64, u16)> {
-    let floor = config::payout_floor_policy_from_env()?.min_output_sats()?;
-    let public_floor = config::number("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS", floor)?;
-    if public_floor != floor {
-        warn_ignored_public_setting(&format!(
-            "PRISM_PUBLIC_MINIMUM_PAYOUT_BITS={public_floor} is ignored: the public API publishes \
-             the payout floor the pool applies, {floor} (PRISM_PAYOUT_MIN_OUTPUT_BITS, or derived \
-             from the PRISM_PAYOUT_* fee-rate settings while that is unset); remove \
-             PRISM_PUBLIC_MINIMUM_PAYOUT_BITS or set it to {floor}"
+/// `PRISM_PUBLIC_POOL_FEE_BPS` choose nothing where the applied value is
+/// known. A malformed one is refused as it always was; a well-formed one that
+/// says something else than the pool does is ignored with a warning and never
+/// stops start-up, since releases before this one passed
+/// `PRISM_PUBLIC_POOL_FEE_BPS=0` by default.
+///
+/// `standalone` is the independent public service, which knows the applied
+/// values only if its environment carries the coordinator's settings. A
+/// Compose file of before this release passes it neither the pool fee nor the
+/// fee-rate settings. Given none of them it cannot know what the pool
+/// applies, so it publishes the public value as it did before, and says that
+/// it does: an operator who kept the public fee right by hand keeps
+/// publishing the right fee until the service is given the settings. The API
+/// embedded in the coordinator reads the coordinator's own environment and
+/// never does this.
+fn applied_payout_terms_from_env(standalone: bool) -> anyhow::Result<(u64, u16)> {
+    let applied_floor = config::payout_floor_policy_from_env()?.min_output_sats()?;
+    let public_floor = config::number("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS", applied_floor)?;
+    let public_floor_set = config::optional("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS").is_some();
+    // The pool applies no floor of 0, so a public 0 is never what it pays from.
+    let floor = if standalone
+        && public_floor_set
+        && public_floor > 0
+        && !config::payout_floor_settings_given()
+    {
+        warn_about_public_setting(&format!(
+            "the payout floor the pool applies is not known to this process: neither \
+             PRISM_PAYOUT_MIN_OUTPUT_BITS nor a PRISM_PAYOUT_* fee-rate setting is set here, so \
+             PRISM_PUBLIC_MINIMUM_PAYOUT_BITS={public_floor} is published as given; pass the \
+             coordinator's PRISM_PAYOUT_* floor and fee-rate settings to this service, as this \
+             release's compose.yaml does, and it publishes the applied floor"
         ));
-    }
-    let fee_bps = config::pool_fee_bps_from_env()?.unwrap_or(0);
-    let public_fee_bps = bounded("PRISM_PUBLIC_POOL_FEE_BPS", fee_bps, 0, 10_000)?;
-    if public_fee_bps != fee_bps {
-        warn_ignored_public_setting(&format!(
-            "PRISM_PUBLIC_POOL_FEE_BPS={public_fee_bps} is ignored: the public API publishes the \
-             pool fee the pool charges, {fee_bps} (PRISM_POOL_FEE_BPS while PRISM_POOL_FEE_ENABLED \
-             is on, 0 while it is off); remove PRISM_PUBLIC_POOL_FEE_BPS or set it to {fee_bps}"
+        public_floor
+    } else {
+        if public_floor != applied_floor {
+            warn_about_public_setting(&format!(
+                "PRISM_PUBLIC_MINIMUM_PAYOUT_BITS={public_floor} is ignored: the public API \
+                 publishes the payout floor the pool applies, {applied_floor} \
+                 (PRISM_PAYOUT_MIN_OUTPUT_BITS, or derived from the PRISM_PAYOUT_* fee-rate \
+                 settings while that is unset); remove PRISM_PUBLIC_MINIMUM_PAYOUT_BITS or set it \
+                 to {applied_floor}"
+            ));
+        }
+        applied_floor
+    };
+    let applied_fee_bps = config::pool_fee_bps_from_env()?.unwrap_or(0);
+    let public_fee_bps = bounded("PRISM_PUBLIC_POOL_FEE_BPS", applied_fee_bps, 0, 10_000)?;
+    let public_fee_set = config::optional("PRISM_PUBLIC_POOL_FEE_BPS").is_some();
+    let fee_bps = if standalone && public_fee_set && !config::pool_fee_switch_given() {
+        warn_about_public_setting(&format!(
+            "the pool fee the pool charges is not known to this process: \
+             PRISM_POOL_FEE_ENABLED is not set here, so PRISM_PUBLIC_POOL_FEE_BPS={public_fee_bps} \
+             is published as given; pass the coordinator's PRISM_POOL_FEE_ENABLED and \
+             PRISM_POOL_FEE_BPS to this service, as this release's compose.yaml does, and it \
+             publishes the applied fee"
         ));
-    }
+        public_fee_bps
+    } else {
+        if public_fee_bps != applied_fee_bps {
+            warn_about_public_setting(&format!(
+                "PRISM_PUBLIC_POOL_FEE_BPS={public_fee_bps} is ignored: the public API publishes \
+                 the pool fee the pool charges, {applied_fee_bps} (PRISM_POOL_FEE_BPS while \
+                 PRISM_POOL_FEE_ENABLED is on, 0 while it is off); remove \
+                 PRISM_PUBLIC_POOL_FEE_BPS or set it to {applied_fee_bps}"
+            ));
+        }
+        applied_fee_bps
+    };
     Ok((floor, fee_bps))
 }
 impl ApiConfig {
     /// Operator role: the shared API settings plus the operator credential.
+    /// This is the API embedded in the coordinator.
     pub fn from_env() -> anyhow::Result<Self> {
-        let mut config = Self::from_public_env()?;
+        let mut config = Self::api_settings_from_env(false)?;
         config.operator_bearer_token = operator_bearer_token_from_env()?;
         Ok(config)
     }
     /// Independent public role: never opens or validates operator credentials.
     pub fn from_public_env() -> anyhow::Result<Self> {
+        Self::api_settings_from_env(true)
+    }
+    /// The settings both roles share. `standalone` is the independent public
+    /// service: see `applied_payout_terms_from_env`.
+    fn api_settings_from_env(standalone: bool) -> anyhow::Result<Self> {
         let (rpc_url, rpc_user, rpc_password) = config::rpc_connection_from_env();
         let defaults = Self::default();
-        let (minimum_payout_bits, pool_fee_bps) = applied_payout_terms_from_env()?;
+        let (minimum_payout_bits, pool_fee_bps) = applied_payout_terms_from_env(standalone)?;
         let cache_max_entries =
             config::number("PRISM_PUBLIC_CACHE_MAX_ENTRIES", defaults.cache_max_entries)?;
         anyhow::ensure!(
