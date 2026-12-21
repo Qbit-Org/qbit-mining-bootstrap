@@ -2675,13 +2675,9 @@ fn verify_ctv_settlement_bundle(
                 p2mr_program_hex: manifest.precommitment.p2mr_program_hex.clone(),
                 weight: u128::from(manifest.covenant_output_value_sats),
             });
-            covered_recipients.extend(
-                manifest
-                    .precommitment
-                    .outputs
-                    .iter()
-                    .map(ctv_fanout_output_gross_recipient),
-            );
+            for output in &manifest.precommitment.outputs {
+                covered_recipients.push(ctv_fanout_output_gross_recipient(output)?);
+            }
         }
     }
 
@@ -2739,19 +2735,27 @@ fn verify_ctv_settlement_bundle(
 }
 
 /// The recipient a fanout output settles, at its gross amount: what the
-/// payout policy entitles it to before the output's fee. An output with no
-/// gross amount carries no fee, so the amount it pays is its gross amount.
-fn ctv_fanout_output_gross_recipient(output: &CtvFanoutOutput) -> SettlementRecipient {
-    SettlementRecipient {
+/// payout policy entitles it to before the output's fee.
+///
+/// The gross amount is what the per-output rule of the builder and the
+/// structure check returns (`ctv::fanout_payout_gross_amount_sats`), so the
+/// settlement check has no reading of an output's amounts of its own. The
+/// structure check has held every output to that rule before this runs; an
+/// output that broke it would be refused here with the same message.
+fn ctv_fanout_output_gross_recipient(
+    output: &CtvFanoutOutput,
+) -> Result<SettlementRecipient, PrismError> {
+    Ok(SettlementRecipient {
         recipient_id: output.recipient_id.clone(),
         order_key: output.order_key.clone(),
         p2mr_program_hex: output.p2mr_program_hex.clone(),
-        amount_sats: if output.gross_amount_sats == 0 {
-            output.amount_sats
-        } else {
-            output.gross_amount_sats
-        },
-    }
+        amount_sats: ctv::fanout_payout_gross_amount_sats(
+            format_args!("fanout output {}", output.vout),
+            output.gross_amount_sats,
+            output.fee_sats,
+            output.amount_sats,
+        )?,
+    })
 }
 
 /// Bind the settlement decision's fanout chunk list to the fanout manifests.
@@ -2796,7 +2800,7 @@ fn verify_ctv_fanout_chunks_match_manifests(
             .outputs
             .iter()
             .map(ctv_fanout_output_gross_recipient)
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, PrismError>>()?;
         listed.sort_by(settlement_recipient_cmp);
         paid.sort_by(settlement_recipient_cmp);
         if listed != paid {

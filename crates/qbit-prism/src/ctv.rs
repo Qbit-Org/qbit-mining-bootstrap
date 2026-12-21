@@ -1242,15 +1242,16 @@ fn canonical_fanout_outputs(
 
 /// The rule relating the three amounts of one fanout payout: the amount paid
 /// plus the fee withheld equals the gross amount. The builder
-/// ([`canonical_fanout_outputs`]) and the verifier ([`verify_precommitment`])
-/// both call this and nothing else, so neither can accept what the other
-/// refuses.
+/// ([`canonical_fanout_outputs`]), the structure check
+/// ([`verify_precommitment`]) and the audit verifier's settlement check all
+/// call this and nothing else, so none of them can read a payout's amounts
+/// another way, or accept what another refuses.
 ///
 /// A `gross_amount_sats` of 0 is the form written before a fanout could carry
 /// its own fee. It stands for `amount_sats`, so such a payout has no fee.
 ///
 /// Returns the gross amount. `payout` names the payout in the refusal.
-fn fanout_payout_gross_amount_sats(
+pub(crate) fn fanout_payout_gross_amount_sats(
     payout: impl std::fmt::Display,
     gross_amount_sats: u64,
     fee_sats: u64,
