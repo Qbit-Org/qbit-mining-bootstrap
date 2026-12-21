@@ -6377,6 +6377,18 @@ async fn a_drained_restart_never_stalls_the_scheduler() -> Result<()> {
         Ok(client::Control::Pause)
     ));
     let started = Instant::now();
+    // The outstanding submits settle 300 ms into the drain, counted from
+    // `started`: an instant that exists only once the driver has taken its
+    // own start, which `drain_seconds` is measured from. Neither clock the
+    // 300 ms is compared with below can therefore have started after this
+    // timer did. A timer spawned before `RestartDriver::start` had a head
+    // start on both, and a drain it ended was once reported as 0.2959 s.
+    let settle = sessions[1].outstanding.clone();
+    let settle_at = tokio::time::Instant::from_std(started + Duration::from_millis(300));
+    tokio::spawn(async move {
+        tokio::time::sleep_until(settle_at).await;
+        settle.store(0, Ordering::SeqCst);
+    });
     let mut longest_poll = Duration::ZERO;
     let mut polls = 0usize;
     let record = loop {
