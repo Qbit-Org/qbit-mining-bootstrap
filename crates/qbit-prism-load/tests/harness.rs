@@ -755,18 +755,69 @@ impl Drop for ScratchDir {
     }
 }
 
+/// How the last line of a script names the process that wrote it.
+const SCRIPT_WRITER: &str = "# written by process ";
+
+/// Creates the executable script `path` holding `body`, from a child process
+/// that has exited by the time this returns.
+///
+/// A test must never execute a file its own process has had open for
+/// writing. The tests of this binary run on parallel threads, and many of
+/// them start child processes. A descriptor one thread has open for writing
+/// is copied into the child another thread forks at that moment, and stays
+/// open there until that child execs; while any process has a file open for
+/// writing, the kernel refuses to execute it with "Text file busy"
+/// (ETXTBSY). Closing the file in the thread that wrote it does not close
+/// the copy, so `std::fs::write` followed by a launch can lose that race
+/// however carefully it is ordered.
+///
+/// Written by `sh` instead, the file is never open for writing in this
+/// process, so no fork here carries a writable descriptor for it; and the
+/// shell and its `chmod` are waited for, so nothing else has one once this
+/// returns. The shell ends the file with a comment giving its own process
+/// ID, which `no_test_executes_a_file_its_own_process_wrote` reads.
+fn write_script_from_a_child(path: &std::path::Path, body: &str) {
+    let body = body.strip_suffix('\n').unwrap_or(body);
+    let output = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            "printf '%s\\n{SCRIPT_WRITER}%s\\n' \"$2\" \"$$\" > \"$1\" && chmod 755 \"$1\""
+        ))
+        .arg("sh")
+        .arg(path)
+        .arg(body)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "writing {} from a child process: {}: {}",
+        path.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The process the last line of `script` names as its writer.
+fn script_writer(script: &std::path::Path) -> Option<u32> {
+    std::fs::read_to_string(script)
+        .ok()?
+        .lines()
+        .next_back()?
+        .strip_prefix(SCRIPT_WRITER)?
+        .parse()
+        .ok()
+}
+
 /// A stand-in for `qbit-prism-server run`: a shell script that logs one line
 /// to stderr and stays up until it is killed. It lets the process lifecycle
 /// be exercised without a database or a real server.
 fn stand_in_server(dir: &std::path::Path, stderr_line: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join("stand-in-server");
-    std::fs::write(
+    write_script_from_a_child(
         &path,
-        format!("#!/bin/sh\necho '{stderr_line}' >&2\nexec sleep 60\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\necho '{stderr_line}' >&2\nexec sleep 60\n"),
+    );
     path
 }
 
@@ -774,15 +825,47 @@ fn stand_in_server(dir: &std::path::Path, stderr_line: &str) -> std::path::PathB
 /// few milliseconds until it is killed, the way a rebuild still running
 /// after the sessions have drained keeps writing to a frontend's log.
 fn chattering_stand_in_server(dir: &std::path::Path, stderr_line: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join("chattering-stand-in-server");
-    std::fs::write(
+    write_script_from_a_child(
         &path,
-        format!("#!/bin/sh\nwhile :; do echo '{stderr_line}' >&2; sleep 0.02; done\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\nwhile :; do echo '{stderr_line}' >&2; sleep 0.02; done\n"),
+    );
     path
+}
+
+/// Every stand-in a test launches was written by another process: its last
+/// line names its writer, and that is not this process. A helper that goes
+/// back to writing its file here, with `std::fs::write` and a `chmod`, names
+/// no writer and fails this test on every run, where the "Text file busy" it
+/// would bring back fails a launch only when another thread forks at the
+/// wrong moment (see `write_script_from_a_child`).
+#[test]
+fn no_test_executes_a_file_its_own_process_wrote() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = ScratchDir::new("script-writers");
+    let scripts = [
+        stand_in_server(dir.path(), "PRISM listening (stand-in)"),
+        chattering_stand_in_server(dir.path(), "PRISM listening (stand-in)"),
+        env_echoing_stand_in_server(dir.path()),
+    ];
+    for script in &scripts {
+        let writer = script_writer(script);
+        assert!(
+            writer.is_some_and(|writer| writer != std::process::id()),
+            "{} must be written by a child process, which names itself in the last line; \
+             this process is {} and the file names {writer:?}: {:?}",
+            script.display(),
+            std::process::id(),
+            std::fs::read_to_string(script)
+        );
+        let mode = std::fs::metadata(script).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "{}", script.display());
+        // The writer's comment is the last thing in the file, so the script
+        // a test wrote is what runs.
+        let text = std::fs::read_to_string(script).unwrap();
+        assert!(text.starts_with("#!/bin/sh\n"), "{text:?}");
+        assert_eq!(text.matches(SCRIPT_WRITER).count(), 1, "{text:?}");
+    }
 }
 
 fn wait_for_log(path: &std::path::Path, needle: &str, count: usize) -> String {
@@ -6282,12 +6365,6 @@ async fn a_drained_restart_never_stalls_the_scheduler() -> Result<()> {
     let (healthy, mut healthy_control) = detached_session(0, 0, 0);
     let (draining, mut draining_control) = detached_session(1, 1, 3);
     let sessions = vec![healthy, draining];
-    // The outstanding submits settle 300 ms into the drain.
-    let settle = sessions[1].outstanding.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        settle.store(0, Ordering::SeqCst);
-    });
 
     let mut driver = RestartDriver::start(
         1,
@@ -10925,9 +11002,8 @@ fn the_initial_job_admission_defaults_to_production_and_is_bounded_at_entry() ->
 /// the value asserted is the one a real child process read from its own
 /// environment, not the one the harness meant to send.
 fn env_echoing_stand_in_server(dir: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join("env-echoing-stand-in-server");
-    std::fs::write(
+    write_script_from_a_child(
         &path,
         "#!/bin/sh\n\
          echo \"ADMISSION=${PRISM_STRATUM_MAX_PENDING_INITIAL_JOBS-unset}\" >&2\n\
@@ -10935,9 +11011,7 @@ fn env_echoing_stand_in_server(dir: &std::path::Path) -> std::path::PathBuf {
          echo \"INHERITED=${CARGO_MANIFEST_DIR-unset}\" >&2\n\
          echo READY >&2\n\
          exec sleep 60\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     path
 }
 
