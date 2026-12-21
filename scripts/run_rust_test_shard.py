@@ -90,8 +90,13 @@ TARGET_KEY = re.compile(r"([A-Za-z0-9_-]+)::(" + "|".join(KINDS) + r")::([A-Za-z
 
 # Module discovery reads raw text, comments and strings included, so it can
 # only find too much: a `mod` line in a comment adds a file, never drops one.
+# It reads the text a second time with comments blanked, because a comment
+# may stand between the tokens of a declaration. In that second reading every
+# `mod` must be a plain declaration (or the `mod.rs` of a path); one that is
+# not, such as `mod $name` in a macro, leaves the target unproven.
+COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.DOTALL)
 MODULE = re.compile(r"\bmod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*([;{])")
-MACRO_MODULE = re.compile(r"\bmod\s+\$")
+STRAY_MODULE = re.compile(r"(?<![A-Za-z0-9_#.])mod\b(?!\.rs\b)(?!\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*\s*[;{])")
 PATH_LITERAL = re.compile(r'\bpath\s*=\s*(?:"([^"]*)"|r(#*)"(.*?)"\2)')
 INCLUDE = re.compile(r'\binclude\s*!\s*[(\[{]\s*(?:"([^"\\]*)"\s*[)\]}])?')
 
@@ -207,8 +212,8 @@ def target_sources(root_file: Path) -> tuple[dict[Path, str], list[str]]:
     A superset of the real module tree: every `mod name;` is looked up beside
     the file and under each inline module of that file, every `path = "..."`
     literal that names a file is read, and so is every literal `include!`.
-    The second value lists what the walk could not follow: a module from a
-    macro variable, a computed `include!`, a `path` literal with an escape, a
+    The second value lists what the walk could not follow: a `mod` that is
+    not a plain declaration, a computed `include!`, a `path` literal with an escape, a
     file it could not read, a declared module with neither a file of its name
     nor a `path` literal that led to one. A target with any such entry is not
     proven free of gated tests.
@@ -236,9 +241,10 @@ def target_sources(root_file: Path) -> tuple[dict[Path, str], list[str]]:
             except (OSError, UnicodeDecodeError) as error:
                 unproven.append(f"{shown(path)} could not be read: {error.strerror if isinstance(error, OSError) else 'not UTF-8'}")
                 continue
-        text = texts[path]
-        if MACRO_MODULE.search(text):
-            unproven.append(f"{shown(path)} declares a module from a macro variable")
+        blanked = COMMENT.sub(" ", texts[path])
+        if STRAY_MODULE.search(blanked):
+            unproven.append(f"{shown(path)} has a `mod` that is not a plain declaration")
+        text = texts[path] + "\n" + blanked
         declared = {name for name, ending in MODULE.findall(text) if ending == ";"}
         inline = {name for name, ending in MODULE.findall(text) if ending == "{"}
         # A declaration inside `mod a { ... }` lives under a/; a `path` literal

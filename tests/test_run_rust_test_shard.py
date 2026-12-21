@@ -221,6 +221,11 @@ class RustTestShardTests(unittest.TestCase):
                 "tests/shared/fixture.rs": "mod beside;\n",
                 "tests/shared/beside.rs": gated,
             },
+            "by_commented_module": {
+                "tests/by_commented_module/main.rs": "mod /* shared fixture */ helper;\nmod // and this one\n    other;\n",
+                "tests/by_commented_module/helper.rs": clean,
+                "tests/by_commented_module/other.rs": gated,
+            },
             "by_include": {
                 "tests/by_include.rs": 'include!("support/included.rs");\n',
                 "tests/support/included.rs": gated,
@@ -298,7 +303,7 @@ class RustTestShardTests(unittest.TestCase):
         ])
         reasons = {name: selection.reasons[package, kind, name] for package, kind, name in selection.reasons}
         for name in ("direct", "by_path", "by_raw_path", "by_module", "by_inline_module", "by_path_from_a_module",
-                     "by_include", "by_rename", "dev_only"):
+                     "by_commented_module", "by_include", "by_rename", "dev_only"):
             self.assertEqual(reasons[name], "its sources name the gate crate", name)
         self.assertEqual(reasons["by_carrier"], "its sources name carrier, which hands the gate crate on")
         self.assertEqual(reasons["by_second_carrier"], "its sources name relay, which hands the gate crate on")
@@ -306,7 +311,7 @@ class RustTestShardTests(unittest.TestCase):
         self.assertEqual(reasons["relay"], "its library hands the gate crate on")
         self.assertEqual(reasons[GATE], "it is the gate crate")
         for name, why in [
-            ("macro_module", "declares a module from a macro variable"),
+            ("macro_module", "has a `mod` that is not a plain declaration"),
             ("computed_include", "includes a file that could not be found"),
             ("missing_module", "module nowhere of"), ("unreadable", "could not be read"),
             ("escaped_path", "has a path literal with an escape"), ("path_to_nowhere", "module helper of"),
@@ -317,7 +322,7 @@ class RustTestShardTests(unittest.TestCase):
         self.assertEqual(ran(shards), Counter(
             (package, kind, "" if kind == "lib" else name) for package, kind, name in selection.reasons
         ))
-        self.assertEqual(len(selection.reasons), 21)
+        self.assertEqual(len(selection.reasons), 22)
 
     def test_a_workspace_without_the_gate_crate_proves_nothing(self):
         with tempfile.TemporaryDirectory() as directory:
