@@ -2966,6 +2966,195 @@ mod tests {
             .contains("CTV hash mismatch"));
     }
 
+    /// One chunk with a built-in fee of which both recipients pay 120 sats.
+    fn sample_equal_fee_payouts() -> Vec<CtvFanoutPayout> {
+        vec![
+            CtvFanoutPayout {
+                recipient_id: "miner-a".to_string(),
+                order_key: "01".to_string(),
+                p2mr_program_hex: payout_program(1),
+                gross_amount_sats: 60_000,
+                fee_sats: 120,
+                amount_sats: 59_880,
+            },
+            CtvFanoutPayout {
+                recipient_id: "miner-b".to_string(),
+                order_key: "02".to_string(),
+                p2mr_program_hex: payout_program(2),
+                gross_amount_sats: 40_000,
+                fee_sats: 120,
+                amount_sats: 39_880,
+            },
+        ]
+    }
+
+    /// Rebuilds everything a manifest derives from its precommitment's payout
+    /// outputs, as a pool that wrote those outputs by hand would: the fanout
+    /// template, its CTV hash, leaf and covenant, a parent coinbase paying
+    /// that covenant, the witnessed fanout transaction and both commitments.
+    /// The outputs themselves and the sums the precommitment states are kept.
+    fn recommit_manifest_to_its_outputs(manifest: &mut CtvFanoutManifest) {
+        let outputs = manifest
+            .precommitment
+            .outputs
+            .iter()
+            .map(|output| TxOutputSpec {
+                amount_sats: output.amount_sats,
+                script_pubkey: hex::decode(&output.script_pubkey_hex).unwrap(),
+            })
+            .collect::<Vec<_>>();
+        let include_anchor = manifest.precommitment.anchor_vout.is_some();
+        let sequence = manifest.precommitment.fanout_sequence;
+        let unsigned_tx = unsigned_fanout_tx_for_vout_with_anchor(
+            PARENT_PREVOUT_TXID,
+            manifest.precommitment.chunk_index,
+            &outputs,
+            include_anchor,
+            manifest.precommitment.fanout_lock_time,
+            sequence,
+        );
+        let ctv_hash = default_ctv_hash_hex(&unsigned_tx, 0).unwrap();
+        let leaf_script_hex = ctv_leaf_script_hex(&ctv_hash).unwrap();
+        let p2mr_program_hex = p2mr_program_for_ctv_leaf_hex(&leaf_script_hex).unwrap();
+        let covenant_script = p2mr_script_pubkey(
+            decode_program_hex(&p2mr_program_hex, "test p2mr_program_hex").unwrap(),
+        );
+        let parent_coinbase_tx_hex =
+            coinbase_tx(manifest.covenant_output_value_sats, &covenant_script);
+        manifest.parent_coinbase_txid = parse_transaction_hex(&parent_coinbase_tx_hex, "coinbase")
+            .unwrap()
+            .txid_hex();
+        manifest.parent_coinbase_tx_hex = parent_coinbase_tx_hex;
+        manifest.parent_coinbase_vout = 0;
+        manifest.covenant_script_pubkey_hex = hex::encode(covenant_script);
+        manifest.precommitment.covenant_script_pubkey_hex = hex::encode(covenant_script);
+        manifest.precommitment.fanout_tx_template_hex = unsigned_tx;
+        manifest.precommitment.ctv_hash_hex = ctv_hash;
+        manifest.precommitment.ctv_leaf_script_hex = leaf_script_hex;
+        manifest.precommitment.p2mr_program_hex = p2mr_program_hex;
+        replace_manifest_fanout_tx(
+            manifest,
+            outputs_with_optional_anchor(&outputs, include_anchor),
+            sequence,
+        );
+        refresh_precommitment_commitments(manifest);
+    }
+
+    #[test]
+    fn ctv_fanout_manifest_rejects_net_amounts_swapped_between_recipients() {
+        let honest = sample_manifest_from_payouts(sample_equal_fee_payouts());
+        verify_ctv_fanout_manifest_structure(&honest).unwrap();
+        // The rebuild alone changes nothing, so the refusal below is for the
+        // swapped amounts and not for how this test put the manifest together.
+        let mut forged = honest.clone();
+        recommit_manifest_to_its_outputs(&mut forged);
+        assert_eq!(forged, honest);
+
+        // miner-a is paid miner-b's net amount and miner-b miner-a's, in a
+        // fanout transaction, covenant and commitments rebuilt to match.
+        forged.precommitment.outputs[0].amount_sats = 39_880;
+        forged.precommitment.outputs[1].amount_sats = 59_880;
+        recommit_manifest_to_its_outputs(&mut forged);
+
+        // No sum and no gross amount moved.
+        assert_eq!(
+            forged.precommitment.fanout_output_sum_sats,
+            honest.precommitment.fanout_output_sum_sats
+        );
+        assert_eq!(
+            forged.precommitment.fanout_fee_sats,
+            honest.precommitment.fanout_fee_sats
+        );
+        assert_eq!(
+            forged.covenant_output_value_sats,
+            honest.covenant_output_value_sats
+        );
+        for (forged, honest) in forged
+            .precommitment
+            .outputs
+            .iter()
+            .zip(&honest.precommitment.outputs)
+        {
+            assert_eq!(forged.gross_amount_sats, honest.gross_amount_sats);
+            assert_eq!(forged.fee_sats, honest.fee_sats);
+        }
+
+        let err = verify_ctv_fanout_manifest_structure(&forged)
+            .expect_err("a manifest paying miner-a miner-b's net amount verified")
+            .to_string();
+        assert!(
+            err.contains("fanout output 0 gross amount must equal amount plus fee"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn ctv_fanout_manifest_rejects_an_output_whose_net_plus_fee_is_not_its_gross() {
+        // miner-a's output pays 59_880 and carries a fee of 120. Its gross
+        // amount is in no transaction, so only the commitments follow the edit.
+        for (gross_amount_sats, case) in [
+            (59_999, "one sat under amount plus fee"),
+            (60_001, "one sat over amount plus fee"),
+        ] {
+            let mut manifest = sample_manifest_from_payouts(sample_positive_fee_payouts());
+            manifest.precommitment.outputs[0].gross_amount_sats = gross_amount_sats;
+            refresh_precommitment_commitments(&mut manifest);
+
+            let err = match verify_ctv_fanout_manifest_structure(&manifest) {
+                Ok(()) => panic!("a gross amount {case} verified"),
+                Err(err) => err.to_string(),
+            };
+            assert!(
+                err.contains("fanout output 0 gross amount must equal amount plus fee"),
+                "{case}: {err}"
+            );
+        }
+
+        // A fee that would wrap amount plus fee round to the gross amount is
+        // refused as an overflow, before any sum is looked at.
+        let mut manifest = sample_manifest_from_payouts(sample_positive_fee_payouts());
+        manifest.precommitment.outputs[0].fee_sats = u64::MAX;
+        manifest.precommitment.outputs[0].gross_amount_sats = 59_879;
+        refresh_precommitment_commitments(&mut manifest);
+        let err = verify_ctv_fanout_manifest_structure(&manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("fanout output 0 gross amount overflowed"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn ctv_fanout_manifest_rejects_a_fee_on_a_legacy_gross_output() {
+        // An output written before fees were built in has no gross amount: it
+        // reads as 0 and stands for the amount paid, so it carries no fee.
+        let mut legacy = sample_manifest();
+        for output in &mut legacy.precommitment.outputs {
+            assert_eq!(output.fee_sats, 0);
+            output.gross_amount_sats = 0;
+        }
+        refresh_precommitment_commitments(&mut legacy);
+        verify_ctv_fanout_manifest_structure(&legacy).unwrap();
+
+        // The same form with a fee on miner-a's output: every sum holds, and
+        // nothing says what the 120 sats were taken from.
+        let mut manifest = sample_manifest_from_payouts(sample_positive_fee_payouts());
+        for output in &mut manifest.precommitment.outputs {
+            output.gross_amount_sats = 0;
+        }
+        assert_eq!(manifest.precommitment.outputs[0].fee_sats, 120);
+        refresh_precommitment_commitments(&mut manifest);
+
+        let err = verify_ctv_fanout_manifest_structure(&manifest)
+            .expect_err("a fee on an output without a gross amount verified")
+            .to_string();
+        assert!(
+            err.contains("fanout output 0 gross amount must equal amount plus fee"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn ctv_fanout_manifest_rejects_parent_outpoint_mismatch() {
         let mut manifest = sample_manifest();
