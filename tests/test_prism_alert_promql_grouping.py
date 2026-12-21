@@ -1,7 +1,8 @@
 """The PromQL scenario check loads only the alert rules each scenario asserts (#976).
 
-A stand-in for promtool records every file it is handed, so these tests read
-what reaches promtool, not what the script meant to write. They need no
+It still evaluates every rule on every scenario's series, in a pass of its
+own. A stand-in for promtool records every file it is handed, so these tests
+read what reaches promtool, not what the script meant to write. They need no
 promtool; the lint job runs the script against the real one.
 """
 
@@ -13,6 +14,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -50,6 +52,11 @@ entry = {{"command": command, "paths": paths, "files": files, "pid": os.getpid()
 os.replace(record / f"{{os.getpid()}}.part", record / f"{{os.getpid()}}.json")
 if os.environ.get("FAKE_PROMTOOL_FAIL") in names:
     print("  FAILED:\\n    name: " + os.environ["FAKE_PROMTOOL_FAIL"] + ",\\n    output of the failing process")
+    sys.exit(1)
+if os.environ.get("FAKE_PROMTOOL_UNEVALUATED") in names:
+    # As promtool reports a rule that cannot be evaluated: the rule and the second, not the test.
+    print("  FAILED:\\n    rule: " + os.environ["FAKE_PROMTOOL_UNEVALUATED_RULE"]
+          + ", time: 0s, err: vector cannot contain metrics with the same labelset")
     sys.exit(1)
 if os.environ.get("FAKE_PROMTOOL_HANG") in names:
     time.sleep(60)
@@ -124,15 +131,22 @@ class PromtoolStandIn(unittest.TestCase):
         entries = [json.loads(path.read_text()) for path in sorted(self.record.glob("*.json"))]
         return [entry for entry in entries if entry["command"] == list(command)]
 
-    def handed(self) -> list[tuple[dict, dict, dict]]:
-        """Each test file handed to `promtool test rules`, with the rule file it names."""
+    def handed(self, stem: str = "scenarios-") -> list[tuple[dict, dict, dict]]:
+        """Each test file of one kind handed to `promtool test rules`, with the rule file it names."""
         files = []
         for entry in self.invocations("test", "rules"):
             for path in entry["paths"]:
-                document = entry["files"][path]
-                (rule_file,) = document["rule_files"]
-                files.append((document, entry["files"][rule_file], entry))
+                if Path(path).name.startswith(stem):
+                    document = entry["files"][path]
+                    (rule_file,) = document["rule_files"]
+                    files.append((document, entry["files"][rule_file], entry))
         return files
+
+    def whole_run(self, *arguments: str) -> tuple[int | str | None, str, str]:
+        """The script's main without a filter; the two phases that need promtool's own answers stand aside."""
+        with mock.patch.object(promql, "check_pool_wait_negative_control"), \
+                mock.patch.object(promql, "check_failed_scrape_scenarios", return_value=(0, 0)):
+            return self.main(*arguments)
 
     def write_suites(self) -> list[tuple[Path, list[dict], list[dict]]]:
         return [(promql.write_suite(self.work, f"suite-{index:02}", rules, tests), rules, tests)
@@ -213,6 +227,7 @@ class GroupingTests(PromtoolStandIn):
                                         | {frozenset({POOL_WAIT_TITLE})}))
         # One promtool process per file, so the files can run side by side.
         self.assertTrue(all(len(entry["paths"]) == 1 for entry in self.invocations("test", "rules")))
+        self.assertEqual(len(self.invocations("test", "rules")), len(sets))
 
     def test_every_expression_is_syntax_checked(self) -> None:
         # A filtered run asserts one alert; the syntax check still covers every rule.
@@ -294,6 +309,7 @@ class FilterTests(PromtoolStandIn):
         self.assertTrue(last.startswith("FILTERED RUN, not the whole suite"), last)
         self.assertIn(f"left out {len(FIXTURE)} of {len(self.tests)} scenarios", last)
         self.assertIn("the pool-wait negative control and the failed-scrape suite", last)
+        self.assertIn(f"every rule was evaluated on the series of the {len(self.pool_tests)} scenarios run alone", last)
         self.assertIn(f"; {len(self.pool_tests)} scenarios; ", last)
         self.assertIn(f"{len(RULES)} expressions; ", last)
         # Nothing of the whole suite's count line: no phase that was not run is reported.
@@ -301,6 +317,13 @@ class FilterTests(PromtoolStandIn):
         self.assertNotIn("negative-control runs failed", stdout)
         handed = [test["name"] for document, _, _ in self.handed() for test in document["tests"]]
         self.assertEqual(sorted(handed), sorted(test["name"] for test in self.pool_tests))
+        # The rules are evaluated on nothing the filter left out.
+        evaluated = {json.dumps(row, sort_keys=True) for document, _, _ in self.handed("evaluation-")
+                     for test in document["tests"] for row in test["input_series"]}
+        self.assertTrue(evaluated)
+        self.assertLessEqual(evaluated, {json.dumps(row, sort_keys=True) for test in self.pool_tests
+                                         for row in test["input_series"]})
+        self.assertEqual(len(self.handed("evaluation-")), len(RULES))
 
     def test_a_filter_matches_anywhere_in_a_scenario_name(self) -> None:
         name = FIXTURE[0]["name"]
@@ -343,6 +366,7 @@ class ProcessTests(PromtoolStandIn):
         self.assertNotIn("expressions;", result.stdout)
         # Every other file was still run, and nothing after the scenarios was.
         self.assertEqual(len(self.invocations("test", "rules")), files)
+        self.assertNotIn("rules evaluated without error", result.stdout)
         self.assertTrue(all("scenarios-" in path for entry in self.invocations("test", "rules")
                             for path in entry["paths"]))
         self.assertEqual([entry for entry in self.invocations("test", "rules")
@@ -378,6 +402,70 @@ class ProcessTests(PromtoolStandIn):
         # Nothing was started after the failure.
         self.assertEqual(len(calls), 2)
 
+    def test_a_failed_process_is_reported_when_promtool_cannot_then_be_started(self) -> None:
+        suites = self.write_suites()
+        failing = suites[0][2][0]["name"]
+        real_popen, calls, lock, refused = subprocess.Popen, [], threading.Lock(), threading.Event()
+
+        class Lingering(real_popen):
+            """The failed process's result reaches the runner only after promtool could not be started."""
+
+            def communicate(self, *arguments, **keywords):
+                result = super().communicate(*arguments, **keywords)
+                refused.wait(60)
+                time.sleep(0.2)
+                return result
+
+        def popen(*arguments, **keywords):
+            with lock:
+                calls.append(arguments)
+                first = len(calls) == 1
+            if first:
+                return Lingering(*arguments, **keywords)
+            # The first process has failed by the time the second cannot start.
+            deadline = time.monotonic() + 20
+            while not self.invocations("test", "rules"):
+                self.assertLess(time.monotonic(), deadline, "the first process never started")
+                time.sleep(0.01)
+            refused.set()
+            raise OSError("cannot start another process")
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"FAKE_PROMTOOL_FAIL": failing}), \
+                mock.patch.object(promql.subprocess, "Popen", popen), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), \
+                self.assertRaisesRegex(OSError, "cannot start another process"):
+            promql.run_test_files(str(self.promtool), [suite[0] for suite in suites], 2)
+        self.assertIn(f"name: {failing},", stderr.getvalue())
+        self.assertIn("output of the failing process", stderr.getvalue())
+        self.assertIn("exited 1", stderr.getvalue())
+        self.assertEqual(stdout.getvalue().count("FAILED"), 1)
+        self.assertEqual(len(calls), 2)
+
+    def test_a_process_stopped_when_the_run_is_cut_short_is_not_reported_as_a_failure(self) -> None:
+        suites = self.write_suites()
+        real_popen, calls, lock = subprocess.Popen, [], threading.Lock()
+
+        def popen(*arguments, **keywords):
+            with lock:
+                calls.append(arguments)
+                first = len(calls) == 1
+            if first:
+                return real_popen(*arguments, **keywords)
+            deadline = time.monotonic() + 20
+            while not self.invocations("test", "rules"):
+                self.assertLess(time.monotonic(), deadline, "the first process never started")
+                time.sleep(0.01)
+            raise OSError("cannot start another process")
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"FAKE_PROMTOOL_HANG": suites[0][2][0]["name"]}), \
+                mock.patch.object(promql.subprocess, "Popen", popen), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), \
+                self.assertRaises(OSError):
+            promql.run_test_files(str(self.promtool), [suite[0] for suite in suites], 2)
+        self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
+
     def test_the_process_count_is_derived_and_one_flag_caps_it(self) -> None:
         observed = []
 
@@ -385,7 +473,8 @@ class ProcessTests(PromtoolStandIn):
             observed.append(jobs)
             return tests
 
-        with mock.patch.object(promql, "run_scenarios", run_scenarios):
+        with mock.patch.object(promql, "run_evaluations", lambda *arguments: (0, 0)), \
+                mock.patch.object(promql, "run_scenarios", run_scenarios):
             with mock.patch.object(promql, "usable_cpus", lambda: 6):
                 for arguments in (["--jobs", "2"], ["--jobs", "64"], []):
                     self.main("--scenario-filter", "^pool wait: missing target$", *arguments)
@@ -396,6 +485,130 @@ class ProcessTests(PromtoolStandIn):
         code, _, stderr = self.main("--jobs", "0")
         self.assertEqual(code, 2)
         self.assertIn("must be at least 1", stderr)
+
+
+def reads(expression: str, series: str) -> bool:
+    """Whether a selector of the expression can return this input series, worked out here on its own.
+
+    Only a selector that names the series' metric can, and not one that
+    requires, with `label="value"`, a label value the series does not have.
+    """
+    metric, _, rest = series.partition("{")
+    labels = dict(re.findall(r'(\w+)="([^"]*)"', rest))
+    for selector in re.finditer(r"(?<![\w:])" + re.escape(metric) + r"(?![\w:])(\{[^}]*\})?", expression):
+        required = re.findall(r'(\w+)="([^"]+)"', selector.group(1) or "")
+        if all(labels.get(label) == value for label, value in required):
+            return True
+    return False
+
+
+class EvaluationPassTests(PromtoolStandIn):
+    """Every rule is evaluated on every scenario's series, asserted there or not."""
+
+    def test_every_rule_is_evaluated_each_second_on_every_scenarios_series(self) -> None:
+        code, stdout, stderr = self.whole_run()
+        self.assertEqual((code, stderr), (0, ""))
+        files = {}
+        for document, rule_file, _ in self.handed("evaluation-"):
+            self.assertEqual(document["evaluation_interval"], "1s")
+            (group,) = rule_file["groups"]
+            record, alert = group["rules"]
+            # The rule as it was loaded for every scenario: as written, and as its alert with its dwell.
+            self.assertEqual(alert, expected_alert_rule(alert["alert"]))
+            self.assertEqual(record, {"record": "prism_contract_" + alert["alert"].replace(" ", "_"),
+                                      "expr": EXPRESSIONS[alert["alert"]]})
+            self.assertNotIn(alert["alert"], files)
+            files[alert["alert"]] = document["tests"]
+        self.assertEqual(sorted(files), sorted(EXPRESSIONS))
+        for title, expression in EXPRESSIONS.items():
+            evaluated = {}
+            for test in files[title]:
+                self.assertEqual(test["interval"], "1s")
+                self.assertNotIn("alert_rule_test", test)
+                # promtool evaluates the rules up to the latest of these; the expression needs no series.
+                self.assertTrue(all(check["expr"] == "vector(1)" for check in test["promql_expr_test"]))
+                rows = frozenset((row["series"], row["values"]) for row in test["input_series"])
+                self.assertEqual(len(rows), len(test["input_series"]))
+                self.assertNotIn(rows, evaluated, "the same series twice for one rule")
+                evaluated[rows] = {check["eval_time"] for check in test["promql_expr_test"]}
+            for scenario in self.tests:
+                with self.subTest(rule=title, scenario=scenario["name"]):
+                    readable = frozenset((row["series"], row["values"]) for row in scenario["input_series"]
+                                         if reads(expression, row["series"]))
+                    self.assertIn(readable, evaluated)
+                    self.assertLessEqual({check["eval_time"] for kind in ("promql_expr_test", "alert_rule_test")
+                                          for check in scenario.get(kind, [])}, evaluated[readable])
+        # Rules that no scenario asserts are among them, and each reads series of some scenario.
+        unasserted = set(EXPRESSIONS) - {title for scenario in FIXTURE for title in scenario.get("alerts", {})}
+        self.assertTrue(unasserted)
+        self.assertIn(f"{len(RULES)} rules evaluated without error on the series each reads of "
+                      f"{len(self.tests)} scenarios", stdout)
+
+    def test_a_rule_that_cannot_be_evaluated_fails_the_run_and_names_the_rule_and_a_scenario(self) -> None:
+        # A rule no scenario asserts, failing on the series of a scenario that asserts others.
+        unasserted = sorted(set(EXPRESSIONS) - {title for test in self.tests
+                                                for title in promql.asserted_alerts(test)})
+        title, scenario = next((title, test["name"]) for title in unasserted for test in self.tests
+                               if any(reads(EXPRESSIONS[title], row["series"]) for row in test["input_series"]))
+        tests = next(tests for rules, tests in promql.evaluation_suites(EXPRESSIONS, self.alerts, self.tests)
+                     if rules[1]["alert"] == title)
+        failing = next(test["name"] for test in tests if f": {scenario}" in test["name"])
+        self.assertTrue(failing.startswith(f"{title} is evaluated on the series it reads of: {scenario}"), failing)
+        with mock.patch.dict(os.environ, {"FAKE_PROMTOOL_UNEVALUATED": failing,
+                                          "FAKE_PROMTOOL_UNEVALUATED_RULE": title}):
+            code, stdout, stderr = self.whole_run()
+        file = next(Path(path).name for entry in self.invocations("test", "rules") for path in entry["paths"]
+                    if failing in [test["name"] for test in entry["files"][path]["tests"]]
+                    and len(entry["files"][path]["tests"]) > 1)
+        self.assertEqual(code, f"1 of {len(RULES)} promtool test processes failed: {file}")
+        self.assertIn(f"rule: {title}, time: 0s, err: vector cannot contain metrics with the same labelset", stderr)
+        self.assertIn(f"FAILED    0.0 s  {title} on ", re.sub(r" +\d+\.\d s", "    0.0 s", stdout))
+        # promtool's own report does not name the test: the file's tests are run again one at a time.
+        self.assertIn(f"{file}, run one test at a time, fails in 1 of {len(tests)}:\n{failing}:\n", stderr)
+        self.assertEqual(stderr.count(scenario), 1)
+        self.assertNotIn("rules evaluated without error", stdout)
+        self.assertNotIn("expressions;", stdout)
+
+    def test_a_series_a_rule_can_read_is_never_withheld_from_it(self) -> None:
+        def found(expression):
+            return promql.selectors("a rule", expression)
+
+        for expression, series, readable in [
+            ('up{job="a"}', 'up{job="a",instance="one"}', True),
+            ('up{job="a"}', 'up{job="b",instance="one"}', False),
+            ('up{job="a"}', 'up{instance="one"}', False),
+            ('up{job="a"}', 'down{job="a"}', False),
+            ('rate(up[5m])', 'up{job="b"}', True),
+            ('up', 'up', True),
+            ('up{job="a"} or up{instance="one"}', 'up{job="b",instance="one"}', True),
+            # Only `label="value"` with a value can rule a series out.
+            ('up{job=~"a"}', 'up{job="b"}', True),
+            ('up{job!="a"}', 'up{job="a"}', True),
+            ('up{job=""}', 'up{instance="one"}', True),
+            ('up{job="a", instance=~"o.*"}', 'up{job="a",instance="two"}', True),
+            ('up {job="a"}', 'up{job="b"}', None),
+            # In doubt the rule gets the series.
+            ('up{job="a\\"b"}', 'up{job="c"}', True),
+            ('up{job="a"}', 'up{job="b\\"c"}', True),
+            ('up{job="a"}', '{__name__="up",job="b"}', True),
+            ('sum by (up) (other{job="a"})', 'up{job="b"}', True),
+        ]:
+            with self.subTest(expression=expression, series=series):
+                if readable is None:
+                    with self.assertRaises(SystemExit):
+                        found(expression)
+                else:
+                    self.assertEqual(promql.can_read(found(expression), series), readable)
+
+    def test_a_rule_that_cannot_be_evaluated_alone_is_refused(self) -> None:
+        for expression in ('{job="a"} > 0', 'a or{job="x"}', 'a > bool{job="x"}', 'up{__name__=~"u.*"}',
+                           'ALERTS{alertname="Other"}', 'ALERTS_FOR_STATE > 0', 'prism_contract_Other > 0',
+                           'label_replace(up, "a", "{", "", "")'):
+            with self.subTest(expression=expression), self.assertRaises(SystemExit) as refusal:
+                promql.evaluation_suites({"PrismOther": expression}, {"PrismOther": {}}, self.tests)
+            self.assertIn("PrismOther", str(refusal.exception.code))
+        # None of the published rules is.
+        self.assertEqual(len(promql.evaluation_suites(EXPRESSIONS, self.alerts, self.tests)), len(RULES))
 
 
 class FailedScrapeTests(PromtoolStandIn):
