@@ -751,7 +751,7 @@ async fn a_restored_node_whose_new_share_the_peer_will_never_read_never_latches(
             // The share B will never read is recorded, and kept.
             let recorded = own_share_conflicts(&restored.pool).await?;
             ensure!(
-                recorded == [ours.1.clone()],
+                recorded == [ours.1.as_str()],
                 "recovery ({first:?}) recorded {recorded:?} for the share the peer never reads"
             );
             ensure!(shares_of(&restored.pool, 0).await?.contains(&ours));
@@ -799,7 +799,7 @@ async fn a_restored_node_whose_new_share_the_peer_will_never_read_never_latches(
                 .contains("qbit_prism_peer_sync_own_log_caught_up 0"));
             let (mut cut_off, _) = sync(&restored, NodeIndex::A, &dead_url(&pair.b_url)?);
             ensure!(!cut_off.pass().await?.own_log_caught_up);
-            ensure!(own_share_conflicts(&restored.pool).await? == [ours.1.clone()]);
+            ensure!(own_share_conflicts(&restored.pool).await? == [ours.1.as_str()]);
             // And B, pulling from the restored node, never takes it.
             let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &backup.url);
             for _ in 0..3 {
@@ -858,7 +858,7 @@ async fn a_restart_with_nothing_lost_never_takes_the_peers_backlog_or_refusals_f
             .await?;
         let held = (append(&pair.a, &["held"]).await?[0], share("held").share_id);
         let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &pair.a_url);
-        pass_until(&mut on_b, async |_| Ok(shares_of(&pair.b.pool, 0).await? == [held.clone()])).await?;
+        pass_until(&mut on_b, async |_| Ok(shares_of(&pair.b.pool, 0).await? == std::slice::from_ref(&held))).await?;
         let (cursor, refused) = share_cursor(&pair.b.pool).await?;
         ensure!(old < held.0 && held.0 <= cursor && refused.is_none(), "{old} {cursor} {refused:?}");
         restart("a share below every one the peer holds").await?;
@@ -892,7 +892,7 @@ async fn a_restart_with_nothing_lost_never_takes_the_peers_backlog_or_refusals_f
             contested < rejected && rejected <= cursor && refused == Some(contested),
             "{contested} {rejected} {cursor} {refused:?}"
         );
-        ensure!(shares_of(&pair.b.pool, 0).await? == [held.clone()]);
+        ensure!(shares_of(&pair.b.pool, 0).await? == std::slice::from_ref(&held));
         // 3. Shares B has yet to read: above its cursor.
         let ahead = append(&pair.a, &["ahead1", "ahead2"]).await?;
         ensure!(ahead[0] > cursor);
