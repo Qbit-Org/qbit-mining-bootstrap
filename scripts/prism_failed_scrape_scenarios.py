@@ -21,7 +21,10 @@ import shutil
 import subprocess
 import tempfile
 
-from generate_prism_alerts import ROOT, SCRAPE_CARRIED_TITLES, SCRAPE_SECONDS, scrape_uncarried
+if __package__:
+    from .generate_prism_alerts import ROOT, SCRAPE_CARRIED_TITLES, SCRAPE_SECONDS, scrape_uncarried
+else:
+    from generate_prism_alerts import ROOT, SCRAPE_CARRIED_TITLES, SCRAPE_SECONDS, scrape_uncarried
 
 IDENTITY = {"job": "qbit-prism", "network": "mainnet"}
 # Every firing input below holds from this scrape on, so a dwell that starts
