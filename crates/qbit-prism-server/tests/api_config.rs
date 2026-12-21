@@ -800,7 +800,8 @@ fn a_public_fee_or_floor_that_contradicts_the_policy_is_ignored_with_a_warning()
     // The settings, what is published, and what each warning must name: the
     // public setting with its value, and the applied setting with its value.
     type Warning<'a> = &'a [&'a str];
-    let cases: &[(&str, Settings<'_>, (u64, u16), &[Warning<'_>])] = &[
+    type Ignored<'a> = (&'a str, Settings<'a>, (u64, u16), &'a [Warning<'a>]);
+    let cases: &[Ignored<'_>] = &[
         (
             "a public floor beside the derived one",
             &[("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS", "777")],
