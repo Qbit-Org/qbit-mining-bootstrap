@@ -6,7 +6,9 @@
 //! settlement decision than the ones it built, so that the fee accounting
 //! charges other fees. These tests do both with the public builders, the way
 //! a pool would, and take the result through `verify_audit_bundle` and
-//! through the `qbit-prism-audit-verify` binary a miner runs.
+//! through the `qbit-prism-audit-verify` binary a miner runs. Where the
+//! builders refuse what a pool could still write by hand, a test states the
+//! precommitment itself and commits to it as the builders would.
 //!
 //!   cargo test -p qbit-prism --test audit_fanout_output_fees
 
@@ -16,11 +18,13 @@ use qbit_pool_builder::{
 use qbit_prism::{
     apply_estimated_proportional_fanout_fee, audit_commitment_root_hex,
     build_audit_bundle_with_ctv_settlement_options, build_ctv_fanout_manifest_from_precommitment,
-    build_ctv_fanout_manifest_set, canonical_payout_policy_manifest_bytes,
-    estimate_ctv_fanout_fee_sats, prepare_ctv_fanout_precommitment,
-    prism_audit_commitment_leaf_hex, verify_audit_bundle, AcceptedShare, AuditBundle,
-    CtvFanoutPayout, CtvFanoutPrecommitmentInput, FanoutFeeRatePolicy, FoundBlock, PayoutPolicy,
-    PrismError, SettlementFanoutChunk, SettlementMode, SettlementModeConfig, SettlementRecipient,
+    build_ctv_fanout_manifest_set, canonical_ctv_fanout_precommitment_bytes,
+    canonical_payout_policy_manifest_bytes, estimate_ctv_fanout_fee_sats,
+    prepare_ctv_fanout_precommitment, prism_audit_commitment_leaf_hex, verify_audit_bundle,
+    verify_ctv_fanout_manifest_set, AcceptedShare, AuditBundle, CtvFanoutPayout,
+    CtvFanoutPrecommitment, CtvFanoutPrecommitmentInput, FanoutFeeRatePolicy, FoundBlock,
+    PayoutPolicy, PrismError, SettlementFanoutChunk, SettlementMode, SettlementModeConfig,
+    SettlementRecipient, CTV_FANOUT_COMMITMENT_LEAF_TAG,
 };
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, process::Command};
@@ -33,6 +37,8 @@ const CHUNK_COUNT: &str = "ctv_fanout_chunk_count";
 /// A fanout chunk in the settlement decision does not list the recipients
 /// its manifest's outputs pay.
 const CHUNK_RECIPIENTS: &str = "ctv_fanout_chunk_recipients";
+/// The fanout output at vout 0 does not pay its gross amount less its fee.
+const OUTPUT_0_NET_AMOUNT: &str = "fanout output 0 gross amount must equal amount plus fee";
 
 fn manifest_signing_key() -> ManifestSigningKey {
     ManifestSigningKey::from_seed_hex(&"42".repeat(32)).unwrap()
@@ -154,6 +160,33 @@ fn recorded_fee_sats(bundle: &AuditBundle, recipient_id: &str) -> u64 {
 /// attestation, the payout policy manifest with its commitment leaf, the
 /// settlement decision and the fee policy are those of `honest`.
 fn bundle_paying_fanout(honest: &AuditBundle, payouts: Vec<CtvFanoutPayout>) -> AuditBundle {
+    bundle_stating_fanout(honest, payouts, |_| {})
+}
+
+/// A precommitment's hash and the commitment leaf of that hash, as the
+/// builders derive them: the leaf is what the coinbase commits to.
+fn precommitment_commitments(precommitment: &CtvFanoutPrecommitment) -> (String, String) {
+    let precommitment_sha256 =
+        Sha256::digest(canonical_ctv_fanout_precommitment_bytes(precommitment).unwrap());
+    let mut leaf_preimage = CTV_FANOUT_COMMITMENT_LEAF_TAG.as_bytes().to_vec();
+    leaf_preimage.extend_from_slice(&precommitment_sha256);
+    (
+        hex::encode(precommitment_sha256),
+        hex::encode(Sha256::digest(leaf_preimage)),
+    )
+}
+
+/// [`bundle_paying_fanout`], with the precommitment the builders made for
+/// `payouts` passed through `restate` before anything commits to it. The
+/// transactions, the covenant and every sum are those of `payouts`; what
+/// `restate` writes is what the coinbase commits to and the manifest shows.
+/// A pool can do this for any field that is in no transaction, an output's
+/// gross amount among them, whether or not the builders would accept it.
+fn bundle_stating_fanout(
+    honest: &AuditBundle,
+    payouts: Vec<CtvFanoutPayout>,
+    restate: impl Fn(&mut CtvFanoutPrecommitment),
+) -> AuditBundle {
     let honest_precommitment =
         &honest.ctv_fanout_manifest_set.as_ref().unwrap().manifests[0].precommitment;
     let prepared = prepare_ctv_fanout_precommitment(CtvFanoutPrecommitmentInput {
@@ -169,10 +202,21 @@ fn bundle_paying_fanout(honest: &AuditBundle, payouts: Vec<CtvFanoutPayout>) -> 
         payouts,
     })
     .unwrap();
+    // This file's derivation of the two commitments is the builders' own.
+    assert_eq!(
+        precommitment_commitments(&prepared.precommitment),
+        (
+            prepared.precommitment_sha256_hex.clone(),
+            prepared.commitment_witness_leaf_hex.clone()
+        )
+    );
+    let mut stated = prepared.precommitment.clone();
+    restate(&mut stated);
+    let (stated_sha256_hex, stated_leaf_hex) = precommitment_commitments(&stated);
 
     let leaves = vec![
         honest.audit_commitment_leaves_hex[0].clone(),
-        prepared.commitment_witness_leaf_hex.clone(),
+        stated_leaf_hex.clone(),
     ];
     let root = audit_commitment_root_hex(&leaves).unwrap();
     let mut entitlements = honest
@@ -221,10 +265,17 @@ fn bundle_paying_fanout(honest: &AuditBundle, payouts: Vec<CtvFanoutPayout>) -> 
     )
     .unwrap();
 
+    // The set's own fields are sums and identities that restating leaves
+    // alone, so only its manifest takes the stated precommitment.
+    let mut fanout_set = build_ctv_fanout_manifest_set(vec![manifest]).unwrap();
+    fanout_set.manifests[0].precommitment = stated;
+    fanout_set.manifests[0].precommitment_sha256_hex = stated_sha256_hex;
+    fanout_set.manifests[0].commitment_witness_leaf_hex = stated_leaf_hex;
+
     let mut bundle = honest.clone();
     bundle.audit_commitment_leaves_hex = leaves;
     bundle.audit_commitment_root_hex = Some(root);
-    bundle.ctv_fanout_manifest_set = Some(build_ctv_fanout_manifest_set(vec![manifest]).unwrap());
+    bundle.ctv_fanout_manifest_set = Some(fanout_set);
     bundle.signed_coinbase_manifest = signed_coinbase_manifest;
     bundle
 }
@@ -538,4 +589,89 @@ fn audit_verify_refuses_a_fanout_chunk_list_its_manifests_do_not_pay() {
         honest.ctv_fanout_manifest_set
     );
     assert_refused(&forged, CHUNK_RECIPIENTS, "gross-amount-overstated");
+}
+
+#[test]
+fn audit_verify_refuses_net_amounts_swapped_between_fanout_recipients() {
+    // At this rate the chunk's fee is 2 sats, and its proportional split
+    // charges miner-b and miner-c 1 sat each on different gross amounts.
+    let honest = honest_bundle(Some(FanoutFeeRatePolicy::new(10, 10_000)));
+    let payouts = fanout_payouts(&honest);
+    let (miner_b, miner_c) = (&payouts[0], &payouts[1]);
+    assert_eq!(miner_b.fee_sats, miner_c.fee_sats);
+    assert_eq!(miner_b.fee_sats, recorded_fee_sats(&honest, "miner-b"));
+    assert!(miner_b.fee_sats > 0 && miner_b.amount_sats > miner_c.amount_sats);
+    assert_verifies(&honest, "honest-equal-fees");
+    assert_eq!(bundle_paying_fanout(&honest, payouts.clone()), honest);
+
+    // The fanout transaction pays miner-b what miner-c is owed and miner-c
+    // what miner-b is owed. The builders make the transactions and the
+    // covenant for those two amounts when told gross amounts that fit them;
+    // the precommitment then states the gross amounts the policy manifest
+    // entitles the two to, which is the only form the coverage accepts.
+    let mut swapped = payouts.clone();
+    swapped[0].amount_sats = miner_c.amount_sats;
+    swapped[0].gross_amount_sats = miner_c.amount_sats + miner_b.fee_sats;
+    swapped[1].amount_sats = miner_b.amount_sats;
+    swapped[1].gross_amount_sats = miner_b.amount_sats + miner_c.fee_sats;
+    let forged = bundle_stating_fanout(&honest, swapped, |precommitment| {
+        precommitment.outputs[0].gross_amount_sats = miner_b.gross_amount_sats;
+        precommitment.outputs[1].gross_amount_sats = miner_c.gross_amount_sats;
+    });
+
+    // Only the two net amounts differ from the honest bundle's fanout: every
+    // sum, gross amount and fee is the honest one, as are the policy
+    // manifest, the settlement decision and the fee policy.
+    let forged_set = forged.ctv_fanout_manifest_set.as_ref().unwrap();
+    let honest_set = honest.ctv_fanout_manifest_set.as_ref().unwrap();
+    assert_eq!(
+        forged_set.fanout_output_sum_sats,
+        honest_set.fanout_output_sum_sats
+    );
+    assert_eq!(forged_set.fanout_fee_sats, honest_set.fanout_fee_sats);
+    assert_eq!(
+        forged_set.covenant_output_value_sats,
+        honest_set.covenant_output_value_sats
+    );
+    assert_eq!(forged.payout_policy_manifest, honest.payout_policy_manifest);
+    assert_eq!(
+        forged.settlement_mode_decision,
+        honest.settlement_mode_decision
+    );
+    assert_eq!(forged.ctv_fanout_fee_policy, honest.ctv_fanout_fee_policy);
+    let forged_outputs = &forged_set.manifests[0].precommitment.outputs;
+    let honest_outputs = &honest_set.manifests[0].precommitment.outputs;
+    for (forged, honest) in forged_outputs.iter().zip(honest_outputs) {
+        assert_eq!(forged.recipient_id, honest.recipient_id);
+        assert_eq!(forged.script_pubkey_hex, honest.script_pubkey_hex);
+        assert_eq!(forged.gross_amount_sats, honest.gross_amount_sats);
+        assert_eq!(forged.fee_sats, honest.fee_sats);
+    }
+    assert_eq!(forged_outputs[0].amount_sats, honest_outputs[1].amount_sats);
+    assert_eq!(forged_outputs[1].amount_sats, honest_outputs[0].amount_sats);
+
+    // The structure check refuses the manifest set on its own.
+    match verify_ctv_fanout_manifest_set(forged_set) {
+        Err(PrismError::InvalidCtvFanoutManifest { reason }) => {
+            assert_eq!(reason, OUTPUT_0_NET_AMOUNT)
+        }
+        Err(other) => panic!("the set was refused for another reason: {other}"),
+        Ok(()) => panic!("a manifest set paying miner-b miner-c's net amount verified"),
+    }
+    // So does the bundle verifier, and the binary with the message a miner
+    // reads.
+    match verify_audit_bundle(&forged, &ledger_public_key_hex()) {
+        Err(PrismError::InvalidCtvFanoutManifest { reason }) => {
+            assert_eq!(reason, OUTPUT_0_NET_AMOUNT)
+        }
+        Err(other) => panic!("the bundle was refused for another reason: {other}"),
+        Ok(_) => panic!("a bundle paying miner-b miner-c's net amount verified"),
+    }
+    let output = run_audit_verify(&forged, "net-amounts-swapped");
+    assert!(!output.status.success(), "the binary accepted it");
+    assert!(output.stdout.is_empty(), "a report was printed");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!("qbit-prism-audit-verify: invalid CTV fanout manifest: {OUTPUT_0_NET_AMOUNT}\n")
+    );
 }
