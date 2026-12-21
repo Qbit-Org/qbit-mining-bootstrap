@@ -146,6 +146,44 @@ startup with `<NAME> must be <min>..<max>`. See
 [prism-ledger-ops.md](prism-ledger-ops.md#public-audit-artifact-admission) and
 [prism-storage-sizing.md](prism-storage-sizing.md#native-audit-body-size).
 
+## Published minimum payout and pool fee
+
+The public API tells miners two things about the payout policy:
+`minimum_payout_bits` on a miner's page, which also decides whether that page
+says a balance is due now, and `pool_fee_bps` in
+`/public/v1/mining-configuration`, which also scales a miner's estimated
+next-block reward. Both are the values the coordinator's payout policy
+applies, read from the coordinator's own settings by the API embedded in the
+coordinator and by the independent `public-api` process alike:
+
+- The minimum payout is `PRISM_PAYOUT_MIN_OUTPUT_BITS` (legacy name
+  `PRISM_PAYOUT_MIN_OUTPUT_SATS`) when one of them is set. Otherwise it is
+  derived, as the policy derives it:
+  `PRISM_PAYOUT_P2MR_SPEND_INPUT_BYTES` (default 3680) x
+  `PRISM_PAYOUT_TARGET_FEERATE_BITS_PER_BYTE` (legacy name
+  `PRISM_PAYOUT_TARGET_FEERATE_SATS_PER_BYTE`, default 1) x
+  `PRISM_PAYOUT_SAFETY_MULTIPLIER` (default 4), which is 14720 with the
+  defaults. It is never 0.
+- The pool fee is `PRISM_POOL_FEE_BPS` (0 through 10000, default 0) while
+  `PRISM_POOL_FEE_ENABLED` is on, and 0 while it is off.
+
+The `public-api` process therefore needs the same values for these settings as
+the coordinator; `compose.yaml` passes them to both services from one `.env`.
+A deployment that starts `public-api` another way must pass them too: with
+none of them set it publishes the built-in defaults, a floor of 14720 and a
+fee of 0. It does not need the fee recipient (`PRISM_POOL_FEE_ADDRESS`,
+`PRISM_POOL_FEE_P2MR_PROGRAM_HEX`) and Compose does not pass it. The settings
+are validated as the coordinator validates them, so `PRISM_POOL_FEE_BPS` set
+while `PRISM_POOL_FEE_ENABLED` is off, or a floor of 0, stops either process.
+
+`PRISM_PUBLIC_MINIMUM_PAYOUT_BITS` and `PRISM_PUBLIC_POOL_FEE_BPS` choose
+nothing. Leave them unset or empty. One that is set must equal the applied
+value: otherwise the coordinator and the `public-api` process refuse to start,
+with a message naming the public setting, the applied setting, and both
+values. An `.env` written for an earlier release that carries
+`PRISM_PUBLIC_POOL_FEE_BPS=0` beside a non-zero `PRISM_POOL_FEE_BPS` is such a
+contradiction: remove the line, or set it to the fee the pool charges.
+
 ## Share ledger partition maintenance
 
 `qbit_share_ledger` is partitioned by `share_seq` and has no DEFAULT
