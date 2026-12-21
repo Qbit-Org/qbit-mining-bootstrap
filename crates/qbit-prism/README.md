@@ -193,6 +193,18 @@ invalid CTV fanout manifest: fanout output <vout> gross amount must equal amount
 audit bundle mismatch in ctv_fanout_output_fee
 ```
 
+The recorded fee is charged from the fanout chunks the bundle's settlement
+decision lists, so that list is bound to the fanout manifests as well. The
+decision lists as many chunks as it counts, and the chunk each manifest was
+built from lists exactly the recipients that manifest's outputs pay, at their
+gross amounts. A bundle that breaks the first rule is refused with the first
+message below, one that breaks the second with the second:
+
+```text
+audit bundle mismatch in ctv_fanout_chunk_count
+audit bundle mismatch in ctv_fanout_chunk_recipients
+```
+
 The SQL schema exposes endpoint-equivalent audit reads:
 
 - `qbit_audit_share_window(anchor_job_issued_at, network_difficulty)`

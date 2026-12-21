@@ -2,8 +2,10 @@
 //!
 //! A pool signs its own bundles, so it can pay a fanout chunk's recipients
 //! anything whose sums still hold, and build the covenant, commitment leaf
-//! and coinbase to match. These tests do that with the public builders, the
-//! way a pool would, and take the result through `verify_audit_bundle` and
+//! and coinbase to match. It can also list other fanout chunks in the
+//! settlement decision than the ones it built, so that the fee accounting
+//! charges other fees. These tests do both with the public builders, the way
+//! a pool would, and take the result through `verify_audit_bundle` and
 //! through the `qbit-prism-audit-verify` binary a miner runs.
 //!
 //!   cargo test -p qbit-prism --test audit_fanout_output_fees
@@ -12,17 +14,25 @@ use qbit_pool_builder::{
     build_signed_manifest, CoinbaseBuildRequest, ManifestSigningKey, WeightedEntitlement,
 };
 use qbit_prism::{
-    audit_commitment_root_hex, build_audit_bundle_with_ctv_settlement_options,
-    build_ctv_fanout_manifest_from_precommitment, build_ctv_fanout_manifest_set,
-    prepare_ctv_fanout_precommitment, verify_audit_bundle, AcceptedShare, AuditBundle,
+    apply_estimated_proportional_fanout_fee, audit_commitment_root_hex,
+    build_audit_bundle_with_ctv_settlement_options, build_ctv_fanout_manifest_from_precommitment,
+    build_ctv_fanout_manifest_set, canonical_payout_policy_manifest_bytes,
+    estimate_ctv_fanout_fee_sats, prepare_ctv_fanout_precommitment,
+    prism_audit_commitment_leaf_hex, verify_audit_bundle, AcceptedShare, AuditBundle,
     CtvFanoutPayout, CtvFanoutPrecommitmentInput, FanoutFeeRatePolicy, FoundBlock, PayoutPolicy,
-    PrismError, SettlementMode, SettlementModeConfig,
+    PrismError, SettlementFanoutChunk, SettlementMode, SettlementModeConfig, SettlementRecipient,
 };
-use std::{fs, process::Command};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, fs, process::Command};
 
-/// What `qbit-prism-audit-verify` prints for a fanout output whose fee is
-/// not the one the payout policy manifest records for its recipient.
-const FEE_REFUSAL: &str = "audit bundle mismatch in ctv_fanout_output_fee";
+/// A fanout output's fee is not the one the payout policy manifest records
+/// for its recipient.
+const OUTPUT_FEE: &str = "ctv_fanout_output_fee";
+/// The settlement decision does not list as many fanout chunks as it counts.
+const CHUNK_COUNT: &str = "ctv_fanout_chunk_count";
+/// A fanout chunk in the settlement decision does not list the recipients
+/// its manifest's outputs pay.
+const CHUNK_RECIPIENTS: &str = "ctv_fanout_chunk_recipients";
 
 fn manifest_signing_key() -> ManifestSigningKey {
     ManifestSigningKey::from_seed_hex(&"42".repeat(32)).unwrap()
@@ -141,8 +151,8 @@ fn recorded_fee_sats(bundle: &AuditBundle, recipient_id: &str) -> u64 {
 /// instead: a fanout template and covenant for them, the commitment leaf and
 /// root that follow, a coinbase paying that covenant under the pool's own
 /// signature, and the fanout manifest spending it. The shares, the ledger
-/// attestation, the payout policy manifest, the settlement decision and the
-/// fee policy are the honest bundle's.
+/// attestation, the payout policy manifest with its commitment leaf, the
+/// settlement decision and the fee policy are those of `honest`.
 fn bundle_paying_fanout(honest: &AuditBundle, payouts: Vec<CtvFanoutPayout>) -> AuditBundle {
     let honest_precommitment =
         &honest.ctv_fanout_manifest_set.as_ref().unwrap().manifests[0].precommitment;
@@ -153,9 +163,9 @@ fn bundle_paying_fanout(honest: &AuditBundle, payouts: Vec<CtvFanoutPayout>) -> 
         coinbase_value_sats: honest_precommitment.coinbase_value_sats,
         settlement_mode: honest_precommitment.settlement_mode.clone(),
         reward_manifest_sha256_hex: honest_precommitment.reward_manifest_sha256_hex.clone(),
-        payout_policy_manifest_sha256_hex: honest_precommitment
-            .payout_policy_manifest_sha256_hex
-            .clone(),
+        payout_policy_manifest_sha256_hex: hex::encode(Sha256::digest(
+            canonical_payout_policy_manifest_bytes(&honest.payout_policy_manifest).unwrap(),
+        )),
         payouts,
     })
     .unwrap();
@@ -252,10 +262,12 @@ fn assert_verifies(bundle: &AuditBundle, label: &str) {
     );
 }
 
-fn assert_fee_refused(bundle: &AuditBundle, label: &str) {
+/// The library refuses `bundle` as a mismatch in `artifact`, and the binary
+/// refuses it with the message a miner reads for that artifact.
+fn assert_refused(bundle: &AuditBundle, artifact: &str, label: &str) {
     match verify_audit_bundle(bundle, &ledger_public_key_hex()) {
-        Err(PrismError::AuditMismatch { artifact }) => {
-            assert_eq!(artifact, "ctv_fanout_output_fee", "{label}")
+        Err(PrismError::AuditMismatch { artifact: refused }) => {
+            assert_eq!(refused, artifact, "{label}")
         }
         Err(other) => panic!("{label}: refused for another reason: {other}"),
         Ok(_) => panic!("{label}: the bundle verified"),
@@ -264,7 +276,10 @@ fn assert_fee_refused(bundle: &AuditBundle, label: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{label}: the binary accepted it");
     assert!(output.stdout.is_empty(), "{label}: a report was printed");
-    assert!(stderr.contains(FEE_REFUSAL), "{label}: stderr: {stderr}");
+    assert!(
+        stderr.contains(&format!("audit bundle mismatch in {artifact}")),
+        "{label}: stderr: {stderr}"
+    );
 }
 
 /// The forged bundle states the honest bundle's sums and policy manifest.
@@ -330,7 +345,7 @@ fn audit_verify_refuses_a_fanout_fee_the_policy_manifest_does_not_record() {
             forged_set.fanout_output_sum_sats,
             honest_set.fanout_output_sum_sats
         );
-        assert_fee_refused(&forged, &format!("fee-moved-{moved_sats}"));
+        assert_refused(&forged, OUTPUT_FEE, &format!("fee-moved-{moved_sats}"));
     }
 }
 
@@ -368,6 +383,159 @@ fn audit_verify_refuses_fanout_fees_without_a_fee_policy() {
                 .fanout_fee_sats,
             fees.iter().sum::<u64>()
         );
-        assert_fee_refused(&forged, &format!("no-fee-policy-{label}"));
+        assert_refused(&forged, OUTPUT_FEE, &format!("no-fee-policy-{label}"));
     }
+}
+
+fn fanout_chunk(chunk_index: usize, recipients: Vec<SettlementRecipient>) -> SettlementFanoutChunk {
+    SettlementFanoutChunk {
+        chunk_index,
+        recipient_count: recipients.len(),
+        amount_sats: recipients
+            .iter()
+            .map(|recipient| recipient.amount_sats)
+            .sum(),
+        recipients,
+    }
+}
+
+/// The bundle a pool gets by listing `chunks` in the settlement decision in
+/// place of the chunk it built, and charging what the fanout fee accounting
+/// makes of that list: the payout policy manifest records those fees, its
+/// commitment leaf follows, and the fanout's outputs carry them. The one
+/// fanout manifest still pays miner-b and miner-c, each its gross amount
+/// less the fee recorded for it.
+fn bundle_listing_chunks(honest: &AuditBundle, chunks: Vec<SettlementFanoutChunk>) -> AuditBundle {
+    let mut bundle = honest.clone();
+    let mut charged_sats = BTreeMap::new();
+    if let Some(fee_policy) = &bundle.ctv_fanout_fee_policy {
+        for chunk in &chunks {
+            let fees = apply_estimated_proportional_fanout_fee(
+                &chunk.recipients,
+                bundle.payout_policy_manifest.min_output_sats,
+                fee_policy,
+            )
+            .unwrap();
+            assert!(fees.carry_forward_recipients.is_empty());
+            for recipient in fees.payable_recipients {
+                charged_sats.insert(recipient.recipient_id, recipient.fee_sats);
+            }
+        }
+    }
+    let charged = |recipient_id: &str| charged_sats.get(recipient_id).copied().unwrap_or(0);
+    bundle
+        .settlement_mode_decision
+        .as_mut()
+        .unwrap()
+        .fanout_chunks = chunks;
+    for account in &mut bundle.payout_policy_manifest.accounts {
+        account.settlement_fee_sats = charged(&account.recipient_id);
+    }
+    bundle.audit_commitment_leaves_hex[0] =
+        prism_audit_commitment_leaf_hex(&bundle.reward_manifest, &bundle.payout_policy_manifest)
+            .unwrap();
+    let mut payouts = fanout_payouts(honest);
+    for payout in &mut payouts {
+        payout.fee_sats = charged(&payout.recipient_id);
+        payout.amount_sats = payout.gross_amount_sats - payout.fee_sats;
+    }
+    bundle_paying_fanout(&bundle, payouts)
+}
+
+#[test]
+fn audit_verify_refuses_a_fanout_chunk_list_its_manifests_do_not_pay() {
+    let fee_policy = FanoutFeeRatePolicy::new(1_000, 12_000);
+    let honest = honest_bundle(Some(fee_policy));
+    let decision = honest.settlement_mode_decision.as_ref().unwrap();
+    let honest_chunks = decision.fanout_chunks.clone();
+    let miner_a = decision.direct_recipients[0].clone();
+    let miner_b = honest_chunks[0].recipients[0].clone();
+    let miner_c = honest_chunks[0].recipients[1].clone();
+    assert_eq!(
+        (miner_b.recipient_id.as_str(), miner_c.recipient_id.as_str()),
+        ("miner-b", "miner-c")
+    );
+    // No share, account or output belongs to this recipient.
+    let phantom = SettlementRecipient {
+        recipient_id: "phantom".to_string(),
+        order_key: "99".to_string(),
+        p2mr_program_hex: hex::encode([9; 32]),
+        amount_sats: 1_000_000_000_000,
+    };
+    let honest_fees = (
+        recorded_fee_sats(&honest, "miner-b"),
+        recorded_fee_sats(&honest, "miner-c"),
+    );
+    // What one recipient alone in a chunk is charged: the whole fee of a
+    // one-output fanout, which is more than miner-c's share of the real one.
+    let lone_fee = estimate_ctv_fanout_fee_sats(1, &fee_policy).unwrap();
+    assert!(honest_fees.0 > 0 && honest_fees.1 > 0 && lone_fee > honest_fees.1);
+    assert_verifies(&honest, "honest-chunks");
+    // Listing the honest chunk gives the honest bundle back, so what the
+    // verifier refuses below is the chunk list and nothing else.
+    assert_eq!(
+        bundle_listing_chunks(&honest, honest_chunks.clone()),
+        honest
+    );
+    let recorded_fees = |bundle: &AuditBundle| {
+        (
+            recorded_fee_sats(bundle, "miner-b"),
+            recorded_fee_sats(bundle, "miner-c"),
+        )
+    };
+
+    // The phantom takes miner-b's fee and miner-c is listed alone in a second
+    // chunk, so miner-b pays nothing and miner-c a whole fanout's fee. One
+    // fanout manifest exists, as the decision still counts.
+    let forged = bundle_listing_chunks(
+        &honest,
+        vec![
+            fanout_chunk(0, vec![miner_b.clone(), phantom.clone()]),
+            fanout_chunk(1, vec![miner_c.clone()]),
+        ],
+    );
+    assert_eq!(recorded_fees(&forged), (0, lone_fee));
+    assert_refused(&forged, CHUNK_COUNT, "phantom-and-second-chunk");
+
+    // One chunk, as counted, that leaves miner-b out: the same two fees.
+    let forged = bundle_listing_chunks(&honest, vec![fanout_chunk(0, vec![miner_c.clone()])]);
+    assert_eq!(recorded_fees(&forged), (0, lone_fee));
+    assert_refused(&forged, CHUNK_RECIPIENTS, "recipient-left-out");
+
+    // One chunk that adds the phantom to both recipients: it is charged the
+    // fee, and neither of them any.
+    let forged = bundle_listing_chunks(
+        &honest,
+        vec![fanout_chunk(
+            0,
+            vec![miner_b.clone(), miner_c.clone(), phantom],
+        )],
+    );
+    assert_eq!(recorded_fees(&forged), (0, 0));
+    assert_refused(&forged, CHUNK_RECIPIENTS, "phantom-added");
+
+    // The honest chunk, and a second one listing miner-a, whom the coinbase
+    // pays in full: the policy manifest records a fanout fee no output takes.
+    let forged = bundle_listing_chunks(
+        &honest,
+        vec![honest_chunks[0].clone(), fanout_chunk(1, vec![miner_a])],
+    );
+    assert_eq!(recorded_fees(&forged), honest_fees);
+    assert_eq!(recorded_fee_sats(&forged, "miner-a"), lone_fee);
+    assert_refused(&forged, CHUNK_COUNT, "direct-recipient-listed");
+
+    // With no fee policy nothing is charged from the chunk list. It must
+    // still state the gross amount each output settles.
+    let honest = honest_bundle(None);
+    let mut miner_b_overstated = miner_b;
+    miner_b_overstated.amount_sats += 1;
+    let forged = bundle_listing_chunks(
+        &honest,
+        vec![fanout_chunk(0, vec![miner_b_overstated, miner_c])],
+    );
+    assert_eq!(
+        forged.ctv_fanout_manifest_set,
+        honest.ctv_fanout_manifest_set
+    );
+    assert_refused(&forged, CHUNK_RECIPIENTS, "gross-amount-overstated");
 }

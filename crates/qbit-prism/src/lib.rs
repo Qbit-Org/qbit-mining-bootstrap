@@ -2675,18 +2675,13 @@ fn verify_ctv_settlement_bundle(
                 p2mr_program_hex: manifest.precommitment.p2mr_program_hex.clone(),
                 weight: u128::from(manifest.covenant_output_value_sats),
             });
-            covered_recipients.extend(manifest.precommitment.outputs.iter().map(|output| {
-                SettlementRecipient {
-                    recipient_id: output.recipient_id.clone(),
-                    order_key: output.order_key.clone(),
-                    p2mr_program_hex: output.p2mr_program_hex.clone(),
-                    amount_sats: if output.gross_amount_sats == 0 {
-                        output.amount_sats
-                    } else {
-                        output.gross_amount_sats
-                    },
-                }
-            }));
+            covered_recipients.extend(
+                manifest
+                    .precommitment
+                    .outputs
+                    .iter()
+                    .map(ctv_fanout_output_gross_recipient),
+            );
         }
     }
 
@@ -2699,6 +2694,8 @@ fn verify_ctv_settlement_bundle(
             artifact: "ctv_settlement_coverage",
         });
     }
+
+    verify_ctv_fanout_chunks_match_manifests(decision, fanout_set)?;
 
     // Coverage ties each fanout output's gross amount to its recipient's
     // on-chain entitlement, and the manifest structure ties the amount paid
@@ -2739,6 +2736,76 @@ fn verify_ctv_settlement_bundle(
         }
     }
     Ok(entitlements)
+}
+
+/// The recipient a fanout output settles, at its gross amount: what the
+/// payout policy entitles it to before the output's fee. An output with no
+/// gross amount carries no fee, so the amount it pays is its gross amount.
+fn ctv_fanout_output_gross_recipient(output: &CtvFanoutOutput) -> SettlementRecipient {
+    SettlementRecipient {
+        recipient_id: output.recipient_id.clone(),
+        order_key: output.order_key.clone(),
+        p2mr_program_hex: output.p2mr_program_hex.clone(),
+        amount_sats: if output.gross_amount_sats == 0 {
+            output.amount_sats
+        } else {
+            output.gross_amount_sats
+        },
+    }
+}
+
+/// Bind the settlement decision's fanout chunk list to the fanout manifests.
+///
+/// The fanout fee accounting charges recipients from the decision's chunk
+/// list: a chunk's fee follows from how many recipients it lists, and is
+/// split between them by their amounts. The builder makes one manifest from
+/// each chunk, under the chunk's index. So the decision must list exactly as
+/// many chunks as it counts, and the chunk a manifest was made from must list
+/// the recipients that manifest's outputs pay, at their gross amounts, and no
+/// other. A chunk list that named a recipient no output pays, left one out,
+/// or was split differently from the manifests would move the fee between
+/// recipients while every output still carried the fee the policy manifest
+/// records for it.
+fn verify_ctv_fanout_chunks_match_manifests(
+    decision: &SettlementModeDecision,
+    fanout_set: Option<&CtvFanoutManifestSet>,
+) -> Result<(), PrismError> {
+    if decision.fanout_chunks.len() != decision.fanout_chunk_count {
+        return Err(PrismError::AuditMismatch {
+            artifact: "ctv_fanout_chunk_count",
+        });
+    }
+    // The caller has matched the set's manifest count with the decision's
+    // chunk count, and a set's manifests carry the indices 0..count once
+    // each. With as many chunks as manifests, every manifest finding a chunk
+    // under its own index leaves no chunk without a manifest.
+    for manifest in fanout_set.iter().flat_map(|set| &set.manifests) {
+        let mut listed = decision
+            .fanout_chunks
+            .iter()
+            .find(|chunk| {
+                u32::try_from(chunk.chunk_index) == Ok(manifest.precommitment.chunk_index)
+            })
+            .ok_or(PrismError::AuditMismatch {
+                artifact: "ctv_fanout_chunk_recipients",
+            })?
+            .recipients
+            .clone();
+        let mut paid = manifest
+            .precommitment
+            .outputs
+            .iter()
+            .map(ctv_fanout_output_gross_recipient)
+            .collect::<Vec<_>>();
+        listed.sort_by(settlement_recipient_cmp);
+        paid.sort_by(settlement_recipient_cmp);
+        if listed != paid {
+            return Err(PrismError::AuditMismatch {
+                artifact: "ctv_fanout_chunk_recipients",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Enforce the committed coinbase output policy against the built coinbase.
