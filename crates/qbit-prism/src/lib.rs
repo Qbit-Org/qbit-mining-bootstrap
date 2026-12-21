@@ -2699,6 +2699,45 @@ fn verify_ctv_settlement_bundle(
             artifact: "ctv_settlement_coverage",
         });
     }
+
+    // Coverage ties each fanout output's gross amount to its recipient's
+    // on-chain entitlement, and the manifest structure ties the amount paid
+    // to that gross amount less the output's fee. What is left is the fee:
+    // it must be the one the policy manifest records for that recipient,
+    // which is what the fanout fee accounting charged it, and nothing when
+    // the bundle carries no fee policy.
+    if let Some(fanout_set) = fanout_set {
+        let recorded_fee_sats = policy_manifest
+            .accounts
+            .iter()
+            .map(|account| {
+                (
+                    (
+                        account.recipient_id.as_str(),
+                        account.order_key.as_str(),
+                        account.p2mr_program_hex.as_str(),
+                    ),
+                    account.settlement_fee_sats,
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        for output in fanout_set
+            .manifests
+            .iter()
+            .flat_map(|manifest| &manifest.precommitment.outputs)
+        {
+            let recipient = (
+                output.recipient_id.as_str(),
+                output.order_key.as_str(),
+                output.p2mr_program_hex.as_str(),
+            );
+            if recorded_fee_sats.get(&recipient) != Some(&output.fee_sats) {
+                return Err(PrismError::AuditMismatch {
+                    artifact: "ctv_fanout_output_fee",
+                });
+            }
+        }
+    }
     Ok(entitlements)
 }
 

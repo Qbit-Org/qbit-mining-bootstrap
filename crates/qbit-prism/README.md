@@ -180,6 +180,19 @@ distribution, not from the bundle being verified. `--expected-coinbase-value-sat
 is optional for compatibility, but production verification should pass the
 independently computed subsidy-plus-fees value.
 
+For a block settled through CTV fanouts the verifier binds every fanout output
+to its own recipient, not only the chunk's sums. An output pays its recipient's
+gross on-chain amount less the output's fee, and that fee is the one the payout
+policy manifest records for the recipient (`settlement_fee_sats`): nothing when
+the bundle carries no fanout fee policy. A bundle that breaks the first rule is
+refused with the first message below, one that breaks the second with the
+second:
+
+```text
+invalid CTV fanout manifest: fanout output <vout> gross amount must equal amount plus fee
+audit bundle mismatch in ctv_fanout_output_fee
+```
+
 The SQL schema exposes endpoint-equivalent audit reads:
 
 - `qbit_audit_share_window(anchor_job_issued_at, network_difficulty)`

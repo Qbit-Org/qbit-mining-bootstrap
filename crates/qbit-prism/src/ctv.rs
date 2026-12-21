@@ -546,9 +546,10 @@ pub fn build_ctv_fanout_manifest_set(
 /// This recomputes the CTV hash, P2MR covenant program, witness leaf, and
 /// precommitment hash from the manifest's own bytes and checks every field
 /// against them — fanout matches the committed template, the parent coinbase
-/// output is the covenant for that template, the payouts plus any built-in fee
-/// equal the covenant value, CPFP anchors appear only on zero-fee fanouts,
-/// output ordering is canonical, and so on.
+/// output is the covenant for that template, each payout's amount plus its fee
+/// equals its gross amount, the payouts plus any built-in fee equal the
+/// covenant value, CPFP anchors appear only on zero-fee fanouts, output
+/// ordering is canonical, and so on.
 ///
 /// **It does not prove the parent coinbase was mined.** Every input here is
 /// supplied by whoever assembled the manifest, so a fully self-consistent
@@ -1103,6 +1104,15 @@ fn verify_precommitment(precommitment: &CtvFanoutPrecommitment) -> Result<(), Pr
                 "fanout output {index} amount must be positive"
             )));
         }
+        // The sums below hold for any split of a chunk's value between its
+        // recipients. This is what ties one output's amount to its own gross
+        // amount and fee.
+        fanout_payout_gross_amount_sats(
+            format_args!("fanout output {index}"),
+            output.gross_amount_sats,
+            output.fee_sats,
+            output.amount_sats,
+        )?;
         let key = (
             output.order_key.clone(),
             output.recipient_id.clone(),
@@ -1200,21 +1210,12 @@ fn canonical_fanout_outputs(
                     "fanout payout amount must be positive",
                 ));
             }
-            let gross_amount_sats = if payout.gross_amount_sats == 0 {
-                payout.amount_sats
-            } else {
-                payout.gross_amount_sats
-            };
-            if payout
-                .amount_sats
-                .checked_add(payout.fee_sats)
-                .ok_or_else(|| invalid_ctv_manifest("fanout payout gross amount overflowed"))?
-                != gross_amount_sats
-            {
-                return Err(invalid_ctv_manifest(
-                    "fanout payout gross amount must equal amount plus fee",
-                ));
-            }
+            let gross_amount_sats = fanout_payout_gross_amount_sats(
+                "fanout payout",
+                payout.gross_amount_sats,
+                payout.fee_sats,
+                payout.amount_sats,
+            )?;
             let p2mr_program =
                 decode_program_hex(&payout.p2mr_program_hex, "payout p2mr_program_hex")?;
             let key = (
@@ -1237,6 +1238,38 @@ fn canonical_fanout_outputs(
             })
         })
         .collect()
+}
+
+/// The rule relating the three amounts of one fanout payout: the amount paid
+/// plus the fee withheld equals the gross amount. The builder
+/// ([`canonical_fanout_outputs`]) and the verifier ([`verify_precommitment`])
+/// both call this and nothing else, so neither can accept what the other
+/// refuses.
+///
+/// A `gross_amount_sats` of 0 is the form written before a fanout could carry
+/// its own fee. It stands for `amount_sats`, so such a payout has no fee.
+///
+/// Returns the gross amount. `payout` names the payout in the refusal.
+fn fanout_payout_gross_amount_sats(
+    payout: impl std::fmt::Display,
+    gross_amount_sats: u64,
+    fee_sats: u64,
+    amount_sats: u64,
+) -> Result<u64, PrismError> {
+    let gross_amount_sats = if gross_amount_sats == 0 {
+        amount_sats
+    } else {
+        gross_amount_sats
+    };
+    let amount_plus_fee_sats = amount_sats
+        .checked_add(fee_sats)
+        .ok_or_else(|| invalid_ctv_manifest(format!("{payout} gross amount overflowed")))?;
+    if amount_plus_fee_sats != gross_amount_sats {
+        return Err(invalid_ctv_manifest(format!(
+            "{payout} gross amount must equal amount plus fee"
+        )));
+    }
+    Ok(gross_amount_sats)
 }
 
 fn is_zero_u64(value: &u64) -> bool {
