@@ -231,6 +231,19 @@ class RustTestShardTests(unittest.TestCase):
             "macro_module": {"tests/macro_module.rs": "macro_rules! declare { ($name:ident) => { mod $name; } }\n"},
             "computed_include": {"tests/computed_include.rs": 'include!(concat!(env!("OUT_DIR"), "/made.rs"));\n'},
             "missing_module": {"tests/missing_module.rs": "mod nowhere;\n"},
+            # Rust reads the escape as a slash; the walk does not decode it.
+            "escaped_path": {
+                "tests/escaped_path.rs": '#[path = "support\\x2fescaped.rs"]\nmod escaped;\n',
+                "tests/support/escaped.rs": gated,
+                # A file of the module's own name must not stand in for it.
+                "tests/escaped.rs": clean,
+            },
+            "path_to_nowhere": {"tests/path_to_nowhere.rs": '#[path = "support/absent.rs"]\nmod helper;\n'},
+            # One literal leads to a file; it cannot stand for both modules.
+            "one_path_two_modules": {
+                "tests/one_path_two_modules.rs": '#[path = "support/clean.rs"]\nmod first;\nmod second;\n',
+                "tests/support/clean.rs": clean,
+            },
             "unreadable": {"tests/unreadable.rs": "mod binary;\n", "tests/binary.rs": ""},
             # Proven free of the gate: each names only crates that cannot hand it on.
             "plain": {
@@ -296,13 +309,15 @@ class RustTestShardTests(unittest.TestCase):
             ("macro_module", "declares a module from a macro variable"),
             ("computed_include", "includes a file that could not be found"),
             ("missing_module", "module nowhere of"), ("unreadable", "could not be read"),
+            ("escaped_path", "has a path literal with an escape"), ("path_to_nowhere", "module helper of"),
+            ("one_path_two_modules", "module first of"),
         ]:
             self.assertTrue(reasons[name].startswith("not proven: "), name)
             self.assertIn(why, reasons[name])
         self.assertEqual(ran(shards), Counter(
             (package, kind, "" if kind == "lib" else name) for package, kind, name in selection.reasons
         ))
-        self.assertEqual(len(selection.reasons), 18)
+        self.assertEqual(len(selection.reasons), 21)
 
     def test_a_workspace_without_the_gate_crate_proves_nothing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -374,6 +389,14 @@ class RustTestShardTests(unittest.TestCase):
         # target heavier than another.
         self.assertLessEqual(max(loads) - min(loads), max(durations.seconds.values()))
         self.assertEqual(durations.weight(("qbit-prism-server", "test", "new_0")), durations.default)
+        # Each shard runs its heaviest target first, which carries the build
+        # the shard shares, and the rest by name.
+        for index, shard in enumerate(plan.shards):
+            self.assertEqual(shard[0], heaviest[[owners[target] for target in heaviest].index(index)])
+            self.assertEqual(shard[1:], sorted(shard[1:]))
+            first = shard_commands(plan, index)[0]
+            self.assertEqual((first[4], first[5][2:]), shard[0][:2])
+            self.assertIn(first[6], (shard[0][2], "--"))
         self.assertLessEqual(
             max(loads) - min(loads), 0.1 * sum(loads) / count,
             "the checked-in weights no longer balance: refresh them",

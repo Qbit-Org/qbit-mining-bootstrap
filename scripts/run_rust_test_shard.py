@@ -22,7 +22,9 @@ states. The numbers are true of those runs only. To renew them, download the
     python3 scripts/run_rust_test_shard.py --refresh-durations <log> [<log> ...]
 
 Each command prints one `rust-test-shard-duration:` line, which the shard log
-keeps. A command's seconds include whatever it had to build first.
+keeps. A command's seconds include whatever it had to build first, so each
+shard runs its heaviest target first: the build the shard's targets share
+then lands on a target that keeps its shard.
 
 Failures. Every command of the shard runs. The failures are printed together
 at the end and the exit status is that of the first failing command.
@@ -205,8 +207,11 @@ def target_sources(root_file: Path) -> tuple[dict[Path, str], list[str]]:
     A superset of the real module tree: every `mod name;` is looked up beside
     the file and under each inline module of that file, every `path = "..."`
     literal that names a file is read, and so is every literal `include!`.
-    The second value lists what the walk could not follow; a target with any
-    such entry is not proven free of gated tests.
+    The second value lists what the walk could not follow: a module from a
+    macro variable, a computed `include!`, a `path` literal with an escape, a
+    file it could not read, a declared module with neither a file of its name
+    nor a `path` literal that led to one. A target with any such entry is not
+    proven free of gated tests.
     """
     texts: dict[Path, str] = {}
     unproven: list[str] = []
@@ -239,7 +244,14 @@ def target_sources(root_file: Path) -> tuple[dict[Path, str], list[str]]:
         # A declaration inside `mod a { ... }` lives under a/; a `path` literal
         # is relative to the file's directory, or to such an inline directory.
         directories = [module_dir, path.parent]
-        literals = [plain or raw for plain, _, raw in PATH_LITERAL.findall(text)]
+        literals = []
+        for plain, _, raw in PATH_LITERAL.findall(text):
+            if "\\" in plain:
+                # An escape may spell any path; this walk does not decode it.
+                unproven.append(f"{shown(path)} has a path literal with an escape")
+            else:
+                literals.append(plain or raw)
+        followed = set()
         for directory in directories:
             for name in sorted(inline):
                 if (directory / name).is_dir() and directory / name not in directories:
@@ -250,6 +262,7 @@ def target_sources(root_file: Path) -> tuple[dict[Path, str], list[str]]:
                     directories.append(candidate)
                 elif candidate.is_file():
                     # A file named by `path` resolves its own modules like a mod.rs.
+                    followed.add(literal)
                     pending.append((candidate, candidate.parent))
                     pending.append((candidate, candidate.with_suffix("")))
         found = set()
@@ -261,9 +274,10 @@ def target_sources(root_file: Path) -> tuple[dict[Path, str], list[str]]:
                     if candidate.is_file():
                         found.add(name)
                         pending.append((candidate, directory / name))
-        # With a `path` literal in the file, a declaration without a file of
-        # its own name is the one the literal names.
-        missing[path] = missing.get(path, set() if literals else declared) - found
+        # A declaration without a file of its own name is one that a `path`
+        # literal names: each needs a literal that led to a file.
+        absent = missing.get(path, declared) - found
+        missing[path] = set() if len(absent) <= len(followed) else absent
         for literal in INCLUDE.findall(text):
             candidate = path.parent / literal
             if not literal or not candidate.is_file():
@@ -400,13 +414,21 @@ def plan_shards(metadata: dict, count: int, durations: Durations, gated: set[tup
         lightest = min(range(count), key=lambda shard: (loads[shard], shard))
         loads[lightest] += durations.weight(target)
         shards[lightest].append(target)
-    return Plan([sorted(shard) for shard in shards], loads, selection, durations)
+    # Each shard runs its heaviest target first and the rest by name. The
+    # first command builds what the whole shard shares, and its seconds say
+    # so; the heaviest targets never share a shard, so that build stays on
+    # the same few targets from one refresh to the next.
+    ordered = []
+    for shard in shards:
+        first = min(shard, key=lambda target: (-durations.weight(target), target), default=None)
+        ordered.append([target for target in [first] if target] + sorted(set(shard) - {first}))
+    return Plan(ordered, loads, selection, durations)
 
 
 def target_commands(targets: list[Target]) -> list[tuple[Target, str, list[str]]]:
-    """Each target's ordinary command and, for a key of IGNORED, its --ignored one."""
+    """Each target's ordinary command and, for a key of IGNORED, its --ignored one, in the given order."""
     commands = []
-    for package, kind, name in sorted(targets):
+    for package, kind, name in targets:
         command = ["cargo", "test", "--locked", "-p", package, f"--{kind}"]
         if kind != "lib":
             command.append(name)
