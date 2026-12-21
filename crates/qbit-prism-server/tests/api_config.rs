@@ -157,6 +157,11 @@ fn malformed_api_settings_fail_without_silent_fallback() {
         ("PRISM_PUBLIC_POOL_FEE_BPS", "fee-bps-value"),
         ("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS", "payout-bits-value"),
         ("PRISM_PAYOUT_MIN_OUTPUT_SATS", "legacy-sats-value"),
+        ("PRISM_PAYOUT_MIN_OUTPUT_BITS", "0"),
+        ("PRISM_PAYOUT_TARGET_FEERATE_BITS_PER_BYTE", "0"),
+        ("PRISM_PAYOUT_SAFETY_MULTIPLIER", "safety-value"),
+        ("PRISM_PAYOUT_SAFETY_MULTIPLIER", "18446744073709551615"),
+        ("PRISM_POOL_FEE_ENABLED", "maybe-fee"),
         ("PRISM_PUBLIC_READ_STATEMENT_TIMEOUT_SECONDS", "-100000"),
         ("PRISM_PUBLIC_READ_STATEMENT_TIMEOUT_SECONDS", "86401"),
         (
@@ -267,9 +272,11 @@ fn operator_token_file_and_nondefault_settings_are_parsed_at_startup() {
             ("PRISM_OPERATOR_BEARER_TOKEN_FILE", token_file),
             ("PRISM_HEALTH_REFRESH_SECONDS", "6"),
             ("PRISM_STRATUM_PORT", "3350"),
+            ("PRISM_POOL_FEE_ENABLED", "1"),
+            ("PRISM_POOL_FEE_BPS", "150"),
             ("PRISM_PUBLIC_POOL_FEE_BPS", "150"),
+            ("PRISM_PAYOUT_MIN_OUTPUT_BITS", "777"),
             ("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS", "777"),
-            ("PRISM_PAYOUT_MIN_OUTPUT_BITS", "invalid-but-shadowed"),
             ("PRISM_PUBLIC_READ_STATEMENT_TIMEOUT_SECONDS", "7"),
             ("PRISM_POSTGRES_READ_CONCURRENCY", "9"),
             ("PRISM_PUBLIC_CACHE_ENABLED", "off"),
@@ -392,6 +399,465 @@ fn public_role_never_opens_operator_credentials() {
         "{error}"
     );
     assert!(!error.contains(MISSING), "{error}");
+}
+
+/// What the public role needs to start, besides the settings under test.
+const PUBLIC_ROLE: [(&str, &str); 4] = [
+    ("PRISM_PUBLIC_STRATUM_URL", "stratum+tcp://127.0.0.1:3340"),
+    (
+        "PRISM_DATABASE_URL",
+        "postgresql://operator@127.0.0.1:1/offline",
+    ),
+    ("PRISM_PUBLIC_API_BIND", "127.0.0.1"),
+    ("PRISM_PUBLIC_API_PORT", "0"),
+];
+/// What the coordinator's configuration needs besides them.
+const COORDINATOR_ROLE: [(&str, &str); 4] = [
+    (
+        "PRISM_DATABASE_URL",
+        "postgresql://operator@127.0.0.1:1/offline",
+    ),
+    ("PRISM_ALLOW_TEST_SIGNING_SEEDS", "1"),
+    ("PRISM_RUNTIME_WORKERS", "2"),
+    ("QBIT_CHAIN", "regtest"),
+];
+/// The floor and fee settings as `compose.yaml` renders them for
+/// `prism-public-api` from an `.env` that sets none of them.
+const COMPOSE_DEFAULTS: [(&str, &str); 10] = [
+    ("PRISM_PAYOUT_MIN_OUTPUT_BITS", ""),
+    ("PRISM_PAYOUT_MIN_OUTPUT_SATS", ""),
+    ("PRISM_PAYOUT_P2MR_SPEND_INPUT_BYTES", "3680"),
+    ("PRISM_PAYOUT_TARGET_FEERATE_BITS_PER_BYTE", "1"),
+    ("PRISM_PAYOUT_TARGET_FEERATE_SATS_PER_BYTE", "1"),
+    ("PRISM_PAYOUT_SAFETY_MULTIPLIER", "4"),
+    ("PRISM_POOL_FEE_ENABLED", "0"),
+    ("PRISM_POOL_FEE_BPS", ""),
+    ("PRISM_PUBLIC_POOL_FEE_BPS", ""),
+    ("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS", ""),
+];
+
+/// One case's settings: the whole of what is under test in a child's
+/// environment.
+type Settings<'a> = &'a [(&'a str, &'a str)];
+
+/// What a start-up with one set of floor and fee settings must come to.
+#[derive(Clone, Copy)]
+enum Terms<'a> {
+    /// The minimum payout and pool fee the public API publishes.
+    Published { floor: u64, fee_bps: u16 },
+    /// Start-up is refused, and the refusal names every one of these.
+    Refused(&'a [&'a str]),
+}
+
+/// The child side of `payout_terms_case`: one role's start-up, in a process
+/// whose whole environment is that case's settings.
+fn observe_payout_terms(case: &str) {
+    let case: serde_json::Value = serde_json::from_str(case).unwrap();
+    let refused: Option<Vec<&str>> = case["refused"]
+        .as_array()
+        .map(|names| names.iter().map(|name| name.as_str().unwrap()).collect());
+    let refusal = |error: anyhow::Error| {
+        let error = format!("{error:#}");
+        let names = refused
+            .as_ref()
+            .unwrap_or_else(|| panic!("start-up was refused: {error}"));
+        for name in names {
+            assert!(error.contains(name), "{name} is not named: {error}");
+        }
+    };
+    let (floor, fee_bps) = (case["floor"].as_u64(), case["fee_bps"].as_u64());
+    if case["role"] == "coordinator" {
+        // The payout policy the coordinator pays by.
+        match Config::from_env() {
+            Ok(config) => {
+                assert!(refused.is_none(), "the coordinator's configuration loaded");
+                let policy = config.payout_policy;
+                assert_eq!(policy.min_output_sats().ok(), floor);
+                let applied = policy.pool_fee_policy.map_or(0, |fee| fee.fee_bps);
+                assert_eq!(Some(u64::from(applied)), fee_bps);
+            }
+            Err(error) => refusal(error),
+        }
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // The real public entry point, stopped as soon as it is serving.
+    let (_stop, shutdown) = tokio::sync::watch::channel(true);
+    let started = runtime.block_on(public_service::run_from_env(shutdown));
+    let config = match (started, ApiConfig::from_public_env()) {
+        (Ok(()), Ok(config)) => config,
+        (Err(error), Err(same)) => {
+            assert_eq!(format!("{error:#}"), format!("{same:#}"));
+            return refusal(error);
+        }
+        (started, config) => panic!(
+            "the entry point and its configuration disagree: {:?} and {:?}",
+            started.err(),
+            config.err()
+        ),
+    };
+    assert!(refused.is_none(), "the public service started");
+    assert_eq!(Some(config.minimum_payout_bits), floor);
+    assert_eq!(Some(u64::from(config.pool_fee_bps)), fee_bps);
+    // What a miner is served: the fee in the mining configuration.
+    let (status, _, body) = runtime.block_on(async {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://invalid@127.0.0.1:1/invalid")
+            .unwrap();
+        let state = ApiState::new(
+            pool,
+            config,
+            std::sync::Arc::new(qbit_prism_server::metrics::Metrics::default()),
+        );
+        let (public, _) = public_service::router(state, public_service::ServiceConfig::default());
+        request(&public, "GET", "/public/v1/mining-configuration", None).await
+    });
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        body["configurations"][0]["pool_fee_bps"].as_u64(),
+        fee_bps,
+        "{body}"
+    );
+}
+
+/// Start the independent public service on `settings`, as `test`'s child,
+/// and then load the coordinator's configuration on the same settings: the
+/// public values are the ones the payout policy applies, and a start-up the
+/// public role refuses for an applied setting the coordinator refuses too.
+fn payout_terms_case(test: &str, name: &str, settings: Settings<'_>, expected: Terms<'_>) {
+    let fee_on = settings
+        .iter()
+        .any(|(name, value)| *name == "PRISM_POOL_FEE_ENABLED" && *value == "1");
+    for role in ["public", "coordinator"] {
+        let mut environment: Vec<(&str, &str)> = settings.to_vec();
+        if role == "public" {
+            environment.extend(PUBLIC_ROLE);
+        } else {
+            // A refusal of a public value is the API's, not the policy's.
+            if let Terms::Refused(names) = expected {
+                if names.iter().any(|name| name.starts_with("PRISM_PUBLIC_")) {
+                    continue;
+                }
+            }
+            environment.extend(COORDINATOR_ROLE);
+            if fee_on {
+                // The recipient only the coordinator is given.
+                environment.extend(&pool_fee::ZERO_BPS_POOL_FEE[2..]);
+            }
+        }
+        let case = match expected {
+            Terms::Published { floor, fee_bps } => {
+                serde_json::json!({"role": role, "floor": floor, "fee_bps": fee_bps})
+            }
+            Terms::Refused(names) => serde_json::json!({"role": role, "refused": names}),
+        };
+        let output = child(test, &case.to_string(), &environment);
+        assert!(
+            output.status.success(),
+            "{name} ({role}): {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// Every case at once, each in children of its own: a public service that
+/// starts takes a few seconds to stop.
+fn payout_terms_cases(test: &str, cases: &[(&str, Settings<'_>, Terms<'_>)]) {
+    std::thread::scope(|scope| {
+        for (name, settings, expected) in cases {
+            scope.spawn(move || payout_terms_case(test, name, settings, *expected));
+        }
+    });
+}
+
+/// The minimum payout on a miner's page is the floor the payout policy
+/// applies, in the standalone service too: derived from the fee-rate settings
+/// while no floor is set, and never the 0 that would call every balance due.
+#[test]
+fn the_public_service_shows_the_applied_payout_floor() {
+    const TEST: &str = "the_public_service_shows_the_applied_payout_floor";
+    if let Ok(case) = std::env::var(CASE) {
+        return observe_payout_terms(&case);
+    }
+    let floor = |floor| Terms::Published { floor, fee_bps: 0 };
+    let cases: &[(&str, Settings<'_>, Terms<'_>)] = &[
+        ("nothing set", &[], floor(14720)),
+        ("the Compose defaults", &COMPOSE_DEFAULTS, floor(14720)),
+        (
+            "a non-default fee rate",
+            &[
+                ("PRISM_PAYOUT_P2MR_SPEND_INPUT_BYTES", "1000"),
+                ("PRISM_PAYOUT_TARGET_FEERATE_BITS_PER_BYTE", "3"),
+                ("PRISM_PAYOUT_SAFETY_MULTIPLIER", "5"),
+            ],
+            floor(15000),
+        ),
+        (
+            "the fee rate's legacy name",
+            &[("PRISM_PAYOUT_TARGET_FEERATE_SATS_PER_BYTE", "2")],
+            floor(29440),
+        ),
+        (
+            "a floor that is set",
+            &[
+                ("PRISM_PAYOUT_MIN_OUTPUT_BITS", "24576"),
+                ("PRISM_PAYOUT_TARGET_FEERATE_BITS_PER_BYTE", "3"),
+            ],
+            floor(24576),
+        ),
+        (
+            "the floor's legacy name",
+            &[("PRISM_PAYOUT_MIN_OUTPUT_SATS", "777")],
+            floor(777),
+        ),
+        (
+            "both names of the floor",
+            &[
+                ("PRISM_PAYOUT_MIN_OUTPUT_BITS", "1"),
+                ("PRISM_PAYOUT_MIN_OUTPUT_SATS", "777"),
+            ],
+            floor(1),
+        ),
+        (
+            "a public floor that says the same",
+            &[
+                ("PRISM_PAYOUT_MIN_OUTPUT_BITS", "24576"),
+                ("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS", "24576"),
+            ],
+            floor(24576),
+        ),
+        (
+            "a floor of 0",
+            &[("PRISM_PAYOUT_MIN_OUTPUT_BITS", "0")],
+            Terms::Refused(&["PRISM_PAYOUT_MIN_OUTPUT_BITS"]),
+        ),
+        (
+            "a malformed floor",
+            &[("PRISM_PAYOUT_MIN_OUTPUT_BITS", "floor-value")],
+            Terms::Refused(&["PRISM_PAYOUT_MIN_OUTPUT_BITS"]),
+        ),
+        (
+            "a derived floor past the range",
+            &[("PRISM_PAYOUT_SAFETY_MULTIPLIER", "18446744073709551615")],
+            Terms::Refused(&["PRISM_PAYOUT_SAFETY_MULTIPLIER"]),
+        ),
+    ];
+    payout_terms_cases(TEST, cases);
+}
+
+/// The published pool fee is the rate the pool charges, not a setting of the
+/// public API's own.
+#[test]
+fn the_public_fee_is_the_applied_pool_fee() {
+    const TEST: &str = "the_public_fee_is_the_applied_pool_fee";
+    if let Ok(case) = std::env::var(CASE) {
+        return observe_payout_terms(&case);
+    }
+    let fee = |fee_bps| Terms::Published {
+        floor: 14720,
+        fee_bps,
+    };
+    let on = ("PRISM_POOL_FEE_ENABLED", "1");
+    let cases: &[(&str, Settings<'_>, Terms<'_>)] = &[
+        ("a rate", &[on, ("PRISM_POOL_FEE_BPS", "150")], fee(150)),
+        (
+            "a rate beside Compose's empty public value",
+            &[
+                on,
+                ("PRISM_POOL_FEE_BPS", "150"),
+                ("PRISM_PUBLIC_POOL_FEE_BPS", ""),
+            ],
+            fee(150),
+        ),
+        (
+            "a public fee that says the same",
+            &[
+                on,
+                ("PRISM_POOL_FEE_BPS", "150"),
+                ("PRISM_PUBLIC_POOL_FEE_BPS", "150"),
+            ],
+            fee(150),
+        ),
+        ("no rate", &[on], fee(0)),
+        ("an empty rate", &[on, ("PRISM_POOL_FEE_BPS", "")], fee(0)),
+        (
+            "the highest rate",
+            &[on, ("PRISM_POOL_FEE_BPS", "10000")],
+            fee(10000),
+        ),
+        (
+            "a rate past the range",
+            &[on, ("PRISM_POOL_FEE_BPS", "10001")],
+            Terms::Refused(&["PRISM_POOL_FEE_BPS"]),
+        ),
+        (
+            "a malformed rate",
+            &[on, ("PRISM_POOL_FEE_BPS", "fee-rate")],
+            Terms::Refused(&["PRISM_POOL_FEE_BPS"]),
+        ),
+    ];
+    payout_terms_cases(TEST, cases);
+}
+
+/// With the pool fee off the pool charges nothing, whatever rate is written
+/// beside the switch: the coordinator refuses that rate, and so does the
+/// public role rather than publish it.
+#[test]
+fn the_public_fee_is_zero_when_the_pool_fee_is_off() {
+    const TEST: &str = "the_public_fee_is_zero_when_the_pool_fee_is_off";
+    if let Ok(case) = std::env::var(CASE) {
+        return observe_payout_terms(&case);
+    }
+    let no_fee = Terms::Published {
+        floor: 14720,
+        fee_bps: 0,
+    };
+    let cases: &[(&str, Settings<'_>, Terms<'_>)] = &[
+        ("no switch", &[], no_fee),
+        ("the switch off", &[("PRISM_POOL_FEE_ENABLED", "0")], no_fee),
+        (
+            "the switch off beside a public fee of 0",
+            &[
+                ("PRISM_POOL_FEE_ENABLED", "0"),
+                ("PRISM_PUBLIC_POOL_FEE_BPS", "0"),
+            ],
+            no_fee,
+        ),
+        (
+            "a rate with the switch off",
+            &[
+                ("PRISM_POOL_FEE_ENABLED", "0"),
+                ("PRISM_POOL_FEE_BPS", "250"),
+            ],
+            Terms::Refused(&["PRISM_POOL_FEE_ENABLED", "PRISM_POOL_FEE_BPS"]),
+        ),
+        (
+            "a rate with no switch",
+            &[("PRISM_POOL_FEE_BPS", "250")],
+            Terms::Refused(&["PRISM_POOL_FEE_ENABLED", "PRISM_POOL_FEE_BPS"]),
+        ),
+        (
+            "a malformed switch",
+            &[
+                ("PRISM_POOL_FEE_ENABLED", "maybe"),
+                ("PRISM_POOL_FEE_BPS", "250"),
+            ],
+            Terms::Refused(&["PRISM_POOL_FEE_ENABLED"]),
+        ),
+    ];
+    payout_terms_cases(TEST, cases);
+}
+
+/// A public value that says something else than the pool applies stops the
+/// process: the standalone service at its entry point, and the coordinator
+/// with its embedded API at `check-config`, which loads the list `run` loads.
+#[test]
+fn a_public_fee_or_floor_that_contradicts_the_policy_is_refused() {
+    const TEST: &str = "a_public_fee_or_floor_that_contradicts_the_policy_is_refused";
+    if let Ok(case) = std::env::var(CASE) {
+        return observe_payout_terms(&case);
+    }
+    const FLOOR: &[&str] = &[
+        "PRISM_PUBLIC_MINIMUM_PAYOUT_BITS",
+        "PRISM_PAYOUT_MIN_OUTPUT_BITS",
+    ];
+    const FEE: &[&str] = &[
+        "PRISM_PUBLIC_POOL_FEE_BPS",
+        "PRISM_POOL_FEE_BPS",
+        "PRISM_POOL_FEE_ENABLED",
+    ];
+    let on = ("PRISM_POOL_FEE_ENABLED", "1");
+    let cases: &[(&str, Settings<'_>, &[&str])] = &[
+        (
+            "a public floor beside the derived one",
+            &[("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS", "777")],
+            FLOOR,
+        ),
+        (
+            "a public floor of 0",
+            &[("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS", "0")],
+            FLOOR,
+        ),
+        (
+            "the derived floor beside a floor that is set",
+            &[
+                ("PRISM_PAYOUT_MIN_OUTPUT_BITS", "24576"),
+                ("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS", "14720"),
+            ],
+            FLOOR,
+        ),
+        (
+            "a public fee of 0 beside a rate",
+            &[
+                on,
+                ("PRISM_POOL_FEE_BPS", "150"),
+                ("PRISM_PUBLIC_POOL_FEE_BPS", "0"),
+            ],
+            FEE,
+        ),
+        (
+            "a public fee with the pool fee off",
+            &[("PRISM_PUBLIC_POOL_FEE_BPS", "150")],
+            FEE,
+        ),
+        (
+            "a public fee past the range",
+            &[
+                on,
+                ("PRISM_POOL_FEE_BPS", "150"),
+                ("PRISM_PUBLIC_POOL_FEE_BPS", "10001"),
+            ],
+            &["PRISM_PUBLIC_POOL_FEE_BPS"],
+        ),
+    ];
+    let check_config = |settings: Settings<'_>| {
+        Command::new(env!("CARGO_BIN_EXE_qbit-prism-server"))
+            .arg("check-config")
+            .env_clear()
+            .envs(COORDINATOR_ROLE)
+            .envs(pool_fee::ZERO_BPS_POOL_FEE)
+            .envs(settings.iter().copied())
+            .output()
+            .unwrap()
+    };
+    for (name, settings, names) in cases {
+        payout_terms_case(TEST, name, settings, Terms::Refused(names));
+        let refused = check_config(settings);
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{name}: check-config passed");
+        for named in *names {
+            assert!(
+                error.contains(named),
+                "{name}: {named} is not named: {error}"
+            );
+        }
+    }
+    // The same settings without the contradiction, and with a public value
+    // that agrees, are a configuration `check-config` accepts.
+    let agreeing: [Settings<'_>; 3] = [
+        &[],
+        &[on, ("PRISM_POOL_FEE_BPS", "150")],
+        &[
+            on,
+            ("PRISM_POOL_FEE_BPS", "150"),
+            ("PRISM_PUBLIC_POOL_FEE_BPS", "150"),
+            ("PRISM_PAYOUT_MIN_OUTPUT_BITS", "24576"),
+            ("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS", "24576"),
+        ],
+    ];
+    for settings in agreeing {
+        let accepted = check_config(settings);
+        assert!(
+            accepted.status.success(),
+            "{settings:?}: {}",
+            String::from_utf8_lossy(&accepted.stderr)
+        );
+    }
 }
 
 fn state(token: Option<&str>) -> ApiState {

@@ -40,7 +40,9 @@ pub struct ApiConfig {
     pub stratum_port: u16,
     pub instance_id: String,
     pub pool_name: String,
+    /// The pool fee rate the payout policy applies; 0 while the fee is off.
     pub pool_fee_bps: u16,
+    /// The payout floor the payout policy applies.
     pub minimum_payout_bits: u64,
     pub explorer_block_url: Option<String>,
     pub explorer_tx_url: Option<String>,
@@ -152,6 +154,32 @@ fn operator_bearer_token_from_env() -> anyhow::Result<Option<String>> {
     }
     Ok(token)
 }
+/// The minimum payout and pool fee the public API publishes: the floor and
+/// rate the payout policy applies, read through the coordinator's own readers
+/// in every start-up path. `PRISM_PUBLIC_MINIMUM_PAYOUT_BITS` and
+/// `PRISM_PUBLIC_POOL_FEE_BPS` choose nothing: one that is set and says
+/// something else than the pool does is refused, so a miner is never shown a
+/// floor or a fee the pool does not apply.
+fn applied_payout_terms_from_env() -> anyhow::Result<(u64, u16)> {
+    let floor = config::payout_floor_policy_from_env()?.min_output_sats()?;
+    let public_floor = config::number("PRISM_PUBLIC_MINIMUM_PAYOUT_BITS", floor)?;
+    anyhow::ensure!(
+        public_floor == floor,
+        "PRISM_PUBLIC_MINIMUM_PAYOUT_BITS is {public_floor} but the pool pays out from {floor}: \
+         the payout floor is PRISM_PAYOUT_MIN_OUTPUT_BITS, or derived from the PRISM_PAYOUT_* \
+         fee-rate settings while that is unset; unset PRISM_PUBLIC_MINIMUM_PAYOUT_BITS or set \
+         it to {floor}"
+    );
+    let fee_bps = config::pool_fee_bps_from_env()?.unwrap_or(0);
+    let public_fee_bps = bounded("PRISM_PUBLIC_POOL_FEE_BPS", fee_bps, 0, 10_000)?;
+    anyhow::ensure!(
+        public_fee_bps == fee_bps,
+        "PRISM_PUBLIC_POOL_FEE_BPS is {public_fee_bps} but the pool charges {fee_bps}: the pool \
+         fee is PRISM_POOL_FEE_BPS while PRISM_POOL_FEE_ENABLED is on, and 0 while it is off; \
+         unset PRISM_PUBLIC_POOL_FEE_BPS or set it to {fee_bps}"
+    );
+    Ok((floor, fee_bps))
+}
 impl ApiConfig {
     /// Operator role: the shared API settings plus the operator credential.
     pub fn from_env() -> anyhow::Result<Self> {
@@ -163,17 +191,7 @@ impl ApiConfig {
     pub fn from_public_env() -> anyhow::Result<Self> {
         let (rpc_url, rpc_user, rpc_password) = config::rpc_connection_from_env();
         let defaults = Self::default();
-        let minimum_payout_bits = match [
-            "PRISM_PUBLIC_MINIMUM_PAYOUT_BITS",
-            "PRISM_PAYOUT_MIN_OUTPUT_BITS",
-            "PRISM_PAYOUT_MIN_OUTPUT_SATS",
-        ]
-        .into_iter()
-        .find(|name| config::optional(name).is_some())
-        {
-            Some(name) => config::number(name, 0u64)?,
-            None => 0,
-        };
+        let (minimum_payout_bits, pool_fee_bps) = applied_payout_terms_from_env()?;
         let cache_max_entries =
             config::number("PRISM_PUBLIC_CACHE_MAX_ENTRIES", defaults.cache_max_entries)?;
         anyhow::ensure!(
@@ -189,7 +207,7 @@ impl ApiConfig {
             stratum_port: config::number("PRISM_STRATUM_PORT", defaults.stratum_port)?,
             instance_id: config::value("PRISM_INSTANCE_ID", "prism"),
             pool_name: config::value("PRISM_PUBLIC_POOL_NAME", "PRISM"),
-            pool_fee_bps: bounded("PRISM_PUBLIC_POOL_FEE_BPS", 0u16, 0, 10_000)?,
+            pool_fee_bps,
             minimum_payout_bits,
             explorer_block_url: config::optional("PRISM_PUBLIC_EXPLORER_BLOCK_URL_PREFIX"),
             explorer_tx_url: config::optional("PRISM_PUBLIC_EXPLORER_TX_URL_PREFIX"),
