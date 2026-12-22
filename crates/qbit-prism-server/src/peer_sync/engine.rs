@@ -249,7 +249,9 @@ struct StreamState {
     /// The pass now running read this stream on the peer to its end
     /// ([`PeerSync::stream_done`]). False from the start of every pass, so a
     /// pass that never reaches the peer, fails, or refuses it leaves every
-    /// stream's state marked as what an earlier pass saw.
+    /// stream's state marked as what an earlier pass saw, and so does a
+    /// pass that could not read this stream: landed blocks and prepared
+    /// jobs behind a held sync barrier with no mark to read them up to.
     read_this_pass: bool,
     last_success: Option<chrono::DateTime<chrono::Utc>>,
     /// Consecutive passes whose apply of this stream's rows failed.
@@ -1503,12 +1505,27 @@ impl PeerSync {
         }
         // The sync_seq streams stop at the mark read at the sync barrier;
         // while a writer holds it, the last mark stands.
-        if let Some(position) = bounded(peer::sync_barrier(connection)).await? {
+        let barrier = bounded(peer::sync_barrier(connection)).await?;
+        if let Some(position) = barrier {
             self.safe_sync_mark = self.safe_sync_mark.max(position);
         }
         let Some(safe) = self.safe_sync_mark else {
-            self.stream_done(BLOCKS, 0);
-            self.stream_done(PREPARED, 0);
+            // No mark, so neither stream can be read. Why there is none
+            // decides what that says of them.
+            if barrier.is_some() {
+                // The barrier was free and the peer has never drawn a
+                // sync_seq: it holds no landed block and no prepared job to
+                // pull, which is a reading.
+                self.stream_done(BLOCKS, 0);
+                self.stream_done(PREPARED, 0);
+            }
+            // Otherwise a peer writer held the barrier and this connection
+            // has no earlier mark: the first pass, or the first on a new
+            // connection or path, when the peer may hold any number of rows
+            // this node lacks. Nothing was read, so nothing is reported:
+            // both streams stay as the last pass that read them left them,
+            // not read this pass, and their lag goes on growing from when
+            // they were last caught up.
             return Ok(());
         };
         // Landed blocks, each whole and in order: one that fails to apply
@@ -1729,7 +1746,9 @@ impl PeerSync {
 /// other case the last time that held is all that is known, so the lag is the
 /// time since then, or since start before it first did, whatever the last
 /// `lag_rows` was: it grows while the peer is unreachable or refused, while
-/// passes fail, and while the stream is behind or fails to apply.
+/// passes fail, while the stream is behind or fails to apply, and while a
+/// pass cannot read the stream at all (landed blocks and prepared jobs
+/// behind a held sync barrier with no mark).
 fn lag_since_caught_up(
     state: &StreamState,
     read_the_peer: bool,

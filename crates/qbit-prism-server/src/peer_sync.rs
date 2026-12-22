@@ -62,14 +62,15 @@ pub struct PeerSyncStatus {
 pub struct TableSyncStatus {
     /// Peer-originated rows the last pull of this table saw on the peer
     /// and this node does not hold yet: the last reading, not the peer's
-    /// rows now, while passes do not read the peer (it is unreachable or
-    /// refused, or they fail).
+    /// rows now, while passes do not read this table (the peer is
+    /// unreachable or refused, they fail, or a peer writer holds the sync
+    /// barrier and there is no mark to read landed blocks and prepared
+    /// jobs up to).
     pub lag_rows: u64,
     /// Seconds since this table was last fully caught up with the peer, or
     /// since start before it first was. Zero only when the latest pass read
-    /// the peer and found nothing of this table left to pull; it grows
-    /// while the peer is unreachable or refused and while passes fail,
-    /// whatever `lag_rows` last read.
+    /// this table on the peer and found nothing of it left to pull; it
+    /// grows while passes do not read it, whatever `lag_rows` last read.
     pub lag_seconds: f64,
     /// When a pull of this table last completed.
     pub last_success: Option<chrono::DateTime<chrono::Utc>>,
