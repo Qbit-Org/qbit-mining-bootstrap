@@ -1049,6 +1049,400 @@ pub struct MetricsScrape {
     /// [`AccountedSeries::key`]; see [`SeriesSample`] for when a missing
     /// series is a zero and when it is unknown.
     pub series: BTreeMap<String, SeriesSample>,
+    /// The counters the template-churn block reads; see [`ChurnCounters`].
+    pub churn: ChurnCounters,
+}
+
+/// The server family whose `_count` is one per refresh that published
+/// rebuilt work, labelled by what triggered it and how its window was
+/// acquired (`docs/prism-native-metrics.md`).
+pub const REFRESH_FAMILY: &str = "qbit_prism_refresh_seconds";
+/// The `trigger` of a refresh that rebuilt work for a changed template and
+/// for none of the reasons the server names ahead of it.
+pub const TEMPLATE_TRIGGER: &str = "template";
+/// The server's counter of jobs it delivered to sessions.
+pub const JOB_DELIVERIES_FAMILY: &str = "qbit_prism_job_delivery_successes_total";
+
+/// What one scrape says about republications and job deliveries
+/// (`--template-changes-per-minute`). As for [`SeriesSample`], a family the
+/// scrape declares (its `# TYPE` line) with no line for a series is a real
+/// zero for that process, because the server samples a series on its first
+/// observation; a family the scrape does not declare is a server without
+/// it, and unknown.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ChurnCounters {
+    /// Whether the scrape declared [`REFRESH_FAMILY`].
+    pub refreshes_declared: bool,
+    /// `qbit_prism_refresh_seconds_count`, summed over `acquisition`, by
+    /// `trigger`; only the triggers the scrape carried a line for.
+    pub refreshes_by_trigger: BTreeMap<String, f64>,
+    /// Whether the scrape declared [`JOB_DELIVERIES_FAMILY`].
+    pub job_deliveries_declared: bool,
+    /// `qbit_prism_job_delivery_successes_total`, when the scrape had it.
+    pub job_deliveries: Option<f64>,
+}
+
+impl ChurnCounters {
+    /// Refreshes published under `trigger` since the process started; `None`
+    /// when the server does not export the family.
+    pub fn refreshes(&self, trigger: &str) -> Option<f64> {
+        self.refreshes_declared.then(|| {
+            self.refreshes_by_trigger
+                .get(trigger)
+                .copied()
+                .unwrap_or(0.0)
+        })
+    }
+
+    /// Jobs delivered since the process started; `None` when the server does
+    /// not export the counter.
+    pub fn deliveries(&self) -> Option<f64> {
+        self.job_deliveries
+            .or(self.job_deliveries_declared.then_some(0.0))
+    }
+}
+
+/// Read [`ChurnCounters`] from a `/metrics` body into `scrape.churn`.
+pub fn parse_churn_counters(body: &str, scrape: &mut MetricsScrape) {
+    let counters = &mut scrape.churn;
+    for line in body.lines() {
+        let line = line.trim();
+        if let Some(declaration) = line.strip_prefix("# TYPE ") {
+            match declaration.split_whitespace().next().unwrap_or_default() {
+                REFRESH_FAMILY => counters.refreshes_declared = true,
+                JOB_DELIVERIES_FAMILY => counters.job_deliveries_declared = true,
+                _ => {}
+            }
+            continue;
+        }
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let Some(value) = sample_value(line) else {
+            continue;
+        };
+        let name = line.split(['{', ' ']).next().unwrap_or_default();
+        if name == JOB_DELIVERIES_FAMILY {
+            counters.job_deliveries = Some(value);
+        } else if name.strip_prefix(REFRESH_FAMILY) == Some("_count") {
+            if let Some(trigger) = label(line, "trigger") {
+                *counters.refreshes_by_trigger.entry(trigger).or_insert(0.0) += value;
+            }
+        }
+    }
+}
+
+/// A counter's increase over a phase on one frontend, or why it is unknown.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct CounterDelta {
+    pub count: Option<f64>,
+    pub unavailable_reason: Option<String>,
+}
+
+impl CounterDelta {
+    pub fn unknown(reason: String) -> Self {
+        Self {
+            count: None,
+            unavailable_reason: Some(reason),
+        }
+    }
+}
+
+/// [`series_delta_across_restarts`] for one counter `read` from each scrape:
+/// one segment per process, each bracketed by its own scrapes. A failed
+/// scrape, a server that does not export the counter, a counter that went
+/// backwards or an unbracketed restart leaves it unknown, never zero
+/// (EP-OBSERVABILITY); a counter that did not move is a real zero.
+pub fn counter_delta_across_restarts(
+    what: &str,
+    read: impl Fn(&MetricsScrape) -> Option<f64>,
+    before: &MetricsScrape,
+    splits: &[&AckSplit],
+    after: &MetricsScrape,
+    restarts: usize,
+) -> CounterDelta {
+    let pairs = match segment_pairs(before, splits, after, restarts) {
+        Ok(pairs) => pairs,
+        Err(reason) => return CounterDelta::unknown(reason),
+    };
+    let mut count = 0.0;
+    for (from, to) in pairs {
+        if !from.ok || !to.ok {
+            return CounterDelta::unknown(format!(
+                "a /metrics scrape bracketing the phase failed: {}",
+                to.error
+                    .as_deref()
+                    .or(from.error.as_deref())
+                    .unwrap_or("no reason recorded")
+            ));
+        }
+        let (Some(from_value), Some(to_value)) = (read(from), read(to)) else {
+            return CounterDelta::unknown(format!("the frontend's /metrics did not export {what}"));
+        };
+        if to_value < from_value {
+            return CounterDelta::unknown(format!(
+                "{what} went backwards between two scrapes without a recorded restart"
+            ));
+        }
+        count += to_value - from_value;
+    }
+    CounterDelta {
+        count: Some(count),
+        unavailable_reason: None,
+    }
+}
+
+/// One read of the issued-job table, on the database's own clock.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct JobTableReading {
+    /// `count(*)` of `qbit_prism_jobs`.
+    pub rows: i64,
+    /// `pg_total_relation_size('qbit_prism_jobs')`: heap, indexes and TOAST.
+    pub total_relation_bytes: i64,
+    /// The server's `clock_timestamp()` when the statement ran.
+    pub read_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// The two limits of one read of the job table.
+///
+/// The server cancels the scan after `statement_timeout`, and a scan the
+/// server cancelled has ended before the read returns. `read_limit` is the
+/// harness's own, for the whole read, and is longer: it fires only when the
+/// pool had no connection for a while or the connection stopped answering.
+/// When it does, the harness gives the connection up and closes it. The
+/// server may then still be running the statement, for at most what is left
+/// of its `statement_timeout`, inside the phase that follows; such a read
+/// says its statistics were not published, and that phase is marked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JobTableLimits {
+    pub statement_timeout: Duration,
+    pub read_limit: Duration,
+}
+
+impl Default for JobTableLimits {
+    /// What every run uses: the server gives a scan 10 s, and the harness
+    /// gives the whole read 15 s.
+    fn default() -> Self {
+        Self {
+            statement_timeout: Duration::from_secs(10),
+            read_limit: Duration::from_secs(15),
+        }
+    }
+}
+
+/// One read of the job table at a phase boundary: what it read, and whether
+/// its own traces were put out of the phases' way.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobTableRead {
+    /// The reading, or why there is none.
+    pub reading: std::result::Result<JobTableReading, String>,
+    /// `Ok` when the read's backend published its statistics before the
+    /// read returned, so the WAL its scan wrote is already in `pg_stat_wal`
+    /// and cannot be counted in a later phase. `Err` says why that is not
+    /// known to have happened: the WAL records, bytes and full-page images
+    /// of the scan may then surface in the `database_counters` of the phase
+    /// that follows the read. A read whose scan failed can still be `Ok`
+    /// here: a cancelled scan has pruned what it reached.
+    pub statistics_published: std::result::Result<(), String>,
+}
+
+impl JobTableRead {
+    /// Why the phase that follows this read cannot be shown free of it, or
+    /// `None` when it can.
+    pub fn leak_reason(&self, which: &str) -> Option<String> {
+        self.statistics_published.as_ref().err().map(|reason| {
+            format!(
+                "{which} read of the job table did not publish its own statistics ({reason}), \
+                 so the WAL its scan wrote may be counted in the phase that follows it"
+            )
+        })
+    }
+}
+
+/// Read [`JobTableRead`]. Private on purpose: the only callers are
+/// [`phase_database_start`] and [`phase_database_end`], which fix where the
+/// read sits against a phase's counters, so no caller can put it between a
+/// phase's two counter reads.
+///
+/// The read is a scan, and a scan can prune expired rows and write WAL,
+/// also when it is cancelled half way. Whatever the scan did, the read ends
+/// its own transaction and waits for that, then publishes its backend's
+/// statistics (`pg_stat_force_next_flush()`, PostgreSQL 15 and later) and
+/// waits for that too, where PostgreSQL would otherwise publish them up to
+/// ten seconds later, inside the phase that follows.
+///
+/// The connection it reads on goes back to the pool on one path only: the
+/// read ended its transaction and published, and said so ([`ReadConnection`]).
+/// On every other exit, the harness's own time limit cutting the read off
+/// included, the connection is closed. So no later statement of the pool
+/// can run inside this read's transaction, with its lock held, its
+/// `statement_timeout` set and its view of the statistics frozen.
+async fn job_table(pool: &PgPool, limits: JobTableLimits) -> JobTableRead {
+    let read = async {
+        let connection = match pool.acquire().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                let reason = format!("no connection for the read: {error}");
+                return JobTableRead {
+                    reading: Err(format!("qbit_prism_jobs could not be read: {reason}")),
+                    // Nothing ran, so nothing is pending.
+                    statistics_published: Ok(()),
+                };
+            }
+        };
+        let mut connection = ReadConnection(Some(connection));
+        let scan = async {
+            sqlx::query("BEGIN READ ONLY")
+                .execute(connection.raw())
+                .await?;
+            sqlx::query(&format!(
+                "SET LOCAL statement_timeout = '{}ms'",
+                limits.statement_timeout.as_millis()
+            ))
+            .execute(connection.raw())
+            .await?;
+            let row = sqlx::query(
+                "SELECT (SELECT count(*) FROM qbit_prism_jobs)::bigint AS rows, \
+                        pg_total_relation_size('qbit_prism_jobs')::bigint AS bytes, \
+                        clock_timestamp() AS read_at",
+            )
+            .fetch_one(connection.raw())
+            .await?;
+            Ok::<_, sqlx::Error>(JobTableReading {
+                rows: row.try_get("rows")?,
+                total_relation_bytes: row.try_get("bytes")?,
+                read_at: row.try_get("read_at")?,
+            })
+        }
+        .await;
+        // End the transaction here and wait for it, whatever the scan did.
+        let ended = sqlx::query(if scan.is_ok() { "COMMIT" } else { "ROLLBACK" })
+            .execute(connection.raw())
+            .await;
+        // Then the backend's statistics, as a statement of its own: they go
+        // out when it completes.
+        let published = match ended {
+            Ok(_) => sqlx::query("SELECT pg_stat_force_next_flush()")
+                .execute(connection.raw())
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("pg_stat_force_next_flush() failed: {error}")),
+            Err(error) => Err(format!(
+                "the read's transaction could not be ended: {error}"
+            )),
+        };
+        // Only a connection whose transaction is known to be over, and whose
+        // backend has nothing left to publish, is fit for the pool again.
+        if published.is_ok() {
+            connection.back_to_the_pool();
+        }
+        JobTableRead {
+            reading: scan.map_err(|error| format!("qbit_prism_jobs could not be read: {error}")),
+            statistics_published: published,
+        }
+    };
+    match tokio::time::timeout(limits.read_limit, read).await {
+        Ok(read) => read,
+        Err(_) => {
+            // The read's future is dropped here, and its connection with it:
+            // closed, not returned. What the server still does with the
+            // statement is not known, so neither is when it publishes.
+            let reason = format!(
+                "the read did not finish within {} s and its connection was closed",
+                limits.read_limit.as_secs_f64()
+            );
+            JobTableRead {
+                reading: Err(format!("qbit_prism_jobs could not be read: {reason}")),
+                statistics_published: Err(reason),
+            }
+        }
+    }
+}
+
+/// The pool connection a job-table read runs on. Dropping it closes the
+/// connection instead of returning it to the pool, whatever state it is in:
+/// that is what happens when the read's future is dropped at its time limit
+/// with the transaction open, and on every early return. The one way back to
+/// the pool is [`ReadConnection::back_to_the_pool`].
+struct ReadConnection(Option<sqlx::pool::PoolConnection<sqlx::Postgres>>);
+
+impl ReadConnection {
+    fn raw(&mut self) -> &mut sqlx::PgConnection {
+        self.0
+            .as_mut()
+            .expect("the connection is held until the read ends")
+    }
+
+    /// Give the connection back; the caller has ended its transaction.
+    fn back_to_the_pool(mut self) {
+        drop(self.0.take());
+    }
+}
+
+impl Drop for ReadConnection {
+    fn drop(&mut self) {
+        if let Some(mut connection) = self.0.take() {
+            connection.close_on_drop();
+        }
+    }
+}
+
+/// What a phase reads from the database before it is driven.
+#[derive(Clone, Debug)]
+pub struct PhaseDatabaseStart {
+    pub job_table: JobTableRead,
+    /// Whether `pg_stat_statements` was reset; see [`reset_statement_stats`].
+    pub statements_reset: bool,
+    pub counters: DatabaseCounters,
+}
+
+/// The database reads that open a phase, in the one order that keeps the
+/// harness's own job-table scan out of the phase's figures: the scan first,
+/// then the statement reset and the counters the phase's deltas start from.
+/// The job-table read can be made only here and in [`phase_database_end`].
+pub async fn phase_database_start(pool: &PgPool) -> PhaseDatabaseStart {
+    phase_database_start_within(pool, JobTableLimits::default()).await
+}
+
+/// [`phase_database_start`] with other limits for its job-table read than
+/// every run's.
+pub async fn phase_database_start_within(
+    pool: &PgPool,
+    limits: JobTableLimits,
+) -> PhaseDatabaseStart {
+    let job_table = job_table(pool, limits).await;
+    let statements_reset = reset_statement_stats(pool).await;
+    let counters = database_counters(pool).await;
+    PhaseDatabaseStart {
+        job_table,
+        statements_reset,
+        counters,
+    }
+}
+
+/// What a phase reads from the database once it has been driven.
+#[derive(Clone, Debug)]
+pub struct PhaseDatabaseEnd {
+    pub counters: DatabaseCounters,
+    pub job_table: JobTableRead,
+}
+
+/// The database reads that close a phase, the mirror of
+/// [`phase_database_start`]: the counters the phase's deltas end at, and
+/// only then the job-table scan.
+pub async fn phase_database_end(pool: &PgPool) -> PhaseDatabaseEnd {
+    phase_database_end_within(pool, JobTableLimits::default()).await
+}
+
+/// [`phase_database_end`] with other limits for its job-table read than
+/// every run's.
+pub async fn phase_database_end_within(pool: &PgPool, limits: JobTableLimits) -> PhaseDatabaseEnd {
+    let counters = database_counters(pool).await;
+    let job_table = job_table(pool, limits).await;
+    PhaseDatabaseEnd {
+        counters,
+        job_table,
+    }
 }
 
 /// One histogram series' `_count` and `_sum` in one scrape; either is `None`
@@ -1166,6 +1560,7 @@ pub async fn scrape_metrics(instance_id: &str, url: &str) -> MetricsScrape {
     };
     parse_share_ack(&body, &mut scrape);
     parse_accounted_series(&body, &mut scrape);
+    parse_churn_counters(&body, &mut scrape);
     scrape.ok = true;
     scrape
 }

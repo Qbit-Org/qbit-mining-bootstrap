@@ -126,6 +126,11 @@
       "equals": "1e7fffff",
       "introduced": "0c8842e4e62ab2922701acd76272546580984b3e",
       "why": "Before the flag the fake node served these bits."
+    },
+    "--template-changes-per-minute": {
+      "equals": 0,
+      "introduced": "bff40453490da8990e77b96e21677d21a12181ab",
+      "why": "Before the flag the fake node served one template for the whole life of a tip, as a run at 0 still does."
     }
   },
   "report_fields": {

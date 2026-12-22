@@ -609,6 +609,9 @@ struct PhaseRun {
     /// Each frontend's [`measure::ACCOUNTED_SERIES`] deltas, in frontend
     /// order, for the share-ack accounting (#829).
     series_deltas: Vec<BTreeMap<String, measure::SeriesDelta>>,
+    /// What a template changing on an unchanged tip cost over the phase's
+    /// window (`--template-changes-per-minute`).
+    template_churn: crate::template_churn::PhaseChurn,
     /// The share append call's `pg_stat_statements` over the phase, or why
     /// it is unknown.
     append_call: std::result::Result<measure::AppendCallStats, String>,
@@ -1049,10 +1052,11 @@ pub async fn execute_with_preset(args: Args, preset: Option<crate::preset::Prese
     let mut fake_node: Option<FakeNode> = None;
     let node = match node_mode {
         NodeMode::Fake => {
-            let node = FakeNode::open_with_retarget(
+            let node = FakeNode::open_with_churn(
                 &format!("{:08x}", args.template_bits()?),
                 &address_prefix,
                 args.retarget_bits,
+                args.template_churn()?,
             )
             .await?;
             let state = node.state.clone();
@@ -1807,8 +1811,29 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
             }
         }
         let replication_start = cluster::observe_replication(&side, &plan.name).await?;
-        let statements_reset = measure::reset_statement_stats(&side).await;
-        let counters_before = measure::database_counters(&side).await;
+        // The job table is scanned before the phase's own counters are read
+        // here, and after them at its end. `measure::phase_database_start`
+        // and `_end` are the only way to that scan, so it cannot be placed
+        // between the two counter reads, and its WAL records, bytes and
+        // full-page images are in no preset's figures. The two scans bound
+        // an interval of their own, wider than the scrapes': the table's
+        // growth is over it, and nothing else is.
+        let job_table_reads_opened = Instant::now();
+        let measure::PhaseDatabaseStart {
+            job_table: job_table_start,
+            statements_reset,
+            counters: counters_before,
+        } = measure::phase_database_start(&side).await;
+        for warning in crate::template_churn::read_warnings(&plan.name, "start", &job_table_start) {
+            eprintln!("{warning}");
+        }
+        // The template-churn window is the scrapes' own: it opens just
+        // before the frontends are scraped here and closes just after they
+        // are scraped at the phase's end. The frontends' counters rise
+        // between those scrapes and nowhere else, so the node's changes are
+        // counted over the same interval and every rate is divided by it. A
+        // job-table scan that takes long does not stretch it.
+        let churn_window_opened = Instant::now();
         let mut before_scrapes = Vec::new();
         for child in &frontends {
             before_scrapes
@@ -1980,7 +2005,15 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
             after_scrapes
                 .push(measure::scrape_metrics(&child.spec.instance_id, &child.metrics_url()).await);
         }
-        let counters_after = measure::database_counters(&side).await;
+        let churn_window_closed = Instant::now();
+        let measure::PhaseDatabaseEnd {
+            counters: counters_after,
+            job_table: job_table_end,
+        } = measure::phase_database_end(&side).await;
+        for warning in crate::template_churn::read_warnings(&plan.name, "end", &job_table_end) {
+            eprintln!("{warning}");
+        }
+        let job_table_reads_closed = Instant::now();
         // Its totals are the phase's only if the phase's reset took, on the
         // server that is still the primary.
         let append_call = if !statements_reset {
@@ -2072,6 +2105,30 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
                         .collect()
                 })
                 .collect(),
+            template_churn: crate::template_churn::PhaseChurn {
+                window_seconds: churn_window_closed
+                    .saturating_duration_since(churn_window_opened)
+                    .as_secs_f64(),
+                job_table_reads_seconds: job_table_reads_closed
+                    .saturating_duration_since(job_table_reads_opened)
+                    .as_secs_f64(),
+                node: match &ctx.node {
+                    RunNode::Fake(state) => crate::template_churn::NodeChanges::Fake {
+                        configured_changes_per_minute: state.template_churn().changes_per_minute(),
+                        changes: state
+                            .template_changes_between(churn_window_opened, churn_window_closed),
+                    },
+                    RunNode::Qbitd(_) => crate::template_churn::NodeChanges::Real,
+                },
+                frontends: frontend_segments
+                    .iter()
+                    .map(|(before, splits, after, restarts)| {
+                        crate::template_churn::frontend_counters(before, splits, after, *restarts)
+                    })
+                    .collect(),
+                job_table_start,
+                job_table_end,
+            },
             append_call,
             database_counters: measure::database_delta(&counters_before, &counters_after),
             replication_start,
@@ -2651,6 +2708,30 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
         &committed,
         aborted.as_deref(),
     );
+    let usable_work = time_to_usable_work(&external_tips, &tip_changes, &collected, args.sessions);
+    // Every phase's template-churn block, from all the phases at once and
+    // in the order they ran: a phase's block also says what the read before
+    // it left behind, and `template_churn::reports` is what knows which
+    // read that was.
+    let churn_tips: Vec<Vec<crate::template_churn::TipFigure>> = runs
+        .iter()
+        .map(|phase| {
+            phase_tips(
+                phase,
+                &usable_work,
+                &external_tips,
+                &collected,
+                &tip_changes,
+            )
+        })
+        .collect();
+    let churn_blocks = crate::template_churn::reports(
+        &runs
+            .iter()
+            .zip(&churn_tips)
+            .map(|(phase, tips)| (&phase.template_churn, tips.as_slice()))
+            .collect::<Vec<_>>(),
+    );
     let node_block = match &ctx.node {
         RunNode::Fake(state) => json!({
             "url": ctx.node_url,
@@ -2784,8 +2865,8 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
             "database_profile_sha256": profile_digest,
             "database_profile_path": profile_path.display().to_string(),
         },
-        "phases": runs.iter().map(|phase| phase_report(
-            phase, &collected, &phase_reconciliations, &unexpected_by_phase,
+        "phases": runs.iter().zip(churn_blocks).map(|(phase, churn_block)| phase_report(
+            phase, &collected, &phase_reconciliations, &unexpected_by_phase, churn_block,
         )).collect::<Vec<_>>(),
         "reconciliation": {
             "digest_definition": digest::DIGEST_DEFINITION,
@@ -2811,9 +2892,7 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
         ),
         "arrival": args.arrival()?.render(),
         "preset": ctx.preset.as_ref().map(preset_report),
-        "time_to_usable_work": time_to_usable_work(
-            &external_tips, &tip_changes, &collected, args.sessions,
-        ),
+        "time_to_usable_work": usable_work,
         "dense_cadence": dense_cadence,
         "churn": churn_report(args, &runs, &collected, &tip_changes),
         "soak": match (&ctx.soak, &soak_summary) {
@@ -5140,11 +5219,44 @@ pub fn population_report(
     })
 }
 
+/// The tips minted in `phase`, each with the figure the run already reports
+/// for it: the warm-up tips from `time_to_usable_work`, and a churn phase's
+/// own tips, which its driver holds apart, from that phase's tip delivery,
+/// computed here exactly as the churn section computes it.
+fn phase_tips(
+    phase: &PhaseRun,
+    usable_work: &Value,
+    external_tips: &[crate::node::TipChange],
+    collected: &Collected,
+    tip_changes: &[crate::node::TipChange],
+) -> Vec<crate::template_churn::TipFigure> {
+    let minted: Vec<(String, u64)> = external_tips
+        .iter()
+        .filter(|tip| tip.monotonic >= phase.started && tip.monotonic <= phase.ended)
+        .map(|tip| (tip.hash.clone(), tip.height))
+        .collect();
+    let mut tips = crate::template_churn::all_sessions_tip_figures(&minted, usable_work);
+    if let Some(churn) = &phase.churn {
+        tips.extend(crate::template_churn::connected_at_tip_figures(
+            &crate::churn::tip_delivery_over(
+                &churn.driver.tips,
+                tip_changes,
+                &collected.opened,
+                &collected.closed,
+                &collected.tips,
+                phase.ended,
+            ),
+        ));
+    }
+    tips
+}
+
 fn phase_report(
     phase: &PhaseRun,
     collected: &Collected,
     reconciliations: &[(String, digest::Reconciliation)],
     unexpected_by_phase: &HashMap<String, usize>,
+    template_churn: Value,
 ) -> Value {
     let reconciliation = reconciliations
         .iter()
@@ -5176,6 +5288,7 @@ fn phase_report(
                                           client_rejection_latency",
         "client_rejection_latency": rejection_latency(&collected.submits, &phase.plan.name),
         "server_share_ack_seconds": phase.ack_deltas,
+        "template_churn": template_churn,
         "share_ack_accounting": measure::share_ack_accounting(
             &phase.ack_deltas,
             &phase.series_deltas,

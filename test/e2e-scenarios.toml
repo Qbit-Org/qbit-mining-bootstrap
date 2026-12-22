@@ -432,6 +432,15 @@ runs = true
 presets = ["tip-delivery-2000-miners-400k-2fe-retarget-500-addresses"]
 
 [[scenario]]
+id = "load-tip-delivery-275-template-churn"
+title = "#275's tip-delivery benchmark with the node's template changing on an unchanged tip 12 times a minute"
+owner = "#980"
+lanes = ["dispatch"]
+criteria = "Report only: the run completes, reconciles exactly and loses no acknowledged share. Each phase's template_churn block (the node's template changes, the server's republications, job deliveries and the job table's growth) is read beside tip-delivery-2000-miners-400k-2fe-retarget's; no budget is held to any of it."
+runs = true
+presets = ["tip-delivery-2000-miners-400k-2fe-retarget-template-churn"]
+
+[[scenario]]
 id = "load-runner-probe-short-plan"
 title = "#541's runner probe: the short plan over the 20k-window fixture on one frontend"
 owner = "#541"

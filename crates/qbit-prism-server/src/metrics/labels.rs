@@ -155,7 +155,7 @@ labels!(RefreshAcquisition { Delta => "delta", Full => "full", Cached => "cached
 labels!(StaleJobCause {
     ResumeExpired => "resume_expired", FeeFloor => "fee_floor",
     ParentGrace => "parent_grace", PayoutRevision => "payout_revision",
-    WindowNotHeld => "window_not_held"
+    WindowNotHeld => "window_not_held", PublishedLease => "published_lease"
 });
 // #622: the first check that refused a job preparation. Tip authority's own
 // refusals come first, so a stale poll masks retired work behind it.

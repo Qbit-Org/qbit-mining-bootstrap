@@ -4,7 +4,8 @@ The decision table (same tree skips, a different tree runs, every lookup
 failure runs, never on push or tags), the binding of a marker to the run that
 saved it, the fail marker, the aggregate gate's jq rule, when a marker may be
 recorded, and the wiring in ci.yml and prism-load-l3.yml that the decisions
-rely on (docs/ci-same-tree-skip.md).
+rely on (docs/ci-same-tree-skip.md): which runs share ci.yml's concurrency
+group, and that a run a newer one cancelled records neither marker.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -48,6 +50,7 @@ GATE_JOB = "Lint, compile, and test"
 COLLATE_JOB = "Collate the suite into"
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 L3_WORKFLOW = ROOT / ".github" / "workflows" / "prism-load-l3.yml"
+SKIP_DOCUMENT = ROOT / "docs" / "ci-same-tree-skip.md"
 MARKED = "needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true'"
 RUN = f"!({MARKED})"
 
@@ -512,8 +515,11 @@ class DecideTests(unittest.TestCase):
         self.assertIn("is not this key's", result["reason"])
 
     def test_a_failed_aggregate_in_the_saving_attempt_never_skips(self) -> None:
+        # (SAVE_JOB, "cancelled") is a run that a newer one cancelled while its
+        # save job was running: the cache entry may be there, the job's success
+        # is not.
         for name, conclusion in [(GATE_JOB, "failure"), (GATE_JOB, "cancelled"), (SAVE_JOB, "skipped"),
-                                 (SAVE_JOB, "failure")]:
+                                 (SAVE_JOB, "failure"), (SAVE_JOB, "cancelled")]:
             with self.subTest(name=name, conclusion=conclusion):
                 github = world()
                 github.set_job(WRITER, name, conclusion, attempt=1, latest=False)
@@ -1431,7 +1437,12 @@ class OrderingTests(unittest.TestCase):
         self.github = FakeGitHub()
         self.trees = {TREE: HEAD_TREE, OTHER_TREE: "9" * 40}
 
-    def run_ci(self, tree: str, run_id: int, passed: bool, **lookup_overrides) -> bool:
+    def run_ci(self, tree: str, run_id: int, passed: bool, cancelled: bool = False, **lookup_overrides) -> bool:
+        """One ci.yml run, start to end; whether the marker skipped it.
+        `cancelled` is a run that ci.yml's concurrency group cancelled before
+        its last jobs: the jobs still going report cancelled, the save job's
+        implicit success() and the fail job's !cancelled() keep both from
+        running, and the aggregate, under always(), fails."""
         head_sha = tree.replace("a", "e").replace("b", "8")
         self.github.commits[head_sha] = self.trees[tree]
         decided = lookup(tree=tree, **lookup_overrides)
@@ -1447,7 +1458,7 @@ class OrderingTests(unittest.TestCase):
                                     head_repository=REPO, head_ref=HEAD_REF, head_sha=head_sha,
                                     require_jobs=[SAVE_JOB, GATE_JOB], latest_jobs=[GATE_JOB], pr=str(PR),
                                     fail_key_=decided["fail_key"], **found)["skip"]
-        result = "success" if skip or passed else "failure"
+        result = "cancelled" if cancelled else "success" if skip or passed else "failure"
         key = marker.marker_key(decided["prefix"], str(run_id), "1") if decided["prefix"] else ""
         saved = marker.save_decision(
             needs=needs({"lint": "skipped" if skip else result}, skip="true" if skip else "false"),
@@ -1458,13 +1469,14 @@ class OrderingTests(unittest.TestCase):
         self.github.add_run(run_id, key=key or written(run_id), head_tree=self.trees[tree],
                             head_commit={"id": head_sha, "tree_id": self.trees[tree]})
         self.github.set_job(run_id, SAVE_JOB, "success" if saved else "skipped", attempt=1)
-        self.github.set_job(run_id, GATE_JOB, "success" if skip or passed else "failure", attempt=1)
+        self.github.set_job(run_id, GATE_JOB, "success" if result == "success" else "failure", attempt=1)
         if not saved:
             self.github.artifacts[run_id] = []
         if saved:
             self.cache.save(key)
-        # tree-marker-fail: a full run that failed records the tree.
-        if not skip and not passed and decided["save"]:
+        # tree-marker-fail: a full run that failed records the tree, unless
+        # the run was cancelled as a whole.
+        if not skip and not passed and not cancelled and decided["save"]:
             self.cache.save(decided["fail_key"])
         return skip
 
@@ -1501,6 +1513,37 @@ class OrderingTests(unittest.TestCase):
         self.assertIn(fail(), self.cache.entries)
         self.assertFalse(self.run_ci(TREE, 3, passed=True))
         self.assertFalse(self.run_ci(TREE, 4, passed=True))
+
+    def test_a_run_cancelled_by_a_newer_one_records_neither_marker(self) -> None:
+        # A cancelled run is an unknown outcome: not a pass of its tree, even
+        # if every job that finished was green, and not a failure of it, even
+        # if one was already red.
+        self.assertFalse(self.run_ci(TREE, 1, passed=True, cancelled=True))
+        self.assertFalse(self.run_ci(OTHER_TREE, 2, passed=False, cancelled=True))
+        self.assertEqual(self.cache.entries, [])
+        # So the newer runs decide as if the cancelled ones never ran.
+        self.assertFalse(self.run_ci(TREE, 3, passed=True))
+        self.assertFalse(self.run_ci(OTHER_TREE, 4, passed=False))
+        self.assertEqual(self.cache.entries, [written(3), fail(tree=OTHER_TREE)])
+        # Nor does a later cancelled run change either record: not the pass
+        # of one tree, not the failure of the other.
+        self.assertTrue(self.run_ci(TREE, 5, passed=False, cancelled=True))
+        self.assertFalse(self.run_ci(OTHER_TREE, 6, passed=True, cancelled=True))
+        self.assertEqual(self.cache.entries, [written(3), fail(tree=OTHER_TREE)])
+
+    def test_a_failing_run_cancelled_before_its_end_leaves_an_older_pass_standing(self) -> None:
+        # What remains possible (docs/ci-same-tree-skip.md, "A failing run
+        # that a newer run cancels"): A passes and saves; a forced run B of
+        # the same tree is failing when a newer run cancels it, so B records
+        # nothing, and the next run of the tree skips on A's pass. Had B run
+        # to its end it would have stopped the skip, as in the test above
+        # (a_later_failing_run_of_the_same_tree_stops_the_skip). decide reads
+        # nothing that shows B; this test is here so that closing the case is
+        # a deliberate change.
+        self.assertFalse(self.run_ci(TREE, 1, passed=True))
+        self.assertFalse(self.run_ci(TREE, 2, passed=False, cancelled=True, payload_labels='["run-full-ci"]'))
+        self.assertNotIn(fail(), self.cache.entries)
+        self.assertTrue(self.run_ci(TREE, 3, passed=True))
 
     def test_a_skipped_run_records_nothing_and_a_repeated_pass_keeps_skipping(self) -> None:
         self.run_ci(TREE, 1, passed=True)
@@ -1612,6 +1655,249 @@ def jq_gate() -> str:
     return re.search(r"jq -e '(.*?)'\n", step, flags=re.DOTALL).group(1)
 
 
+def concurrency(path: Path) -> dict[str, str] | None:
+    """A workflow's top-level `concurrency` key as {group, cancel-in-progress},
+    each value folded into one line with its comments dropped; None when the
+    workflow has no such key."""
+    block = re.search(r"^concurrency:\n((?:(?:  .*)?\n)+)", path.read_text(encoding="utf-8"), flags=re.MULTILINE)
+    if block is None:
+        return None
+    lines = "\n".join(line for line in block.group(1).splitlines() if not line.lstrip().startswith("#"))
+    found = {}
+    for name in ("group", "cancel-in-progress"):
+        value = re.search(rf"^  {name}: (.*(?:\n    .*)*)$", lines, flags=re.MULTILINE)
+        if value is not None:
+            parts = [line.strip() for line in value.group(1).split("\n")]
+            found[name] = " ".join(parts[1:] if parts[0] in (">-", ">") else parts)
+    return found
+
+
+class Values(list):
+    """What `.*` returns: a property read on it reads every element."""
+
+
+EXPRESSION_TOKEN = re.compile(r"\s*(?:(?P<string>'(?:[^']|'')*')|(?P<number>[0-9]+)"
+                              r"|(?P<operator>&&|\|\||==|!=|[!(),.*])|(?P<name>[A-Za-z_][A-Za-z0-9_-]*))")
+
+
+def truthy(value: object) -> bool:
+    """GitHub's falsy values are false, 0, '' and null."""
+    return not (value is None or value is False or value == "" and isinstance(value, str)
+                or isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0)
+
+
+def as_number(value: object) -> float:
+    if value is None:
+        return 0.0
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip() or "0")
+        except ValueError:
+            return math.nan
+    return math.nan
+
+
+def loosely_equal(left: object, right: object) -> bool:
+    """GitHub's `==`: strings without case, other mixed types as numbers."""
+    if isinstance(left, str) and isinstance(right, str):
+        return left.lower() == right.lower()
+    if isinstance(left, (dict, list)) or isinstance(right, (dict, list)):
+        return left is right
+    return as_number(left) == as_number(right)
+
+
+def as_text(value: object) -> str:
+    """How format() writes a value: null as nothing, a boolean in lower case."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def evaluate(expression: str, context: dict, cancelled: bool | None = None) -> object:
+    """The value of a GitHub Actions expression, with or without its `${{ }}`.
+
+    Only the syntax ci.yml's concurrency key and its marker jobs' conditions
+    use, as GitHub documents it: `&&` and `||` return one of their operands,
+    `!`, `==` and `!=`, parentheses, literals, context properties (a missing
+    one is null, `.*` collects an object's values), format(), contains(),
+    always() and cancelled(). Anything else raises ValueError, so an
+    expression this cannot read fails its test instead of being misjudged."""
+    text = expression.strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2]
+    tokens: list[tuple[str, str]] = []
+    position = 0
+    text = text.rstrip()
+    while position < len(text):
+        match = EXPRESSION_TOKEN.match(text, position)
+        if match is None:
+            raise ValueError(f"unreadable expression at {text[position:]!r}")
+        tokens.append((match.lastgroup, match.group(match.lastgroup)))
+        position = match.end()
+    at = 0
+
+    def peek() -> tuple[str | None, str | None]:
+        return tokens[at] if at < len(tokens) else (None, None)
+
+    def take(expected: str | None = None) -> str:
+        nonlocal at
+        kind, value = peek()
+        if kind is None or (expected is not None and value != expected):
+            raise ValueError(f"expected {expected or 'a value'} at token {at} of {text!r}")
+        at += 1
+        return value
+
+    def call(name: str, arguments: list[object]) -> object:
+        if name == "format" and arguments and isinstance(arguments[0], str):
+            def written_as(match: re.Match) -> str:
+                if match.group(0) in ("{{", "}}"):
+                    return match.group(0)[0]
+                return as_text(arguments[1 + int(match.group(1))])
+            return re.sub(r"\{\{|\}\}|\{([0-9]+)\}", written_as, arguments[0])
+        if name == "contains" and len(arguments) == 2:
+            if isinstance(arguments[0], list):
+                return any(loosely_equal(item, arguments[1]) for item in arguments[0])
+            return as_text(arguments[1]).lower() in as_text(arguments[0]).lower()
+        if name == "always" and not arguments:
+            return True
+        if name == "cancelled" and not arguments and cancelled is not None:
+            return cancelled
+        raise ValueError(f"{name}() with {len(arguments)} arguments is not evaluated here")
+
+    def primary() -> object:
+        kind, value = peek()
+        if value == "(":
+            take("(")
+            inner = either()
+            take(")")
+            return inner
+        take()
+        if kind == "string":
+            return value[1:-1].replace("''", "'")
+        if kind == "number":
+            return int(value)
+        if kind != "name":
+            raise ValueError(f"unexpected {value!r} in {text!r}")
+        if peek()[1] == "(":
+            take("(")
+            arguments = []
+            while peek()[1] != ")":
+                if arguments:
+                    take(",")
+                arguments.append(either())
+            take(")")
+            return call(value, arguments)
+        if value in ("true", "false", "null"):
+            return {"true": True, "false": False, "null": None}[value]
+        found = context.get(value)
+        while peek()[1] == ".":
+            take(".")
+            kind, name = peek()
+            take()
+            if name == "*":
+                found = Values(found.values() if isinstance(found, dict) else found or [])
+            elif kind != "name":
+                raise ValueError(f"unexpected {name!r} after a dot in {text!r}")
+            elif isinstance(found, Values):
+                found = Values(item.get(name) if isinstance(item, dict) else None for item in found)
+            else:
+                found = found.get(name) if isinstance(found, dict) else None
+        return found
+
+    def unary() -> object:
+        if peek()[1] == "!":
+            take("!")
+            return not truthy(unary())
+        return primary()
+
+    def comparison() -> object:
+        left = unary()
+        while peek()[1] in ("==", "!="):
+            negated = take() == "!="
+            left = loosely_equal(left, unary()) != negated
+        return left
+
+    def both() -> object:
+        left = comparison()
+        while peek()[1] == "&&":
+            take("&&")
+            right = comparison()
+            left = right if truthy(left) else left
+        return left
+
+    def either() -> object:
+        left = both()
+        while peek()[1] == "||":
+            take("||")
+            right = both()
+            left = left if truthy(left) else right
+        return left
+
+    result = either()
+    if at != len(tokens):
+        raise ValueError(f"unexpected {tokens[at][1]!r} in {text!r}")
+    return result
+
+
+def run_context(event: str, run_id: int, *, pr: int | None = None, ref: str = "", head_ref: str = HEAD_REF) -> dict:
+    """The `github` context of one workflow run, as far as ci.yml's
+    concurrency key can read it. A pull request run's ref is its merge ref;
+    two pull requests can have one head branch name and one head commit (two
+    forks, or two bases)."""
+    payload: dict = {}
+    if pr is not None:
+        payload = {"action": "synchronize", "number": pr,
+                   "pull_request": {"number": pr, "head": {"ref": head_ref, "sha": HEAD_SHA,
+                                                           "repo": {"full_name": REPO}}}}
+        ref = f"refs/pull/{pr}/merge"
+    return {"github": {"event_name": event, "run_id": run_id, "run_attempt": 1, "repository": REPO,
+                       "workflow": "CI", "ref": ref, "ref_name": ref.removeprefix("refs/heads/"),
+                       "head_ref": head_ref if pr is not None else "", "sha": SHA, "event": payload}}
+
+
+class ExpressionTests(unittest.TestCase):
+    """evaluate() reads expressions as GitHub documents them."""
+
+    def test_operators_return_operands_and_strings_compare_without_case(self) -> None:
+        self.assertEqual(evaluate("${{ a == 'X' && 'yes' || 'no' }}", {"a": "x"}), "yes")
+        self.assertEqual(evaluate("a == 'X' && 'yes' || 'no'", {"a": "y"}), "no")
+        self.assertEqual(evaluate("'' || 0 || null || false || 'last'", {}), "last")
+        self.assertEqual(evaluate("a && '' || 'the empty string is false'", {"a": True}),
+                         "the empty string is false")
+        self.assertIs(evaluate("a != 'x' || !(b == 1)", {"a": "x", "b": 2}), True)
+        self.assertIs(evaluate("null == 0 && true == 1 && '' == 0 && 'a' != 0", {}), True)
+
+    def test_a_missing_property_is_null_and_format_writes_it_as_nothing(self) -> None:
+        self.assertIsNone(evaluate("a.b.c", {"a": {}}))
+        self.assertIsNone(evaluate("missing.b", {}))
+        self.assertEqual(evaluate("format('p-{0}-{1}-{{0}}', n, a.missing)", {"n": 7, "a": {}}), "p-7--{0}")
+        self.assertEqual(evaluate("format('it''s {0}', flag)", {"flag": True}), "it's true")
+
+    def test_contains_reads_a_list_of_every_objects_property(self) -> None:
+        results = {"needs": {"tree-marker": {"result": "success"}, "rust-tests": {"result": "failure"}}}
+        self.assertIs(evaluate("contains(needs.*.result, 'failure')", results), True)
+        self.assertIs(evaluate("contains(needs.*.result, 'cancelled')", results), False)
+        self.assertEqual(evaluate("needs.tree-marker.result", results), "success")
+
+    def test_status_functions(self) -> None:
+        self.assertIs(evaluate("!cancelled()", {}, cancelled=True), False)
+        self.assertIs(evaluate("!cancelled() && always()", {}, cancelled=False), True)
+
+    def test_what_it_cannot_read_raises(self) -> None:
+        for expression in ["a ? b", "a == ", "fromJSON('1')", "cancelled()", "(a", "a b", "a.'b'", "a < 1",
+                           "format()", "success()"]:
+            with self.subTest(expression=expression), self.assertRaises(ValueError):
+                evaluate(expression, {"a": 1})
+
+
 class GateTests(unittest.TestCase):
     """The aggregate check's rule, run with jq as the workflow runs it."""
 
@@ -1673,10 +1959,30 @@ class GateTests(unittest.TestCase):
 class CiWorkflowTests(unittest.TestCase):
     ADVISORY = {"deleted-test-map-owner-issues"}
     JOB_IF = "${{ !cancelled() && " + RUN + " }}"
+    # Every run that is not a pull request's: the pushes ci.yml runs on, a
+    # dispatch from any branch, and events it does not run on today.
+    NEVER_CANCELLED = [("push", "refs/heads/main"), ("push", "refs/heads/1.x.x"), ("push", "refs/heads/2.x.x"),
+                       ("push", "refs/heads/3.x.x"), ("workflow_dispatch", "refs/heads/main"),
+                       ("workflow_dispatch", "refs/heads/3.x.x"), ("workflow_dispatch", f"refs/heads/{HEAD_REF}"),
+                       ("schedule", "refs/heads/main"), ("merge_group", "refs/heads/gh-readonly-queue/main/pr-840-c")]
 
     def setUp(self) -> None:
         self.jobs = jobs(CI_WORKFLOW)
         self.text = CI_WORKFLOW.read_text(encoding="utf-8")
+        self.concurrency = concurrency(CI_WORKFLOW)
+
+    def group_of(self, context: dict) -> str:
+        """The concurrency group GitHub puts this run in."""
+        self.assertIsNotNone(self.concurrency, "ci.yml has no concurrency key")
+        group = evaluate(self.concurrency["group"], context)
+        self.assertIsInstance(group, str)
+        self.assertTrue(group)
+        return group
+
+    def cancels(self, context: dict) -> bool:
+        """Whether this run, when it starts, cancels a run in progress in its group."""
+        self.assertIsNotNone(self.concurrency, "ci.yml has no concurrency key")
+        return truthy(evaluate(self.concurrency["cancel-in-progress"], context))
 
     def test_the_jobs_the_decision_asks_for_are_named_as_github_names_them(self) -> None:
         names = {yaml_name(job) for job in self.jobs.values()}
@@ -1742,6 +2048,114 @@ class CiWorkflowTests(unittest.TestCase):
                                 "'refs/heads/main') && " + RUN + " }}")
                 self.assertEqual(field(self.jobs[name], "if"), expected)
 
+    def test_every_ci_job_has_a_timeout(self) -> None:
+        # GitHub's own limit is six hours. A job that reaches its timeout
+        # reports cancelled in a run that was not, which fails the tree.
+        for name, job in self.jobs.items():
+            with self.subTest(job=name):
+                self.assertRegex(field(job, "timeout-minutes") or "", r"^[1-9][0-9]*$")
+
+    def test_a_newer_run_of_a_pull_request_cancels_the_one_in_progress(self) -> None:
+        older, newer = run_context("pull_request", 101, pr=PR), run_context("pull_request", 102, pr=PR)
+        self.assertEqual(self.group_of(older), self.group_of(newer))
+        self.assertTrue(self.cancels(newer))
+        # Whatever started it (a push to the branch, the signed squash, a
+        # reopen), and whichever branch and commit the head then was.
+        for action in ["opened", "synchronize", "reopened"]:
+            with self.subTest(action=action):
+                again = run_context("pull_request", 103, pr=PR, head_ref="renamed")
+                again["github"]["event"]["action"] = action
+                again["github"]["event"]["pull_request"]["head"]["sha"] = OTHER_SHA
+                self.assertEqual(self.group_of(again), self.group_of(older))
+                self.assertTrue(self.cancels(again))
+
+    def test_runs_of_different_pull_requests_never_share_a_group(self) -> None:
+        # The same head branch name and head commit (two forks, or one branch
+        # into two bases) and the same run id: only the number tells them
+        # apart, and it does so whole (1 is not 12, 840 is not 8400).
+        numbers = [1, 2, 12, 21, 840, 8400]
+        groups = {self.group_of(run_context("pull_request", 101, pr=number)) for number in numbers}
+        self.assertEqual(len(groups), len(numbers), groups)
+
+    def test_an_event_that_is_never_cancelled_has_a_group_of_its_own(self) -> None:
+        # A shared group cancels even without cancel-in-progress: GitHub keeps
+        # one run going and one waiting, and a newer waiting run replaces the
+        # older, which is reported cancelled. So two runs of one branch must
+        # not share a group, nor may one share a pull request's (a run id and
+        # a pull request number can be the same number).
+        pull_requests = {self.group_of(run_context("pull_request", run, pr=number))
+                         for run, number in [(101, 101), (102, 102), (101, PR)]}
+        seen: set[str] = set()
+        for event, ref in self.NEVER_CANCELLED:
+            with self.subTest(event=event, ref=ref):
+                first, second = (run_context(event, run, ref=ref) for run in (101, 102))
+                groups = {self.group_of(first), self.group_of(second)}
+                self.assertEqual(len(groups), 2, groups)
+                self.assertFalse(groups & pull_requests)
+                self.assertFalse(self.cancels(first))
+                seen |= {self.group_of(run_context(event, 200 + len(seen), ref=ref))}
+        self.assertEqual(len(seen), len(self.NEVER_CANCELLED))
+
+    def test_a_push_to_main_is_never_cancelled(self) -> None:
+        # docs/releasing.md refuses a release whose commit has a cancelled
+        # push run: no run cancels one, and none waits behind another.
+        runs = [run_context("push", run, ref="refs/heads/main") for run in (101, 102, 103)]
+        for run in runs:
+            self.assertFalse(self.cancels(run))
+        self.assertEqual(len({self.group_of(run) for run in runs}), len(runs))
+
+    def test_no_other_workflow_can_join_ci_ymls_groups(self) -> None:
+        # A group belongs to the repository, not to a workflow: a run of any
+        # workflow in a group of the same name would cancel a ci.yml run or be
+        # cancelled by one. ci.yml's names start with ci-; no other workflow's do.
+        self.assertIsNotNone(self.concurrency)
+        self.assertEqual(re.findall(r"format\('([a-z-]+)\{0\}'", self.concurrency["group"]), ["ci-pr-", "ci-run-"])
+        read = 0
+        for path in sorted(set(CI_WORKFLOW.parent.glob("*.y*ml")) - {CI_WORKFLOW}):
+            # Every concurrency key of the workflow, its own and its jobs',
+            # with what is indented under it, comments apart.
+            keys = re.findall(r"^( *)concurrency:(.*\n(?:\1 +.*\n|\n)*)", path.read_text(encoding="utf-8"),
+                              flags=re.MULTILINE)
+            for _, key in keys:
+                with self.subTest(workflow=path.name):
+                    names = "\n".join(line for line in key.splitlines() if not line.lstrip().startswith("#"))
+                    self.assertIn("group:", names)
+                    self.assertNotRegex(names, r"(?<![A-Za-z0-9_-])ci-")
+                    read += 1
+        self.assertGreaterEqual(read, 4)
+
+    def test_a_cancelled_run_records_no_failure(self) -> None:
+        # A run that a newer one cancelled is neither a pass nor a failure of
+        # its tree. The fail job's condition starts with !cancelled(), and is
+        # false in a cancelled run whatever its jobs report, although the same
+        # results in a run that was not cancelled record the failure.
+        condition = field(self.jobs["tree-marker-fail"], "if")
+        self.assertTrue(condition.startswith("${{ !cancelled() && "), condition)
+        for results in [{"rust-tests": "failure"}, {"rust-tests": "cancelled"},
+                        {"rust-tests": "failure", "docker-builds": "cancelled", "checks": "failure"}]:
+            for marker_result, skip in [("success", "false"), ("failure", ""), ("cancelled", "")]:
+                with self.subTest(results=results, marker_result=marker_result):
+                    context = run_context("pull_request", 101, pr=PR)
+                    context["needs"] = {"tree-marker": {"result": marker_result, "outputs": {"skip": skip}},
+                                        **{name: {"result": result, "outputs": {}} for name, result in results.items()}}
+                    self.assertTrue(truthy(evaluate(condition, context, cancelled=False)))
+                    self.assertFalse(truthy(evaluate(condition, context, cancelled=True)))
+
+    def test_the_skip_document_and_the_workflow_agree_on_the_concurrency_group(self) -> None:
+        # The document reasons from whether a newer run can cancel an older
+        # one; it says which, in these words, and the workflow must agree.
+        document = " ".join(SKIP_DOCUMENT.read_text(encoding="utf-8").split())
+        has_group = re.search(r"^concurrency:", self.text, flags=re.MULTILINE) is not None
+        self.assertEqual("`ci.yml` has a concurrency group" in document, has_group)
+        self.assertEqual("`ci.yml` has no concurrency group" in document, not has_group)
+        # No job has a group of its own, a second way to be cancelled that
+        # the document does not describe.
+        self.assertNotRegex(self.text.split("\njobs:\n", 1)[1], r"(?m)^ +concurrency:")
+        if has_group:
+            self.assertIsNotNone(self.concurrency)
+            for name in re.findall(r"format\('([a-z-]+)\{0\}'", self.concurrency["group"]):
+                self.assertIn(f"`{name}<", document)
+
     def test_matrix_jobs_skip_every_step_and_their_service_on_a_github_hosted_runner(self) -> None:
         # python-tests runs on the self-hosted runners unless CI_POOL_OFF, the
         # event or a fork sends it back (docs/prism-e2e-load-ci.md, "Runners");
@@ -1794,6 +2208,10 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(field(job, "name"), SAVE_JOB)
         self.assertEqual(field(job, "if"),
                          "needs.tree-marker.outputs.save == 'true' && needs.tree-marker.outputs.skip == 'false'")
+        # No status function (always(), !cancelled()): GitHub then starts the
+        # job only when every job it needs succeeded, so never in a run that
+        # was cancelled before they all had.
+        self.assertFalse(status_function(field(job, "if")))
         self.assertIn("    permissions:\n      contents: read\n    steps:", job)
         save = step_named(job, "Check that every marked job passed, and write the marker")
         self.assertIn("--marker-job tree-marker \\\n", save)

@@ -989,6 +989,15 @@ pub fn expected_settings(pinned: &BTreeMap<String, Value>) -> Result<Vec<Expecte
             "/node/retarget_bits",
             Value::from(args.retarget_bits),
         ),
+        // The rate the fake node was opened with, as each phase's
+        // `template_churn` block states it: a run whose template changed on
+        // an unchanged tip republished work the other did not, so the two
+        // are never one workload.
+        one(
+            crate::template_churn::FLAG,
+            crate::template_churn::CONFIGURED_RATE_POINTER,
+            serde_json::json!(args.template_churn()?.changes_per_minute()),
+        ),
         one(
             "--background-shares-per-second",
             "/node/background_shares_per_second",
@@ -1432,7 +1441,7 @@ pub fn same_json(a: &Value, b: &Value) -> bool {
 /// harness predates a setting's flag is exempt from it: the driver left the
 /// flag off that build's command line only because `legacy-flags.json`
 /// showed the build ran the pinned value anyway.
-fn setting_mismatches(
+pub fn setting_mismatches(
     manifest: &Manifest,
     runs: &[LoadedRun],
     expected: &[ExpectedSetting],

@@ -205,6 +205,16 @@ pub struct Args {
     /// Off by default; every existing comparison is against constant bits.
     #[arg(long)]
     pub retarget_bits: bool,
+    /// Template changes per minute on an unchanged tip, as a node with a
+    /// busy mempool makes them: the fake node adds 1,000 sats of fees to
+    /// `coinbasevalue` at this rate, on its own monotonic clock from the
+    /// instant the tip was set, and changes nothing else, so the server's
+    /// template fingerprint moves and it republishes on the same tip. A
+    /// frontend sees at most one change per `--blockpoll-seconds`. 0 (the
+    /// default) serves one template per tip, as every earlier run did;
+    /// finite, and at most 600.
+    #[arg(long, default_value_t = 0.0)]
+    pub template_changes_per_minute: f64,
     /// Offered shares per second during warm-up, the phase the external tips
     /// are minted in, so the tips' refreshes run over a ledger that is still
     /// receiving shares. Defaults to the steady-state rate, as before.
@@ -563,6 +573,7 @@ impl Args {
         }
         crate::cluster::Replication::parse(&self.replication)?;
         self.template_bits()?;
+        self.template_churn()?;
         ensure!(
             self.pool_fee_bps <= 10_000,
             "--pool-fee-bps must be 0..10000, as PRISM_POOL_FEE_BPS is"
@@ -604,7 +615,8 @@ impl Args {
 
     /// What `--node qbitd` can run, refused at entry (EP-VALIDATION): the
     /// ramp produces one difficulty, so the bits are the default's; the
-    /// per-height walk is the fake node's; recipients need wallet-issued
+    /// per-height walk and the same-tip template changes are the fake node's;
+    /// recipients need wallet-issued
     /// addresses (#553); every phase's rate must imply an own-block cadence
     /// inside the band; and the run must fit in the ramped epoch. Where the
     /// node's executable is, like `--server-bin`, is checked when the run
@@ -622,6 +634,11 @@ impl Args {
             !self.retarget_bits,
             "--retarget-bits walks the fake node's bits; a real node's bits are its chain's, so \
              --node qbitd refuses it"
+        );
+        ensure!(
+            self.template_changes_per_minute == 0.0,
+            "--template-changes-per-minute changes the fake node's template; a real node's \
+             template is its mempool's, so --node qbitd refuses it"
         );
         ensure!(
             self.recipients.is_none(),
@@ -712,6 +729,13 @@ impl Args {
             crate::window::TEMPLATE_BITS
         );
         Ok(bits)
+    }
+
+    /// `--template-changes-per-minute`, range-checked by the node's own
+    /// constructor, so the rate validated at entry is the rate the node is
+    /// opened with (EP-VALIDATION, EP-CONFIG).
+    pub fn template_churn(&self) -> Result<crate::node::TemplateChurn> {
+        crate::node::TemplateChurn::new(self.template_changes_per_minute)
     }
 
     /// The population the realism flags ask for, parsed and range-checked.
