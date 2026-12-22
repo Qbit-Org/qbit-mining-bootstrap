@@ -123,9 +123,36 @@ def ordinary_prefix(command: list[str]) -> list[str]:
     return prefix
 
 
-def ended(status: int = 0, output: str = "", effect=None) -> types.SimpleNamespace:
-    """What a command the runner starts does: print, act on its environment, end with a status."""
-    return types.SimpleNamespace(returncode=status, output=output, effect=effect)
+def ended(status: int = 0, output: str = "", effect=None, quiet: bool = False) -> types.SimpleNamespace:
+    """What a command the runner starts does: print, act on its environment, end with a status.
+
+    Under --prebuilt the harness puts cargo's `Running` line, naming the
+    recorded binary, before the output of a command that has none (see
+    announced()); `quiet` leaves it out, as a cargo told to be quiet does.
+    """
+    return types.SimpleNamespace(returncode=status, output=output, effect=effect, quiet=quiet)
+
+
+def announced(metadata: dict, command: list[str], environment: dict, result):
+    """The result of a --prebuilt shard's command, with the line cargo prints
+    before it starts the command's test binary: the recorded one, unless the
+    command's own output already names one or the command is quiet."""
+    output = result.output if isinstance(getattr(result, "output", None), str) else ""
+    if "RUSTC_WRAPPER" not in environment or getattr(result, "quiet", False) is True or "     Running " in output:
+        return result
+    try:
+        binaries = json.loads(runner.PREBUILT_PATH.read_text(encoding="utf-8"))["binaries"]
+    except (OSError, ValueError, KeyError):
+        return result
+    package, kind = command[4], command[5][2:]
+    name = command[6] if kind != "lib" else next(
+        target["name"] for candidate in metadata["packages"] if candidate["name"] == package
+        for target in candidate["targets"] if target["kind"] == ["lib"])
+    binary = binaries.get(f"{package}::{kind}::{name} {'ignored' if '--ignored' in command else 'ordinary'}")
+    if not isinstance(binary, str) or "/deps/" not in binary:
+        return result
+    return types.SimpleNamespace(returncode=result.returncode, effect=getattr(result, "effect", None),
+                                 output=f"     Running tests/{name}.rs ({binary})\n" + output)
 
 
 # The binary the fixture's build leaves for its `new_contract` test: what cargo says it started for that command.
@@ -234,8 +261,8 @@ def shard_environment(metadata, gated=FIXTURE_GATED, durations=None, summary=Fal
             mock.patch.object(runner, "PREBUILT_PATH", root / "target" / "prism-test-binaries.json"),
             mock.patch.object(runner.subprocess, "check_output", side_effect=answer) as check_output,
             mock.patch.object(runner.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=b"")) as tool,
-            mock.patch.object(runner.subprocess, "Popen",
-                              side_effect=lambda command, **options: FakeProcess(run(command, **options), command, options)),
+            mock.patch.object(runner.subprocess, "Popen", side_effect=lambda command, **options: FakeProcess(
+                announced(metadata, command, options["env"], run(command, **options)), command, options)),
             contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()),
         ):
             if not summary:
@@ -1254,8 +1281,11 @@ class RetryTests(unittest.TestCase):
             child = Path(directory) / "child"
             program = (
                 "import subprocess, sys, time\n"
-                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
-                f"open({str(child)!r}, 'w').write(str(child.pid))\n"
+                "sleep = [sys.executable, '-c', 'import time; time.sleep(300)']\n"
+                # One in the command's own group, and one that takes a session
+                # of its own, as a server a test starts does.
+                "started = [subprocess.Popen(sleep), subprocess.Popen(sleep, start_new_session=True)]\n"
+                f"open({str(child)!r}, 'w').write(' '.join(str(child.pid) for child in started))\n"
                 "print('started', flush=True)\n"
                 "time.sleep(300)\n"
             )
@@ -1276,22 +1306,28 @@ class RetryTests(unittest.TestCase):
             self.assertEqual((outcome.timed_out, outcome.status), (True, -9))
             # What it printed before it was stopped was copied to the log and kept.
             self.assertEqual((outcome.output, printed.getvalue()), ("started\n", "started\n"))
-            # The process it started is gone too: no longer there, or dead and
-            # not yet collected. It can vanish between two looks at it.
-            status = Path(f"/proc/{int(child.read_text())}/status")
+            # The processes it started are gone too, the one in its group and
+            # the one in a session of its own: no longer there, or dead and
+            # not yet collected. One can vanish between two looks at it.
+            started_by_it = [int(pid) for pid in child.read_text().split()]
+            self.assertEqual(len(started_by_it), 2)
 
-            def gone() -> bool:
+            def gone(pid: int) -> bool:
                 try:
-                    return "\nState:\tZ" in status.read_text()
+                    return "\nState:\tZ" in Path(f"/proc/{pid}/status").read_text()
                 except (FileNotFoundError, ProcessLookupError):
                     return True
 
             for _ in range(600):
-                if gone():
+                if all(map(gone, started_by_it)):
                     break
                 time.sleep(0.05)
             else:
-                self.fail("the process the command started outlived it")
+                self.fail("a process the command started outlived it")
+            # A process is told from a later one of its number by when it started.
+            self.assertIsNotNone(runner.process_born(os.getpid()))
+            self.assertEqual(runner.process_born(os.getpid()), runner.process_born(os.getpid()))
+            self.assertNotIn(os.getpid(), [pid for pid, _ in runner.descendants(os.getpid())])
 
     def test_a_commands_output_is_copied_in_order_and_returned(self):
         program = ("import sys\nprint('one', flush=True)\nprint('two', file=sys.stderr, flush=True)\n"
@@ -1543,6 +1579,43 @@ class PrebuiltTests(unittest.TestCase):
         self.assertEqual(plain.tools, [])
         # The scratch directory with the wrapper does not outlive the shard.
         self.assertFalse(Path(prebuilt.environments[0]["RUSTC_WRAPPER"]).parent.exists())
+
+    def test_cargo_prints_plainly_whatever_the_caller_asked_and_a_binary_it_does_not_name_is_not_taken_on_trust(self):
+        script = {CONTRACT: ended(101, libtest_failure(NAME)), COUNT: ended(0, libtest_pass())}
+        asked = {"CARGO_TERM_COLOR": "always", "CARGO_TERM_QUIET": "true", "CARGO_TERM_VERBOSE": "true"}
+        # The lines this script reads (which binary cargo started, that a test
+        # run failed) are cargo's, and cargo words them by these settings.
+        for shard in (Shard(script, environment=asked), Shard(script, environment=asked, prebuilt=True, unpacked=True),
+                      Shard(script)):
+            self.assertEqual((shard.status, len(shard.environments)), (0, COUNT + 1))
+            for environment in shard.environments:
+                self.assertEqual({name: environment.get(name) for name in asked}, runner.CARGO_DISPLAY)
+        self.assertEqual(runner.CARGO_DISPLAY, {"CARGO_TERM_COLOR": "never", "CARGO_TERM_QUIET": "false",
+                                                "CARGO_TERM_VERBOSE": "false"})
+        # In colour neither line would be read.
+        coloured = "\x1b[1m\x1b[92m     Running\x1b[0m tests/new_contract.rs (target/debug/deps/x-0123456789abcdef)\n"
+        self.assertIsNone(runner.ran_binary(coloured))
+        self.assertEqual(runner.ran_binary(coloured.replace("\x1b[1m\x1b[92m", "").replace("\x1b[0m", "")),
+                         "target/debug/deps/x-0123456789abcdef")
+        self.assertEqual(runner.ran_binary("     Running unittests src/lib.rs (target/debug/deps/lib-0123456789abcdef)\n"),
+                         "target/debug/deps/lib-0123456789abcdef")
+        self.assertIsNone(failed_tests(libtest_failure(NAME).replace("error: test failed", "\x1b[91merror\x1b[0m: test failed")))
+        # A command that succeeded without cargo saying which binary it
+        # started: under --prebuilt that is not known to be the recorded one,
+        # and the shard stops, failing.
+        shard = Shard({CONTRACT: ended(0, libtest_pass(passed=4), quiet=True)}, prebuilt=True, unpacked=True)
+        self.assertEqual((shard.calls, shard.status), (shard.expected[:CONTRACT + 1], 1))
+        self.assertEqual(len(shard.said(
+            f"stopped after {shlex.join(shard.expected[CONTRACT])}: cargo did not say which binary it started for this"
+            f" command, so it cannot be held to the recorded {CONTRACT_BINARY}; {COUNT - CONTRACT - 1} of {COUNT}"
+            " commands were not run")), 1)
+        # An example has no test binary to start, and its command says nothing of one: no reason to stop.
+        example = Shard({}).position("-p", "core", "--example")
+        shard = Shard({example: ended(0, "    Finished `test` profile\n", quiet=True)}, prebuilt=True, unpacked=True)
+        self.assertEqual((shard.calls, shard.status), (shard.expected, 0))
+        # A shard that builds for itself has no record to hold cargo to.
+        shard = Shard({CONTRACT: ended(0, libtest_pass(passed=4), quiet=True)})
+        self.assertEqual((shard.calls, shard.status), (shard.expected, 0))
 
     def test_only_an_unpacked_target_is_given_a_new_time_and_only_where_the_build_built(self):
         seen = {}

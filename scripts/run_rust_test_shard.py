@@ -155,6 +155,12 @@ PREBUILT_PATH = ROOT / "target" / "prism-test-binaries.json"
 TEST_TIME_BUILDS = [
     ["cargo", "build", "--locked", "-p", "qbit-prism-load", "-p", "qbit-prism-server", "--bin", "qbit-prism-server"],
 ]
+# How cargo prints is what this script reads: its `Running` line names the
+# binary it started, and its `error: test failed` line ends a failed run. In
+# colour those lines carry escape codes, quiet has no `Running` line, and
+# verbose words it otherwise, so the commands get these whatever the caller
+# or cargo's configuration says; the environment outranks the configuration.
+CARGO_DISPLAY = {"CARGO_TERM_COLOR": "never", "CARGO_TERM_QUIET": "false", "CARGO_TERM_VERBOSE": "false"}
 # The file a --prebuilt shard's compiler wrapper writes each refusal to.
 REFUSED_VARIABLE = "RUST_TEST_SHARD_REFUSED_COMPILES"
 # The gate's manifest (crates/qbit-prism-test-gate); a retry gets its own.
@@ -420,6 +426,34 @@ def echo(data: bytes) -> None:
     sys.stdout.flush()
 
 
+def process_born(pid: int) -> str | None:
+    """When a process started, as /proc counts it: with its number, which process it is. None when it is gone."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def descendants(root: int) -> list[tuple[int, str]]:
+    """Every process below `root` by parentage, whatever its group or session, each with when it started."""
+    children: dict[int, list[tuple[int, str]]] = {}
+    try:
+        entries = [entry for entry in os.listdir("/proc") if entry.isdigit()]
+    except OSError:
+        return []
+    for entry in entries:
+        try:
+            fields = Path(f"/proc/{entry}/stat").read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
+            children.setdefault(int(fields[1]), []).append((int(entry), fields[19]))
+        except (OSError, IndexError, ValueError):
+            continue
+    found, queue = [], list(children.get(root, []))
+    while queue:
+        found.append(queue.pop())
+        queue.extend(children.get(found[-1][0], []))
+    return found
+
+
 def run_command(command: list[str], environment: dict[str, str], timeout: float | None = None) -> Outcome:
     """Run one command from the repository root; return its status and what it printed.
 
@@ -430,9 +464,15 @@ def run_command(command: list[str], environment: dict[str, str], timeout: float 
     pipe, because a process the command leaves behind keeps a pipe open, and
     reading that pipe to its end would hold the shard up.
 
-    With a timeout the command runs in a process group of its own, and the
-    whole group is killed when the time is up: the servers a test started go
-    with it. The command is also stopped when this process is interrupted.
+    With a timeout the command runs in a process group of its own. When the
+    time is up the whole group is killed, and with it every process then
+    found below the command in another group: a server a test started in a
+    session of its own. What is not found is a process that has left the
+    tree, a daemon whose starter has exited, as a PostgreSQL started through
+    pg_ctl has: it stays until the job ends. Finding those would take making
+    this process the reaper of every orphan below it, which changes whose
+    child the orphans of every test are. The command is also stopped when
+    this process is interrupted.
     """
     started = time.monotonic()
     directory = tempfile.mkdtemp(prefix="rust-test-shard-")
@@ -467,10 +507,20 @@ def run_command(command: list[str], environment: dict[str, str], timeout: float 
                     if timeout is None:
                         process.kill()
                     else:
+                        # Looked up while their parents still live: killing
+                        # the group first would cut them loose from the tree.
+                        below = descendants(process.pid)
                         try:
                             os.killpg(process.pid, signal.SIGKILL)
                         except ProcessLookupError:
                             pass
+                        for pid, born in below:
+                            # The same process still, not another with its number.
+                            if process_born(pid) == born:
+                                try:
+                                    os.kill(pid, signal.SIGKILL)
+                                except ProcessLookupError:
+                                    pass
                     process.wait()
             copy()
     finally:
@@ -704,6 +754,13 @@ def run_shard(
                 f"cargo started {started} for this command, and the record names {expected}: the shard is not"
                 f" running the binaries --build recorded; {len(commands) - ran} of {len(commands)} commands were"
                 " not run"
+            )
+        elif expected is not None and started is None and outcome.status == 0 and "/deps/" in expected:
+            # A test binary ran, or the command would not have succeeded, and
+            # cargo did not say which. Not known is not the recorded one.
+            stopped = (
+                f"cargo did not say which binary it started for this command, so it cannot be held to the recorded"
+                f" {expected}; {len(commands) - ran} of {len(commands)} commands were not run"
             )
         if stopped:
             break
@@ -1514,7 +1571,7 @@ def main(argv: list[str] | None = None) -> int:
                 handle.write("```\n" + "\n".join(description) + "\n```\n\n")
         deadline = None if args.time_limit_minutes is None else started + args.time_limit_minutes * 60
         if identity is None:
-            return run_shard(plan, args.shard_index, summary, dict(os.environ), deadline=deadline)
+            return run_shard(plan, args.shard_index, summary, dict(os.environ) | CARGO_DISPLAY, deadline=deadline)
         stamped = "no file under it was given a new time"
         if args.unpacked:
             # The registry's sources first, then one time on what --build
@@ -1545,7 +1602,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         scratch = tempfile.mkdtemp(prefix="rust-test-shard-prebuilt-")
         try:
-            environment, refused = prebuilt_environment(Path(scratch), dict(os.environ))
+            environment, refused = prebuilt_environment(Path(scratch), dict(os.environ) | CARGO_DISPLAY)
             print(
                 f"{PREBUILT_NOTICE} {shown(PREBUILT_PATH)}, built from tree {identity['tree']}; {stamped}, and nothing"
                 " is compiled in this shard", flush=True,

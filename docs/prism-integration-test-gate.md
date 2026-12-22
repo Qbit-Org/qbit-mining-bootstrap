@@ -294,7 +294,11 @@ which puts the binaries one directory deeper. A build target named in cargo's
 configuration files is known to cargo alone: `--build` stops at its first
 build, whose binaries are not where it builds, and records nothing; a
 `--prebuilt` shard stops at the first command for which cargo starts another
-binary than the recorded one, or asks to compile.
+binary than the recorded one, does not say which it started, or asks to
+compile. The shard reads that, and a failed test run, from what cargo prints,
+so its commands run with `CARGO_TERM_COLOR=never`, `CARGO_TERM_QUIET=false`
+and `CARGO_TERM_VERBOSE=false` whatever the caller or cargo's configuration
+says.
 
 Re-running a failed shard alone (`gh run rerun <run> --failed`) does not run
 the build job again: the shard downloads the archive the run's first attempt
@@ -322,12 +326,15 @@ GB, downloaded and unpacked in 20 to 62 seconds.
 When a command fails and its test binary ran to its end and listed the tests
 that failed, the shard runs each of them again after its last command: alone,
 by its exact name, in a new process, for at most the time its whole command
-took plus a minute. A test that then passes is recorded as `FLAKY` in the log
-and in the job summary, with its binary and both results, and as a warning
-annotation on the run's page, and the shard passes. The first run's output
-stays in the log, and the command still counts as failed in the table and in
-its `rust-test-shard-duration:` line. A test that fails again, or whose retry
-ends without a result, fails the shard. Nothing is run again when
+took plus a minute. A retry that is out of time is stopped with its process
+group and with every process then found below it in another group; a daemon
+that has left the tree by then, as a PostgreSQL started through `pg_ctl` has,
+stays until the job ends. A test that then passes is recorded as `FLAKY` in
+the log and in the job summary, with its binary and both results, and as a
+warning annotation on the run's page, and the shard passes. The first run's
+output stays in the log, and the command still counts as failed in the table
+and in its `rust-test-shard-duration:` line. A test that fails again, or whose
+retry ends without a result, fails the shard. Nothing is run again when
 
 - the binary's own results are not known: a build failure, a crash, a signal,
   or any output that does not end with libtest's list of failed tests, its
