@@ -300,21 +300,30 @@ failure, and it records neither.
 - **No pass marker.** `tree-marker-save` has no status function in its `if`,
   so GitHub starts it only when every job it needs succeeded, and a job that
   was cancelled with its run did not. A run cancelled while that job is
-  already running had passed every job the marker stands for, and may or may
-  not get as far as saving its key. If it does, the job still reports
-  `cancelled`, and `decide` trusts only a marker whose save job concluded
-  success in the attempt that saved it: the entry is refused, and as the
+  already running had passed every job the marker stands for. A save job
+  stopped before its end reports `cancelled`, whether or not it got as far as
+  saving its key, and `decide` trusts only a marker whose save job concluded
+  success in the attempt that saved it: such an entry is refused, and as the
   newest under its prefix it hides an older valid one until a full run of the
   tree passes again. That costs full runs, never a false pass.
-- **No fail marker.** `tree-marker-fail` runs under `!cancelled()`, which is
-  false for every job of a cancelled run. A job that GitHub cancelled at its
-  own `timeout-minutes` is different: the run was not cancelled, the job
-  reports `cancelled`, and that is recorded as a failure of the tree, as
-  before. What a cancelled run that was failing leaves open is under "A
-  failing run that a newer run cancels".
+- **No fail marker.** `tree-marker-fail` runs under `!cancelled()`, so it
+  does not start in a cancelled run. One that was already running belongs to
+  a run that had failed before it was cancelled, and whatever it saved before
+  it was stopped is a true record. A job that GitHub cancelled at its own
+  `timeout-minutes` is different: the run was not cancelled, the job reports
+  `cancelled`, and that is recorded as a failure of the tree, as before. What
+  a cancelled run that was failing leaves open is under "A failing run that a
+  newer run cancels".
 - **A failed aggregate check, on the commit it tested.** `Lint, compile, and
-  test` runs under `always()`, so it still runs in a cancelled run, finds the
-  jobs it needs cancelled and fails. That check belongs to the run's own head
+  test` runs under `always()`. GitHub's
+  [workflow cancellation reference](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation)
+  says of a job in a run being cancelled: "If the condition evaluates to
+  `true`, the job will not get canceled. For example, the condition
+  `if: always()` would evaluate to true and the job continues to run." So it
+  still runs in a cancelled run, finds the jobs it needs cancelled and fails.
+  (That is GitHub's documented behaviour: when this was written no `ci.yml`
+  run with these jobs had been cancelled as a whole, so it had not been seen
+  here.) That check belongs to the run's own head
   commit. After a push, that is the pull request's previous head: the pull
   request's checks are those of its new head, which only the newer run
   reports. After a reopen both runs tested the same commit, and it carries
