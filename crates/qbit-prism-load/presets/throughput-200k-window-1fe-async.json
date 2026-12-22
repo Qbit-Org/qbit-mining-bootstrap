@@ -80,6 +80,7 @@
     "--storm-reconnect-seconds": 5,
     "--stratum-max-pending-initial-jobs": 2016,
     "--template-bits": "1e7fffff",
+    "--template-changes-per-minute": 0,
     "--warmup-seconds": 30,
     "--window-shares": 200000,
     "--work-timeout": 120
