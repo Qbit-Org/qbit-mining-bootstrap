@@ -5620,10 +5620,10 @@ async fn sync_seq_cursor_rows(pool: &PgPool) -> Result<Vec<Value>> {
 /// that died with no error for the pass to see: the new one may have
 /// reached a peer restored or failed over behind the same URL, whose
 /// sequence can stand below the old mark. So a mark does not outlive the
-/// connection it was read on. Under a held barrier, a pass on the
-/// connection that read the mark reads both streams up to it and settles
-/// their cursors there; once that connection is ended and the pool has
-/// opened another, the pass reads neither and writes neither cursor.
+/// session that read it. Under a held barrier, a pass the session that read
+/// the mark answers reads both streams up to it and settles their cursors
+/// there; once that session is ended and another answers, the pass reads
+/// neither and writes neither cursor.
 #[tokio::test]
 async fn a_sync_mark_never_outlives_the_connection_it_was_read_on() -> Result<()> {
     let Some(raw) = gate::database_url(gate::site!())? else {
@@ -5644,8 +5644,8 @@ async fn a_sync_mark_never_outlives_the_connection_it_was_read_on() -> Result<()
             .execute(&mut *writer)
             .await?;
         let held = async {
-            // The control: on the connection the mark was read on, a pass
-            // reads up to it, which settles both cursors again.
+            // The control: answered by the session that read the mark, a
+            // pass reads up to it, which settles both cursors again.
             let cursors = sync_seq_cursor_rows(&pair.b.pool).await?;
             ensure!(cursors.len() == 2, "{cursors:?}");
             let report = on_b.pass().await?;
@@ -5685,11 +5685,11 @@ async fn a_sync_mark_never_outlives_the_connection_it_was_read_on() -> Result<()
                     report.reached_peer
                         && report.refused.is_none()
                         && report.failed_streams.is_empty(),
-                    "pass {pass} on the new connection: {report:?}"
+                    "pass {pass} on the new session: {report:?}"
                 );
                 ensure!(
                     sync_seq_cursor_rows(&pair.b.pool).await? == settled,
-                    "pass {pass} read up to a mark another connection had read"
+                    "pass {pass} read up to a mark another session had read"
                 );
             }
             Ok::<_, anyhow::Error>(())
@@ -5697,7 +5697,7 @@ async fn a_sync_mark_never_outlives_the_connection_it_was_read_on() -> Result<()
         .await;
         writer.rollback().await?;
         held?;
-        // The barrier is free: the new connection reads its own mark.
+        // The barrier is free: the new session reads its own mark.
         land(&pair.a, "after", 101).await?;
         pass_until(&mut on_b, async |_| {
             Ok(blocks_and_prepared_of_a(&pair.b.pool).await? == (2, 1))
