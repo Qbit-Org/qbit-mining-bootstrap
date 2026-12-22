@@ -16,6 +16,26 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # One group per pull request: a newer run for a pull request (a push to its
+  # branch, a reopen, the signed squash) cancels that pull request's run still
+  # in progress, whose result nobody will read. The group is the pull request's
+  # number, never its branch name, so no two pull requests share one.
+  # Every other event gets a group of its own, named for its run, and is never
+  # cancelled: a push run is the record of that commit on its branch
+  # (docs/releasing.md refuses a release whose commit has a cancelled push
+  # run), and a dispatch was asked for by hand. That name has to be the run's
+  # and not the branch's: even without cancel-in-progress GitHub keeps one run
+  # of a group going and at most one waiting, and reports the waiting one
+  # cancelled when a newer one arrives, so a fixed name would cancel push runs.
+  # What a cancelled run leaves behind (neither marker, and a failed aggregate
+  # check on the commit it tested) is in docs/ci-same-tree-skip.md.
+  group: >-
+    ${{ github.event_name == 'pull_request'
+    && format('ci-pr-{0}', github.event.pull_request.number)
+    || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # The pass marker's salt (docs/ci-same-tree-skip.md): a repository variable,
   # so that bumping it (gh variable set TREE_PASS_SALT) makes every pull request
