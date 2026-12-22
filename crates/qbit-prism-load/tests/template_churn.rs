@@ -15,7 +15,7 @@ use qbit_prism_load::{
     cli::Args,
     cluster::{self, ManagedPostgres, Replication},
     compare::{self, LoadedRun, Manifest},
-    measure::{self, CounterDelta, JobTableReading, MetricsScrape},
+    measure::{self, CounterDelta, JobTableRead, JobTableReading, MetricsScrape},
     node::{
         NodeState, TemplateChurn, TipOrigin, BASE_COINBASE_VALUE, MAX_TEMPLATE_CHANGES_PER_MINUTE,
         TEMPLATE_CHANGE_FEE_SATS,
@@ -402,6 +402,14 @@ fn reading(rows: i64, bytes: i64) -> JobTableReading {
     }
 }
 
+/// A read of the job table that published its statistics.
+fn read_of(reading: Result<JobTableReading, String>) -> JobTableRead {
+    JobTableRead {
+        reading,
+        statistics_published: Ok(()),
+    }
+}
+
 fn phase(frontends: Vec<FrontendCounters>) -> PhaseChurn {
     PhaseChurn {
         window_seconds: 30.0,
@@ -410,8 +418,9 @@ fn phase(frontends: Vec<FrontendCounters>) -> PhaseChurn {
             changes: 6,
         },
         frontends,
-        job_table_start: Ok(reading(100, 65_536)),
-        job_table_end: Ok(reading(340, 98_304)),
+        job_table_start: read_of(Ok(reading(100, 65_536))),
+        job_table_end: read_of(Ok(reading(340, 98_304))),
+        earlier_read_leak: None,
     }
 }
 
@@ -591,7 +600,7 @@ fn an_unreadable_republication_count_is_unknown_not_zero() {
     // A job table that could not be read at one end has no growth, and says
     // why; a real node's changes are not counted, and say so.
     let mut unread_table = phase(vec![republished]);
-    unread_table.job_table_end = Err("qbit_prism_jobs could not be read: timeout".into());
+    unread_table.job_table_end = read_of(Err("qbit_prism_jobs could not be read: timeout".into()));
     unread_table.node = NodeChanges::Real;
     let block = unread_table.report(&[]);
     assert_eq!(block["job_table"]["start"]["rows"], 100);
@@ -603,6 +612,151 @@ fn an_unreadable_republication_count_is_unknown_not_zero() {
     assert!(block["node"]["template_changes"].is_null());
     assert!(block["node"]["unavailable_reason"].is_string());
     assert_eq!(block["node"]["configured_changes_per_minute"], 0.0);
+}
+
+#[test]
+fn a_failed_or_unpublished_job_table_read_is_marked_and_logged() {
+    let frontend = || {
+        let scrape = scraped("load-fe-0", &metrics_body(&[("initial", "full", 1)], 10));
+        template_churn::frontend_counters(&scrape, &[], &scrape, 0)
+    };
+    let counters = |block: &Value| block["job_table"]["phase_database_counters"].clone();
+
+    // Both reads clean: nothing to log, and the phase's WAL records, bytes
+    // and full-page images are shown free of the reads.
+    let clean = phase(vec![frontend()]);
+    for (which, read) in [
+        ("start", &clean.job_table_start),
+        ("end", &clean.job_table_end),
+    ] {
+        assert!(template_churn::read_warnings("warm_up", which, read).is_empty());
+    }
+    let block = clean.report(&[]);
+    assert_eq!(counters(&block)["clean_of_job_table_reads"], true);
+    assert!(counters(&block)["unavailable_reason"].is_null());
+    for end in ["start", "end"] {
+        let read = &block["job_table"]["reads"][end];
+        assert_eq!(read["read"], true, "{block}");
+        assert_eq!(read["statistics_published"], true, "{block}");
+        assert!(
+            read["unavailable_reason"].is_null() && read["statistics_unpublished_reason"].is_null()
+        );
+    }
+    // The block says which figures that covers, and which it does not.
+    let kept = counters(&block)["kept_clean_of_the_reads"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let not_kept = counters(&block)["not_kept_clean_of_the_reads"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for figure in ["records", "bytes", "full_page_images"] {
+        assert!(kept.contains(figure), "{kept}");
+    }
+    for figure in ["writes", "syncs", "checkpoints", "fewer WAL records"] {
+        assert!(not_kept.contains(figure), "{not_kept}");
+    }
+
+    // A start read whose scan failed but which published its statistics:
+    // logged, no start figure and no growth, and the counters still clean,
+    // because what the scan wrote was published before they were read.
+    let mut failed = phase(vec![frontend()]);
+    failed.job_table_start = read_of(Err(
+        "qbit_prism_jobs could not be read: canceling statement due to statement timeout".into(),
+    ));
+    let warnings = template_churn::read_warnings("steady_state", "start", &failed.job_table_start);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("steady_state")
+            && warnings[0].contains("start read of the job table failed")
+            && warnings[0].contains("statement timeout"),
+        "{warnings:?}"
+    );
+    let block = failed.report(&[]);
+    assert_eq!(block["job_table"]["reads"]["start"]["read"], false);
+    assert!(block["job_table"]["reads"]["start"]["unavailable_reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("statement timeout")));
+    assert!(block["job_table"]["start"].is_null() && block["job_table"]["growth"].is_null());
+    assert!(block["job_table"]["unavailable_reason"].is_string());
+    assert_eq!(counters(&block)["clean_of_job_table_reads"], true);
+
+    // A start read that could not publish its statistics, whether or not it
+    // read the table: logged, and this phase's counters cannot be shown
+    // clean. A reading it did take is still reported.
+    for reading in [
+        Ok(reading(100, 65_536)),
+        Err("qbit_prism_jobs could not be read: the read did not finish within 15 s".to_owned()),
+    ] {
+        let scanned = reading.is_ok();
+        let mut unpublished = phase(vec![frontend()]);
+        unpublished.job_table_start = JobTableRead {
+            reading,
+            statistics_published: Err("pg_stat_force_next_flush() failed: no such function".into()),
+        };
+        let warnings =
+            template_churn::read_warnings("burst", "start", &unpublished.job_table_start);
+        assert_eq!(warnings.len(), if scanned { 1 } else { 2 }, "{warnings:?}");
+        let leak = warnings.last().unwrap();
+        assert!(
+            leak.contains("burst")
+                && leak.contains("did not publish its own statistics")
+                && leak.contains("no such function"),
+            "{leak}"
+        );
+        let block = unpublished.report(&[]);
+        assert_eq!(block["job_table"]["reads"]["start"]["read"], scanned);
+        assert_eq!(
+            block["job_table"]["reads"]["start"]["statistics_published"],
+            false
+        );
+        assert_eq!(block["job_table"]["start"].is_object(), scanned);
+        assert_eq!(
+            counters(&block)["clean_of_job_table_reads"],
+            false,
+            "{block}"
+        );
+        let reason = counters(&block)["unavailable_reason"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            reason.contains("this phase's start read") && reason.contains("no such function"),
+            "{reason}"
+        );
+    }
+
+    // An end read that could not publish is the next phase's concern: this
+    // phase's counters were read before it ran, and stay clean; the phase
+    // that follows carries the reason, on top of any of its own.
+    let mut before_it = phase(vec![frontend()]);
+    before_it.job_table_end.statistics_published = Err("the connection was lost".into());
+    let warnings = template_churn::read_warnings("warm_up", "end", &before_it.job_table_end);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let block = before_it.report(&[]);
+    assert_eq!(
+        block["job_table"]["reads"]["end"]["statistics_published"],
+        false
+    );
+    assert_eq!(counters(&block)["clean_of_job_table_reads"], true);
+    let mut after_it = phase(vec![frontend()]);
+    after_it.earlier_read_leak = before_it
+        .job_table_end
+        .leak_reason("the previous phase's end");
+    let block = after_it.report(&[]);
+    assert_eq!(counters(&block)["clean_of_job_table_reads"], false);
+    assert!(counters(&block)["unavailable_reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("the previous phase's end read")
+            && reason.contains("the connection was lost")));
+    after_it.job_table_start.statistics_published = Err("no such function".into());
+    let reason = after_it.counters_leak_reason().unwrap();
+    assert!(
+        reason.contains("the previous phase's end read")
+            && reason.contains("this phase's start read"),
+        "{reason}"
+    );
 }
 
 /// Set `pointer` in `target`, creating objects on the way; a numeric key
@@ -898,13 +1052,17 @@ async fn job_table_reads_against(pool: &PgPool) -> Result<()> {
     // The control: a scan of the job table over expired rows writes WAL, and
     // read inside a counter window it is in that window's figures. This is
     // what every phase of every preset would carry.
+    // The scan cannot be called on its own, so the window here is the one
+    // from a phase's end counters, which `phase_database_end` reads just
+    // before it scans, to a counter read after it.
     run_and_publish(pool, &[&expire(0)]).await?;
-    let before = measure::database_counters(pool).await;
-    let reading = measure::job_table(pool).await.map_err(anyhow::Error::msg)?;
+    let end = measure::phase_database_end(pool).await;
     let after = measure::database_counters(pool).await;
+    let reading = end.job_table.reading.clone().map_err(anyhow::Error::msg)?;
     assert_eq!(reading.rows, JOB_ROWS - BAND / 2);
     assert!(reading.total_relation_bytes > 0);
-    let visible = wal_records(&before, &after)?;
+    assert_eq!(end.job_table.statistics_published, Ok(()));
+    let visible = wal_records(&end.counters, &after)?;
     assert!(
         visible >= scan_wal_records_at_least,
         "a scan inside a counter window put {visible} WAL records in it, fewer than the \
@@ -917,8 +1075,9 @@ async fn job_table_reads_against(pool: &PgPool) -> Result<()> {
     let start = measure::phase_database_start(pool).await;
     let end = measure::phase_database_end(pool).await;
     let expected_rows = JOB_ROWS - 2 * (BAND / 2);
-    for reading in [&start.job_table, &end.job_table] {
-        assert_eq!(reading.as_ref().map(|r| r.rows), Ok(expected_rows));
+    for read in [&start.job_table, &end.job_table] {
+        assert_eq!(read.reading.as_ref().map(|r| r.rows), Ok(expected_rows));
+        assert_eq!(read.statistics_published, Ok(()));
     }
     let in_phase = wal_records(&start.counters, &end.counters)?;
     eprintln!(
@@ -973,9 +1132,106 @@ async fn job_table_reads_against(pool: &PgPool) -> Result<()> {
         "the end read's scan wrote {after_phase} WAL records after the phase's counters"
     );
     assert_eq!(
-        end.job_table.as_ref().map(|r| r.rows),
+        end.job_table.reading.as_ref().map(|r| r.rows),
         Ok(JOB_ROWS - BANDS * (BAND / 2))
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_table_read_that_fails_half_way_still_publishes_its_wal() -> Result<()> {
+    let Some(pg_bin) = test_gate::pg_bin_dir(test_gate::site!())? else {
+        return Ok(());
+    };
+    let bin = PathBuf::from(pg_bin);
+    cluster::verify_bin_dir(&bin)?;
+    let mut managed = ManagedPostgres::start(bin, Replication::None, 20, false)
+        .await
+        .context("start the managed primary")?;
+    let pool = PgPool::connect(&managed.primary_url).await?;
+    let outcome = failing_job_table_read_against(&pool).await;
+    pool.close().await;
+    managed.stop();
+    outcome
+}
+
+async fn failing_job_table_read_against(pool: &PgPool) -> Result<()> {
+    // A job table whose scan reads every row and then fails, as a scan the
+    // server cancels half way does after it has pruned what it reached: the
+    // rows are behind a view whose last branch raises. No index, so the
+    // scan is of the heap.
+    run_and_publish(
+        pool,
+        &[
+            "CREATE TABLE jobs_behind_the_view (job_id bigint NOT NULL, payload text NOT NULL) \
+             WITH (autovacuum_enabled = false)",
+            &format!(
+                "INSERT INTO jobs_behind_the_view \
+                 SELECT g, repeat('x', 400) FROM generate_series(1, {BAND}) g"
+            ),
+            "CREATE FUNCTION the_scan_fails() RETURNS bigint LANGUAGE plpgsql VOLATILE AS \
+             $$ BEGIN RAISE EXCEPTION 'the scan fails here'; END $$",
+            "CREATE VIEW qbit_prism_jobs AS \
+             SELECT job_id FROM jobs_behind_the_view UNION ALL SELECT the_scan_fails()",
+            "DELETE FROM jobs_behind_the_view WHERE job_id % 2 = 0",
+        ],
+    )
+    .await?;
+    let pages: i64 = sqlx::query_scalar(
+        "SELECT (pg_relation_size('jobs_behind_the_view') / current_setting('block_size')::bigint)::bigint",
+    )
+    .fetch_one(pool)
+    .await?;
+    // One prune record for each full page, as in the test above.
+    let scan_wal_records_at_least = pages / 2;
+    assert!(
+        scan_wal_records_at_least >= CONTROL_MARGIN * BACKGROUND_WAL_RECORDS_AT_MOST,
+        "{pages} pages give {scan_wal_records_at_least} records, too close to the bound of \
+         {BACKGROUND_WAL_RECORDS_AT_MOST}"
+    );
+
+    // The phase's start read fails after its scan pruned every page.
+    let before = measure::database_counters(pool).await;
+    let start = measure::phase_database_start(pool).await;
+    let failure = start
+        .job_table
+        .reading
+        .clone()
+        .expect_err("the scan raises after its last row");
+    assert!(failure.contains("the scan fails here"), "{failure}");
+    // It is not silent: the harness logs it, and the block marks it.
+    let warnings = template_churn::read_warnings("warm_up", "start", &start.job_table);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("the scan fails here"), "{warnings:?}");
+    // It ended its own transaction and published its statistics before it
+    // returned, so the WAL of what it pruned is already counted when the
+    // phase's start counters are read...
+    assert_eq!(start.job_table.statistics_published, Ok(()));
+    let before_phase = wal_records(&before, &start.counters)?;
+    // ... and none of it is left to surface inside the phase.
+    let end = measure::phase_database_end(pool).await;
+    let in_phase = wal_records(&start.counters, &end.counters)?;
+    eprintln!(
+        "{pages} pages; a start read that failed after pruning: {before_phase} WAL records \
+         before the phase's counters (at least {scan_wal_records_at_least}), {in_phase} in the \
+         phase (at most {BACKGROUND_WAL_RECORDS_AT_MOST})"
+    );
+    assert!(
+        before_phase >= scan_wal_records_at_least,
+        "the failed read's scan had published {before_phase} WAL records when the phase's \
+         counters were read; pruning the pages writes {scan_wal_records_at_least} at least"
+    );
+    assert!(
+        in_phase <= BACKGROUND_WAL_RECORDS_AT_MOST,
+        "the failed start read put {in_phase} WAL records in the phase's counters"
+    );
+    // The connection it used went back to the pool usable: the statement
+    // reset and both counter reads after it succeeded, and so does this.
+    assert!(start.counters.wal.is_ok() && end.counters.wal.is_ok());
+    assert!(end.job_table.reading.is_err());
+    assert_eq!(end.job_table.statistics_published, Ok(()));
+    let one: i32 = sqlx::query_scalar("SELECT 1").fetch_one(pool).await?;
+    assert_eq!(one, 1);
     Ok(())
 }
 
@@ -1213,6 +1469,16 @@ async fn a_debug_frontend_republishes_on_the_same_tip_only_when_the_node_churns(
         assert!(deliveries["unavailable_reason"].is_null(), "{block}");
         let table = &block["job_table"];
         assert!(table["unavailable_reason"].is_null(), "{block}");
+        // Both reads published their statistics, so the phase's WAL
+        // records, bytes and full-page images are shown free of them.
+        for end in ["start", "end"] {
+            assert_eq!(table["reads"][end]["read"], true, "{block}");
+            assert_eq!(table["reads"][end]["statistics_published"], true, "{block}");
+        }
+        assert_eq!(
+            table["phase_database_counters"]["clean_of_job_table_reads"], true,
+            "{block}"
+        );
         for end in ["start", "end"] {
             assert!(table[end]["rows"].as_i64().is_some(), "{block}");
             assert!(
