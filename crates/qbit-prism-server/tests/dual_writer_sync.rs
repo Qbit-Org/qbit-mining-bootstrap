@@ -5437,44 +5437,44 @@ async fn blocks_and_prepared_of_a(pool: &PgPool) -> Result<(i64, i64)> {
 }
 
 /// Landed blocks and prepared jobs are read only up to a mark taken at the
-/// peer's sync barrier, and a new connection has none. After an outage,
-/// with a peer writer mid-transaction holding the barrier, a pass reaches
-/// the peer and reads its shares, yet reads neither of the two streams,
-/// while the peer holds a block and a prepared job this node lacks. Their
-/// lag is not a zero then, and is not reset: it keeps growing from when the
-/// two were last caught up, beside a shares lag of 0. A sync that starts
-/// under the held barrier reports them behind since its start. Once the
-/// barrier is free both are pulled and read 0 again.
-#[tokio::test]
-async fn a_held_sync_barrier_with_no_mark_leaves_the_block_and_prepared_lag_growing() -> Result<()>
-{
-    let Some(raw) = gate::database_url(gate::site!())? else {
-        return Ok(());
-    };
-    pair(&raw, async |pair| {
-        append(&pair.a, &["barrier-1", "barrier-2", "barrier-3"]).await?;
-        land(&pair.a, "before", 100).await?;
-        prepare(&pair.a, "before").await?;
-        let (mut on_b, metrics) = sync(&pair.b, NodeIndex::B, &pair.a_url);
-        pass_until(&mut on_b, async |_| {
-            Ok(blocks_and_prepared_of_a(&pair.b.pool).await? == (1, 1))
-        })
-        .await?;
-        // The sync has run for a while when its streams are last found
-        // caught up, so the time since start lies above the bounds below.
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let before_last_pass = std::time::Instant::now();
-        let report = on_b.pass().await?;
-        let after_last_pass = std::time::Instant::now();
-        ensure!(
-            report.reached_peer && report.refused.is_none() && report.failed_streams.is_empty(),
-            "{report:?}"
-        );
-        let (before, _) = lag_reading(&metrics.render(), "before the outage")?;
-        ensure!(before.iter().all(|lag| *lag == (0.0, 0.0)), "{before:?}");
+/// peer's sync barrier. Node B is caught up with node A; then node A lands a
+/// block and prepares a job node B lacks, and one of its writers holds the
+/// barrier mid-transaction. Passes reach the peer and read its shares, yet
+/// cannot read the two streams whole, and node B goes on lacking both rows.
+/// Their lag is not a zero then, and is not reset: it keeps growing from
+/// when the two were last caught up, beside a shares lag of 0. A sync that
+/// starts under the held barrier reports them behind since its start. Once
+/// the barrier is free both are pulled and read 0 again.
+///
+/// With `outage`, node B loses the peer first, and so the mark: its passes
+/// under the held barrier read neither stream. Without, they read both up
+/// to the mark of the last pass that took the barrier, which the new rows
+/// lie above.
+async fn lag_behind_a_held_sync_barrier(pair: &Pair, outage: bool) -> Result<()> {
+    append(&pair.a, &["barrier-1", "barrier-2", "barrier-3"]).await?;
+    land(&pair.a, "before", 100).await?;
+    prepare(&pair.a, "before").await?;
+    let (mut on_b, metrics) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+    pass_until(&mut on_b, async |_| {
+        Ok(blocks_and_prepared_of_a(&pair.b.pool).await? == (1, 1))
+    })
+    .await?;
+    // The sync has run for a while when its streams are last found caught
+    // up, so the time since start lies above the bounds below.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let before_last_pass = std::time::Instant::now();
+    let report = on_b.pass().await?;
+    let after_last_pass = std::time::Instant::now();
+    ensure!(
+        report.reached_peer && report.refused.is_none() && report.failed_streams.is_empty(),
+        "{report:?}"
+    );
+    let (before, _) = lag_reading(&metrics.render(), "before the barrier is held")?;
+    ensure!(before.iter().all(|lag| *lag == (0.0, 0.0)), "{before:?}");
 
-        // An outage: the pass that finds the peer gone closes the path, and
-        // the mark read on it goes with it.
+    if outage {
+        // The pass that finds the peer gone closes the path, and the mark
+        // read on it goes with it.
         cut_database_off(&pair.b.pool, &pair.a_url).await?;
         let gone = on_b.pass().await;
         sqlx::query(&format!(
@@ -5487,91 +5487,222 @@ async fn a_held_sync_barrier_with_no_mark_leaves_the_block_and_prepared_lag_grow
             gone.as_ref().is_ok_and(|report| !report.reached_peer),
             "{gone:?}"
         );
-        // The peer is back. It has landed a block and prepared a job this
-        // node lacks, and one of its writers is mid-transaction, a sync_seq
-        // drawn: the barrier is held.
-        land(&pair.a, "during", 101).await?;
-        prepare(&pair.a, "during").await?;
+    }
+    // The peer has landed a block and prepared a job this node lacks, and
+    // one of its writers is mid-transaction, a sync_seq drawn: the barrier
+    // is held.
+    land(&pair.a, "during", 101).await?;
+    prepare(&pair.a, "during").await?;
+    let mut writer = pair.a.pool.begin().await?;
+    sqlx::query("SELECT qbit_prism_next_sync_seq()")
+        .execute(&mut *writer)
+        .await?;
+    let held = async {
+        let mut readings: Vec<Vec<(f64, f64)>> = Vec::new();
+        while readings.len() < 2 {
+            // Both streams were last caught up inside the last pass before
+            // the barrier was held, so their lag lies between these two.
+            let at_least = after_last_pass.elapsed().as_secs_f64();
+            let report = on_b.pass().await?;
+            let at_most = before_last_pass.elapsed().as_secs_f64();
+            ensure!(
+                report.reached_peer && report.refused.is_none() && report.failed_streams.is_empty(),
+                "{report:?}"
+            );
+            ensure!(
+                blocks_and_prepared_of_a(&pair.b.pool).await? == (1, 1),
+                "a row above the last mark was read past a held barrier"
+            );
+            let when = format!("barrier held, pass {}", readings.len() + 1);
+            let (streams, reachable) = lag_reading(&metrics.render(), &when)?;
+            ensure!(reachable, "the peer answered and reads unreachable");
+            // Shares and the journal need no barrier: read, caught up.
+            ensure!(
+                streams[0] == (0.0, 0.0) && streams[3] == (0.0, 0.0),
+                "{streams:?}"
+            );
+            for stream in [1, 2] {
+                let (rows, seconds) = streams[stream];
+                ensure!(
+                    rows == 0.0 && (at_least..=at_most).contains(&seconds),
+                    "{}: {rows} rows, and {seconds} s is not the time since it was last caught \
+                     up ({at_least} to {at_most} s)",
+                    LAG_STREAMS[stream]
+                );
+            }
+            readings.push(streams);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // The second pass published at least that 50 ms after the first.
+        for stream in [1, 2] {
+            ensure!(
+                readings[1][stream].1 >= readings[0][stream].1 + 0.04,
+                "{}: the lag did not grow behind the barrier: {readings:?}",
+                LAG_STREAMS[stream]
+            );
+        }
+        // A sync that starts now has never read either stream: behind since
+        // its start, not caught up.
+        let (mut started, metrics) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+        let report = started.pass().await?;
+        ensure!(
+            report.reached_peer && report.refused.is_none(),
+            "{report:?}"
+        );
+        let (streams, _) = lag_reading(&metrics.render(), "barrier held, a new sync")?;
+        ensure!(
+            streams[0] == (0.0, 0.0) && streams[1].1 > 0.0 && streams[2].1 > 0.0,
+            "{streams:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    writer.rollback().await?;
+    held?;
+    // The barrier is free: both streams are read whole, pulled, caught up.
+    pass_until(&mut on_b, async |_| {
+        Ok(blocks_and_prepared_of_a(&pair.b.pool).await? == (2, 2))
+    })
+    .await?;
+    let report = on_b.pass().await?;
+    ensure!(
+        report.reached_peer && report.refused.is_none() && report.failed_streams.is_empty(),
+        "{report:?}"
+    );
+    let (after, _) = lag_reading(&metrics.render(), "barrier free")?;
+    ensure!(after.iter().all(|lag| *lag == (0.0, 0.0)), "{after:?}");
+    Ok(())
+}
+
+/// After an outage, a pass that meets the sync barrier held has no mark and
+/// reads neither landed blocks nor prepared jobs: their lag keeps growing,
+/// unreset ([`lag_behind_a_held_sync_barrier`]).
+#[tokio::test]
+async fn a_held_sync_barrier_with_no_mark_leaves_the_block_and_prepared_lag_growing() -> Result<()>
+{
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    pair(&raw, async |pair| {
+        lag_behind_a_held_sync_barrier(pair, true).await
+    })
+    .await
+}
+
+/// A pass that meets the sync barrier held reads landed blocks and prepared
+/// jobs only up to the mark of an earlier pass, and the rows the peer has
+/// committed since lie above it: finding nothing left below that mark is no
+/// zero lag ([`lag_behind_a_held_sync_barrier`]).
+#[tokio::test]
+async fn a_held_sync_barrier_with_an_old_mark_leaves_the_block_and_prepared_lag_growing(
+) -> Result<()> {
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    pair(&raw, async |pair| {
+        lag_behind_a_held_sync_barrier(pair, false).await
+    })
+    .await
+}
+
+/// The cursor rows of the two `sync_seq` streams in `pool`'s database,
+/// whole, their write time included.
+async fn sync_seq_cursor_rows(pool: &PgPool) -> Result<Vec<Value>> {
+    Ok(sqlx::query_scalar(
+        "SELECT to_jsonb(c) FROM qbit_prism_peer_sync_cursors c \
+         WHERE stream IN ('blocks','prepared') ORDER BY stream",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+/// A sync mark is one server's answer, and the pool replaces a connection
+/// that died with no error for the pass to see: the new one may have
+/// reached a peer restored or failed over behind the same URL, whose
+/// sequence can stand below the old mark. So a mark does not outlive the
+/// connection it was read on. Under a held barrier, a pass on the
+/// connection that read the mark reads both streams up to it and settles
+/// their cursors there; once that connection is ended and the pool has
+/// opened another, the pass reads neither and writes neither cursor.
+#[tokio::test]
+async fn a_sync_mark_never_outlives_the_connection_it_was_read_on() -> Result<()> {
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    pair(&raw, async |pair| {
+        append(&pair.a, &["mark-1", "mark-2", "mark-3"]).await?;
+        land(&pair.a, "marked", 100).await?;
+        prepare(&pair.a, "marked").await?;
+        let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+        pass_until(&mut on_b, async |_| {
+            Ok(blocks_and_prepared_of_a(&pair.b.pool).await? == (1, 1))
+        })
+        .await?;
+        // A writer holds the barrier from here on.
         let mut writer = pair.a.pool.begin().await?;
         sqlx::query("SELECT qbit_prism_next_sync_seq()")
             .execute(&mut *writer)
             .await?;
         let held = async {
-            let mut readings: Vec<Vec<(f64, f64)>> = Vec::new();
-            while readings.len() < 2 {
-                // Both streams were last caught up inside the last pass
-                // before the outage, so their lag lies between these two.
-                let at_least = after_last_pass.elapsed().as_secs_f64();
-                let report = on_b.pass().await?;
-                let at_most = before_last_pass.elapsed().as_secs_f64();
-                ensure!(
-                    report.reached_peer
-                        && report.refused.is_none()
-                        && report.failed_streams.is_empty(),
-                    "{report:?}"
-                );
-                ensure!(
-                    blocks_and_prepared_of_a(&pair.b.pool).await? == (1, 1),
-                    "a stream was read past a held barrier with no mark"
-                );
-                let when = format!("barrier held, pass {}", readings.len() + 1);
-                let (streams, reachable) = lag_reading(&metrics.render(), &when)?;
-                ensure!(reachable, "the peer answered and reads unreachable");
-                // Shares and the journal need no barrier: read, caught up.
-                ensure!(
-                    streams[0] == (0.0, 0.0) && streams[3] == (0.0, 0.0),
-                    "{streams:?}"
-                );
-                for stream in [1, 2] {
-                    let (rows, seconds) = streams[stream];
-                    ensure!(
-                        rows == 0.0 && (at_least..=at_most).contains(&seconds),
-                        "{}: {rows} rows, and {seconds} s is not the time since it was last \
-                         caught up ({at_least} to {at_most} s)",
-                        LAG_STREAMS[stream]
-                    );
-                }
-                readings.push(streams);
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            // The second pass published at least that 50 ms after the first.
-            for stream in [1, 2] {
-                ensure!(
-                    readings[1][stream].1 >= readings[0][stream].1 + 0.04,
-                    "{}: the lag did not grow behind the barrier: {readings:?}",
-                    LAG_STREAMS[stream]
-                );
-            }
-            // A sync that starts now has never read either stream: behind
-            // since its start, not caught up.
-            let (mut started, metrics) = sync(&pair.b, NodeIndex::B, &pair.a_url);
-            let report = started.pass().await?;
+            // The control: on the connection the mark was read on, a pass
+            // reads up to it, which settles both cursors again.
+            let cursors = sync_seq_cursor_rows(&pair.b.pool).await?;
+            ensure!(cursors.len() == 2, "{cursors:?}");
+            let report = on_b.pass().await?;
             ensure!(
                 report.reached_peer && report.refused.is_none(),
                 "{report:?}"
             );
-            let (streams, _) = lag_reading(&metrics.render(), "barrier held, a new sync")?;
+            let settled = sync_seq_cursor_rows(&pair.b.pool).await?;
             ensure!(
-                streams[0] == (0.0, 0.0) && streams[1].1 > 0.0 && streams[2].1 > 0.0,
-                "{streams:?}"
+                settled != cursors,
+                "a pass that holds a mark did not read up to it"
             );
+            // The sync's session is ended on the peer, whose database stays
+            // open: the pool finds its connection dead at the next pass and
+            // opens another without a word.
+            let database = database_of(&pair.a_url)?;
+            for attempt in 0.. {
+                let left: i64 = sqlx::query_scalar(
+                    "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity \
+                     WHERE datname=$1 AND application_name='qbit-prism-peer-sync'",
+                )
+                .bind(&database)
+                .fetch_one(&pair.b.pool)
+                .await?;
+                if left == 0 {
+                    break;
+                }
+                ensure!(
+                    attempt < 200,
+                    "the sync's session outlived pg_terminate_backend"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            for pass in 1..=2 {
+                let report = on_b.pass().await?;
+                ensure!(
+                    report.reached_peer
+                        && report.refused.is_none()
+                        && report.failed_streams.is_empty(),
+                    "pass {pass} on the new connection: {report:?}"
+                );
+                ensure!(
+                    sync_seq_cursor_rows(&pair.b.pool).await? == settled,
+                    "pass {pass} read up to a mark another connection had read"
+                );
+            }
             Ok::<_, anyhow::Error>(())
         }
         .await;
         writer.rollback().await?;
         held?;
-        // The barrier is free: both streams are read, pulled, and caught up.
+        // The barrier is free: the new connection reads its own mark.
+        land(&pair.a, "after", 101).await?;
         pass_until(&mut on_b, async |_| {
-            Ok(blocks_and_prepared_of_a(&pair.b.pool).await? == (2, 2))
+            Ok(blocks_and_prepared_of_a(&pair.b.pool).await? == (2, 1))
         })
         .await?;
-        let report = on_b.pass().await?;
-        ensure!(
-            report.reached_peer && report.refused.is_none() && report.failed_streams.is_empty(),
-            "{report:?}"
-        );
-        let (after, _) = lag_reading(&metrics.render(), "barrier free")?;
-        ensure!(after.iter().all(|lag| *lag == (0.0, 0.0)), "{after:?}");
         Ok(())
     })
     .await
