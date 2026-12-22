@@ -599,6 +599,15 @@ skips and everything runs as before; nothing else depends on it.
 - **Anything outside the tree.** A marker says the tree passed once, on the
   runner images, action versions and external services of that run. A flaky
   test that passed once stays passed for that tree.
+- **A test that passed only on its second run.** A contract shard runs a
+  failed test once more, alone, and passes when it then passes, recording it
+  as `FLAKY` (docs/prism-integration-test-gate.md, "A failed test is run once
+  more"). The shard and its run report success, so the tree gets its pass
+  marker, and a later run of the same tree, the signed squash among them,
+  skips everything: the `FLAKY` record stays in the earlier run's log, summary
+  and annotation, and the skipped run shows none. Such a pass can hide a test
+  that fails because of what ran beside it (ordering, shared state, load): it
+  passes alone every time.
 
 ## Permissions
 

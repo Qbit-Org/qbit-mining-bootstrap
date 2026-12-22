@@ -157,7 +157,9 @@ line into the shard log, and
 rebuilds the file from the logs of the `prism-gate-shard-<n>` artifacts.
 Each test binary stays intact, preserving its fixtures and process-wide locks.
 A failing target does not stop its shard: the remaining commands run, the
-failures are listed together at the end, and the shard exits non-zero.
+failures are listed together at the end, and the shard exits non-zero unless
+every test that failed passes when it is run again ("A failed test is run
+once more", below).
 The explicit `--ignored` selections run only on the shards owning them.
 Use `--shard-index 0 --shard-count 4 --dry-run` to inspect a shard's commands,
 its targets' weights and the predicted time of each shard.
@@ -228,8 +230,8 @@ the compiler and the system the binaries were built on, and each command's
 binary) and, for each shard, the list of what it does not run: the test
 binaries only other shards run, and the scale profile's directory when the
 scale test is another shard's. It uploads one
-`prism-native-test-binaries-<index>` artifact a shard, kept one day: `target/`
-without what is on that shard's list. Both jobs build with
+`prism-native-test-binaries-<index>` artifact a shard (how long it is kept is
+below): `target/` without what is on that shard's list. Both jobs build with
 `CARGO_PROFILE_DEV_DEBUG=line-tables-only`: with full debug information the
 test binaries held 41.6 GB, and a panic or a backtrace names its file and
 line either way. Each shard downloads and unpacks its artifact and runs with
@@ -250,21 +252,39 @@ line either way. Each shard downloads and unpacks its artifact and runs with
 
 A build failure is therefore printed once, in the build job, and each shard
 then fails in its first step. The binaries hold the checkout's path, so the
-build job and the shards run on the same runner image. Re-running one failed
-shard uses the artifact of the run's first attempt while it is kept; after
-that, re-run all jobs. A test that starts a build of its own (`build_server`
-in the load harness's tests) finds it done only when `TEST_TIME_BUILDS` in the
-script lists its command: a unit test reads the commands out of the test
-sources and fails when one is not listed.
+build job and the shards run on the same runner image. A test that starts a
+build of its own (`build_server` in the load harness's tests) finds it done
+only when `TEST_TIME_BUILDS` in the script lists its command: a unit test
+reads the commands out of the test sources and fails when one is not listed.
+
+`--build` and `--prebuilt` both refuse a checkout with uncommitted changes to
+tracked files. The record names the tree of the commit checked out, so a
+build of edited files would be recorded under a tree it was not built from;
+and a `--prebuilt` shard would run binaries without the edit and, having given
+`target/` a time later than the edit, leave cargo taking the edited file as
+built in later runs too. CI's checkouts are clean; locally, commit the changes
+or put them aside first.
+
+Re-running a failed shard alone (`gh run rerun <run> --failed`) does not run
+the build job again: the shard downloads the archive the run's first attempt
+uploaded. A push run on `main` keeps its archives 90 days, as long as the L3
+verdict that a tag of its commit promotes, so the release runbook's re-run of
+a failed job works for as long as that commit can be released. Every other run
+keeps them one day: the four archives hold about 3.5 GB a run. After that the
+shard fails in its "Unpack the test binaries into target/" step, with an error
+that gives the command to re-run all of the run's jobs
+(`gh run rerun <run>`, without `--failed`). A shard never builds for itself.
 
 Measured on 2026-12-22, from each job's start and end: in six runs before
 (51091128657 to 51115461368) the four shards took a median of 106.8 minutes
-together and the slowest of them 29.2, of which cargo's builds were 31 to 39
-minutes a run. In the first two runs as the jobs are now (51133944838 and
-51140067914) the build job and the four shards took 79.9 and 70.8 minutes
-together, the slowest job 20.1 and 17.6, and the last shard ended 26.4 and
-21.6 minutes after the build job started. Each shard's archive is 0.8 to 1.0
-GB, downloaded and unpacked in 20 to 90 seconds.
+together, and the slowest of them, which is also how long the shards kept a
+pull request waiting, 29.2; cargo's builds were 31 to 39 of those minutes a
+run. In the two runs of the jobs as they are now (51140067914 and
+51145217767) the build job and the four shards took 70.8 and 85.7 minutes
+together and the slowest job 17.6 and 23.7; the last shard ended 21.6 and
+29.6 minutes after the build job started, so the slower of the two kept a
+pull request waiting as long as before. Each shard's archive is 0.8 to 1.0
+GB, downloaded and unpacked in 20 to 62 seconds.
 
 ### A failed test is run once more
 
@@ -272,11 +292,11 @@ When a command fails and its test binary ran to its end and listed the tests
 that failed, the shard runs each of them again after its last command: alone,
 by its exact name, in a new process, for at most the time its whole command
 took plus a minute. A test that then passes is recorded as `FLAKY` in the log
-and in the job summary, with its binary and both results, and the shard
-passes. The first run's output stays in the log, and the command still counts
-as failed in the table and in its `rust-test-shard-duration:` line. A test
-that fails again, or whose retry ends without a result, fails the shard.
-Nothing is run again when
+and in the job summary, with its binary and both results, and as a warning
+annotation on the run's page, and the shard passes. The first run's output
+stays in the log, and the command still counts as failed in the table and in
+its `rust-test-shard-duration:` line. A test that fails again, or whose retry
+ends without a result, fails the shard. Nothing is run again when
 
 - the binary's own results are not known: a build failure, a crash, a signal,
   or any output that does not end with libtest's list of failed tests, its
@@ -293,6 +313,18 @@ shard's manifest. When the retry passed, a `failed` line the first run wrote
 for that test is taken out of the manifest and quoted in the `FLAKY` record,
 so the proof reads the retry's lines: a test that executed twice has two
 `executed` lines, which the checker counts once and notes.
+
+A shard with a `FLAKY` pass reports success, and so does the run. The run
+therefore records its tree's pass marker
+([ci-same-tree-skip.md](ci-same-tree-skip.md)), and a later run of the same
+tree, the signed squash among them, skips every job: the `FLAKY` record is in
+the earlier run only, in that shard's log, summary and annotation. A `FLAKY`
+pass can also hide a real fault. The retry runs the test alone, so a test
+that fails because of what ran beside it (the order of the tests, state they
+share in one process or one database, the load of the other tests) passes
+its retry every time. A test that is `FLAKY` run after run is such a fault,
+or a timing-sensitive test, and wants an issue either way; the annotations
+are there to be seen, and nothing collects them across runs yet.
 
 ## Running locally
 
