@@ -265,8 +265,9 @@ pub struct PeerSync {
     /// Own-log recovery met an own row this database holds with other
     /// content: the latch stays down until an operator resolves it.
     own_log_diverged: bool,
-    /// Own-log recovery found own rows missing here and forgot the last
-    /// verification before inserting them.
+    /// Own-log recovery found own rows missing here, or own shares held here
+    /// that the peer will never read, and forgot the last verification
+    /// before inserting or recording them.
     own_rows_missing: bool,
     safe_sync_mark: Option<i64>,
     streams: BTreeMap<&'static str, StreamState>,
@@ -876,8 +877,9 @@ impl PeerSync {
 
     /// Apply the peer's rows of this node's shares from where the two copies
     /// stop agreeing, a batch at a time (#972), and record the own shares
-    /// held here that the peer will never read. No batch stops at a
-    /// conflict: the caller refuses the latch once all are applied.
+    /// held here that the peer will never read, those of each batch's range
+    /// before the batch is applied. No batch stops at a conflict: the caller
+    /// refuses the latch once all are applied.
     async fn take_back_own_shares(
         &mut self,
         connection: &mut sqlx::PgConnection,
@@ -893,15 +895,6 @@ impl PeerSync {
             // The peer inserted this node's rows in `share_seq` order, so a
             // batch short of its limit is the last.
             let last = (batch.row_count as i64) < self.batch_rows;
-            if batch.row_count > 0 {
-                self.own_rows_missing().await?;
-                *clock_ms = (*clock_ms).max(batch.highest_accepted_at_ms);
-                applied.merge(
-                    self.ledger
-                        .apply_share_batch(node, node, &batch, None, own_rows_through)
-                        .await?,
-                );
-            }
             // The own shares held here in this batch's range that the peer
             // has scanned past and does not hold. Four bounds, each needed:
             // accepted (a rejected share the peer refused is in no window and
@@ -911,6 +904,19 @@ impl PeerSync {
             // below it, the peer may have refused the row, and recorded that
             // itself); at or below its cursor (above it, the peer has yet to
             // read the row).
+            //
+            // They are recorded before the batch is applied, and what follows
+            // relies on that order. Applying the batch moves the end of the
+            // agreement, where the next recovery starts, past this range; a
+            // recovery that stopped between the two, on a crash or a
+            // statement that failed, would leave the next one nothing that
+            // leads it back here, and it would set the latch over them.
+            // Recorded first, each is met again from the conflicts table,
+            // whatever stops this pass; and the verification is forgotten
+            // before the first is recorded, so a record that fails leaves no
+            // evidence to latch on either. The batch's rows change nothing
+            // in what is read: they go in at the peer's positions, which
+            // the read leaves out.
             let positions = share_seqs(&batch)?;
             if let (Some(cursor), Some(above)) =
                 (cursors.shares, held_below.or(positions.first().copied()))
@@ -938,12 +944,22 @@ impl PeerSync {
                     };
                     let full = lacked.len() as i64 == LACKED_SHARES_PER_READ;
                     above = if full { *highest } else { through };
+                    self.own_rows_unread().await?;
                     applied.merge(
                         self.ledger
                             .record_own_shares_the_peer_lacks(node, &lacked, cursor)
                             .await?,
                     );
                 }
+            }
+            if batch.row_count > 0 {
+                self.own_rows_missing().await?;
+                *clock_ms = (*clock_ms).max(batch.highest_accepted_at_ms);
+                applied.merge(
+                    self.ledger
+                        .apply_share_batch(node, node, &batch, None, own_rows_through)
+                        .await?,
+                );
             }
             let Some(highest) = batch.highest.filter(|_| !last) else {
                 return Ok(());
@@ -1004,6 +1020,7 @@ impl PeerSync {
                         .filter(|(share_seq, _)| !held.contains(share_seq))
                         .collect();
                     if !lacked.is_empty() {
+                        self.own_rows_unread().await?;
                         applied.merge(
                             self.ledger
                                 .record_own_shares_the_peer_lacks(node, &lacked, cursor)
@@ -1065,6 +1082,11 @@ impl PeerSync {
         if unlike <= alike {
             return Ok((held, Some(unlike)));
         }
+        // From here this database is known to lack an own share the peer
+        // holds, or to hold another in its place: the verification goes
+        // now, before the reads that follow, so that one of them failing
+        // leaves no evidence for the latch to set from.
+        self.own_rows_missing().await?;
         let mut step: i64 = 1;
         loop {
             let at = unlike.saturating_sub(step);
@@ -1150,6 +1172,27 @@ impl PeerSync {
                      showed the evidence of its last own-log verification (a restore that kept \
                      the timeline): the verification is forgotten, and this node does not serve \
                      until it has recovered them from the peer"
+                );
+            }
+            self.own_rows_missing = true;
+        }
+        Ok(())
+    }
+
+    /// Own shares held here are ones the peer has scanned past and does not
+    /// hold (#972), so whatever verification this database recorded no
+    /// longer covers its own log, as when own rows are missing
+    /// ([`Self::own_rows_missing`]). Forget it before they are recorded, so
+    /// that if recording them fails, or the process stops first, the latch
+    /// cannot set from that evidence.
+    async fn own_rows_unread(&mut self) -> Result<()> {
+        if !self.own_rows_missing {
+            if self.ledger.forget_own_log_verification().await? {
+                tracing::error!(
+                    "ALERT: own shares held here are ones the peer has scanned past and does not \
+                     hold although this database showed the evidence of its last own-log \
+                     verification (a restore that kept the timeline): the verification is \
+                     forgotten, and this node does not serve until an operator resolves them"
                 );
             }
             self.own_rows_missing = true;

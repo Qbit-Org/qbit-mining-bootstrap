@@ -698,6 +698,13 @@ fn sync_in_batches(
 /// its cursor only and never takes the new one, so the two ledgers would
 /// differ for good. Recovery records it as a conflict, under the share held
 /// here, and the latch stays unset on the next pass and after a restart.
+///
+/// The first recovery here fails to record it, as one that crashed at that
+/// point would. It must not have kept the lost shares above the new one by
+/// then: with those back, the highest own share held agrees with the peer's,
+/// and nothing would lead the next recovery to the share below them. And it
+/// must have forgotten the last verification by then, which the backup
+/// still shows: the latch would set from it.
 #[tokio::test]
 async fn a_restored_node_whose_new_share_the_peer_will_never_read_never_latches() -> Result<()> {
     let Some(raw) = gate::database_url(gate::site!())? else {
@@ -738,6 +745,58 @@ async fn a_restored_node_whose_new_share_the_peer_will_never_read_never_latches(
                 .iter()
                 .all(|(seq, _)| *seq != ours.0));
 
+            // Recording a conflict fails, for the first recovery only.
+            sqlx::raw_sql(
+                "CREATE FUNCTION fail_record() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                 RAISE EXCEPTION 'recording the conflict fails'; END $$; \
+                 CREATE TRIGGER fail_record BEFORE INSERT ON qbit_prism_peer_sync_conflicts \
+                 FOR EACH ROW EXECUTE FUNCTION fail_record();",
+            )
+            .execute(&restored.pool)
+            .await?;
+            let (mut stopped, metrics) = sync(&restored, NodeIndex::A, &pair.b_url);
+            let cut_short = stopped.pass().await;
+            ensure!(
+                cut_short.as_ref().is_err_and(|error| {
+                    let error = format!("{error:#}");
+                    error.contains("recording the conflict fails") && !error.contains("diverged")
+                }),
+                "{cut_short:?}"
+            );
+            // Nothing above the new share was taken back before it was
+            // recorded, and the latch is unset.
+            let kept = shares_of(&restored.pool, 0).await?;
+            ensure!(
+                kept.len() == 3 && kept.contains(&ours),
+                "a recovery that failed to record the share the peer never reads kept {kept:?}"
+            );
+            ensure!(own_share_conflicts(&restored.pool).await?.is_empty());
+            // The backup shows the evidence of its last verification, as a
+            // restore that kept the timeline does. Recovery forgot it before
+            // it tried to record the share, so neither the failed pass nor a
+            // start without the peer sets the latch from it.
+            ensure!(
+                metrics
+                    .render()
+                    .contains("qbit_prism_peer_sync_own_log_caught_up 0"),
+                "the recovery that failed to record the share set the latch"
+            );
+            ensure!(
+                restored
+                    .node_lineage()
+                    .await?
+                    .and_then(|lineage| lineage.verified)
+                    .is_none(),
+                "the verification outlived a share the peer never reads"
+            );
+            let (mut cut_off, _) = sync(&restored, NodeIndex::A, &dead_url(&pair.b_url)?);
+            ensure!(!cut_off.pass().await?.own_log_caught_up);
+            sqlx::raw_sql("DROP TRIGGER fail_record ON qbit_prism_peer_sync_conflicts")
+                .execute(&restored.pool)
+                .await?;
+
+            // The node starts again: the share is found, as it would have
+            // been the first time.
             let (mut on_restored, metrics) = sync(&restored, NodeIndex::A, &pair.b_url);
             let first = on_restored.pass().await;
             // The shares B holds are back as B holds them: no row B holds
