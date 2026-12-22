@@ -7,8 +7,8 @@ generated from registry descriptors or the inventory document. The census
 compares every family name and type, requires one HELP and TYPE per family, and
 compares every sample name and complete label tuple. Duplicate samples fail.
 
-The current bound is **112 families and 1143 series**, including histogram
-`_bucket`, `_sum`, `_count` and `le="+Inf"` series. Startup has **347 series**:
+The current bound is **112 families and 1144 series**, including histogram
+`_bucket`, `_sum`, `_count` and `le="+Inf"` series. Startup has **348 series**:
 histogram metadata exists, but derived series remain absent until observations
 occur (476 for the first-offer, advisory-lock and refresh histograms alone),
 and the hashrate rollup lag declares metadata
@@ -16,7 +16,7 @@ without a sample until its loop starts, which it never does while
 `PRISM_HASHRATE_ROLLUP_ENABLED=0`. The three node gauges are registered unknown
 at startup and carry no labels. All 15 rejection reasons, two ACK outcomes,
 two pool outcomes, six lock/outcome pairs, two collectors, ten task kinds, seven
-connection refusal reasons, five stale-job causes and three revision-work results are covered. Bucket bounds
+connection refusal reasons, six stale-job causes and three revision-work results are covered. Bucket bounds
 are independently pinned, including ACK's 15/20-second buckets and CTV chunk
 rows' one-row bucket and the landing ladder from 0.25 through 600 seconds.
 
@@ -76,6 +76,9 @@ reasons, both present at zero from startup, and the unlabelled
 populated series, for 347 and 1143 in all and 112 families. Neither counter
 carries a listener, peer address, username or payout address, nor does the
 WARN that reports failed authorizations.
+#979 then adds one stale-job cause, `published_lease`, present at zero from
+startup: one startup and one populated series, for 348 and 1144 in all and 112
+families.
 Adjacent node/rollup additions are outside this branch's census and must be
 combined explicitly when integrating another metrics change.
 

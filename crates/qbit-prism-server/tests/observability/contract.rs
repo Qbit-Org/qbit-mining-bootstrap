@@ -268,7 +268,7 @@ pub fn expected(populated: bool) -> Census {
         "counter",
         &labels(
             "cause",
-            "resume_expired,fee_floor,parent_grace,payout_revision,window_not_held",
+            "resume_expired,fee_floor,parent_grace,payout_revision,window_not_held,published_lease",
         ),
         &[],
     );
