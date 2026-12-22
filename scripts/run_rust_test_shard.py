@@ -86,7 +86,6 @@ import re
 import shlex
 import shutil
 import signal
-import stat
 import statistics
 import subprocess
 import sys
@@ -926,25 +925,44 @@ def profile_directories(binaries: dict) -> list[str]:
 
 
 def build_directories(commands: list[list[str]]) -> list[str]:
-    """The profile directories these cargo commands build into: target/debug unless a command names a profile."""
+    """The profile directories these cargo commands build into: target/debug
+    unless a command names a profile. True of cargo's own target directory
+    and of a build for the host, which require_default_target() and
+    build_prebuilt() hold cargo to."""
     return sorted({
         "target/" + (command[command.index("--profile") + 1] if "--profile" in command else "debug")
         for command in commands
     })
 
 
+def require_default_target(metadata: dict) -> None:
+    """Refuse a cargo whose target directory is not this checkout's target/.
+
+    --build and --prebuilt keep the record there, and look there for what
+    earlier builds left, what changed since and what gets a new time. With
+    CARGO_TARGET_DIR or build.target-dir set, cargo builds elsewhere and
+    those looks would miss it.
+    """
+    target = metadata.get("target_directory")
+    # The same place by either name: cargo and this script may spell a path through a link differently.
+    if target is not None and os.path.realpath(target) != os.path.realpath(ROOT / "target"):
+        raise ValueError(
+            f"cargo's target directory is {target}, not {ROOT / 'target'}: --build and --prebuilt work in cargo's"
+            " own target directory only; unset CARGO_TARGET_DIR and build.target-dir"
+        )
+
+
 def snapshot(directories: list[str]) -> dict[str, list[int]]:
-    """The size and the modification time, in whole seconds, of every file
-    under these directories of the checkout. Whole seconds: an archive keeps
-    no finer time."""
+    """The size and the modification time, in whole seconds, of everything
+    but the directories under these directories of the checkout: files and
+    links. Whole seconds: an archive keeps no finer time."""
     files = {}
     for directory in directories:
-        for parent, _, names in os.walk(ROOT / directory):
-            for name in names:
+        for parent, folders, names in os.walk(ROOT / directory):
+            # A link to a directory is listed among the directories, and is an entry all the same.
+            for name in names + [folder for folder in folders if os.path.islink(os.path.join(parent, folder))]:
                 state = os.lstat(os.path.join(parent, name))
-                if stat.S_ISREG(state.st_mode):
-                    files[os.path.relpath(os.path.join(parent, name), ROOT)] = [
-                        state.st_size, state.st_mtime_ns // 10**9]
+                files[os.path.relpath(os.path.join(parent, name), ROOT)] = [state.st_size, state.st_mtime_ns // 10**9]
     return dict(sorted(files.items()))
 
 
@@ -1042,8 +1060,14 @@ def build_prebuilt(
             record[f"{key(target)} {run}"] = None
             continue
         relative = os.path.relpath(built, ROOT)
-        if relative.startswith(".."):
-            raise ValueError(f"cargo built {built}, outside this checkout {ROOT}")
+        if profile_directory(relative) not in build_directories(builds):
+            # A build for a named target (CARGO_BUILD_TARGET, build.target)
+            # goes to target/<target>/<profile>, where nothing here looks.
+            raise ValueError(
+                f"cargo built {built}, which is not in {' or '.join(build_directories(builds))} of this checkout:"
+                " --build works with cargo's own target directory and a build for the host only; unset"
+                " CARGO_BUILD_TARGET and build.target. Nothing was recorded"
+            )
         record[f"{key(target)} {run}"] = relative
     if missing:
         print(f"{SHARD_PREFIX} cargo reported no test binary for: {', '.join(missing)}; nothing was recorded", flush=True)
@@ -1400,6 +1424,8 @@ def main(argv: list[str] | None = None) -> int:
             for line in refresh_durations(args.refresh_durations, metadata, DURATIONS_PATH):
                 print(line)
             return 0
+        if args.build or args.prebuilt:
+            require_default_target(metadata)
         if args.build:
             # The plan first: a bad count, list or weights file stops the build before it starts.
             plan = None if args.shard_count is None else plan_shards(

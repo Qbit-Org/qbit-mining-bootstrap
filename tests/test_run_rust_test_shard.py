@@ -1785,6 +1785,84 @@ class PrebuiltTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not say whether --build started in empty profile directories"):
                 runner.require_as_built(record)
 
+    def test_a_cargo_that_builds_elsewhere_than_this_checkouts_target_is_refused(self):
+        arguments = ["--shard-index", "0", "--shard-count", "1", "--prebuilt"]
+
+        def metadata_for(root: Path, target: str | None) -> dict:
+            metadata = fixture_metadata()
+            if target is not None:
+                metadata["target_directory"] = target.format(root=root)
+            return metadata
+
+        # CARGO_TARGET_DIR or build.target-dir: cargo's metadata says where it
+        # builds. Elsewhere, the record, the files of earlier builds and what
+        # would get a new time are not where this script looks for them.
+        for target, refused in [("{root}/target", False), (None, False), ("{root}/target/ci", True),
+                                ("/somewhere/else/target", True), ("{root}", True)]:
+            with self.subTest(target=target), shard_environment(fixture_metadata(), durations=durations_document()) as shard:
+                metadata = metadata_for(shard.root, target)
+                shard.check_output.side_effect = lambda command, **options: (
+                    json.dumps(metadata) if command[:2] == ["cargo", "metadata"] else
+                    {"git": lambda: FIXTURE_TREE + "\n" if command[1] == "rev-parse" else "",
+                     "rustc": lambda: FIXTURE_COMPILER + "\n"}[command[0]]())
+                shard.tool.side_effect = lambda command, **options: mock.Mock(
+                    returncode=0, stdout=cargo_messages(metadata, shard.root, command))
+                if not refused:
+                    self.assertEqual(main(["--build"]), 0)
+                    self.assertEqual(main(arguments + ["--unpacked"]), 0)
+                    continue
+                # A record is there, from a build in this checkout's target/:
+                # what is refused below is where cargo builds now, not a
+                # record that is missing.
+                elsewhere, metadata = metadata, metadata_for(shard.root, "{root}/target")
+                self.assertEqual(main(["--build"]), 0)
+                metadata, asked = elsewhere, shard.tool.call_count
+                for mode in (["--build"], ["--build", "--dry-run"], arguments, arguments + ["--unpacked"],
+                             arguments + ["--dry-run"]):
+                    with self.assertRaises(SystemExit) as stopped:
+                        main(mode)
+                    # Before any build, fetch or command.
+                    self.assertEqual((stopped.exception.code, shard.tool.call_count, shard.run.call_count), (2, asked, 0))
+                # The record of the earlier build is still there: a build that is refused removes nothing.
+                self.assertTrue(runner.PREBUILT_PATH.exists())
+                with self.assertRaisesRegex(ValueError, "cargo's target directory is .*: --build and --prebuilt work in"
+                                                        " cargo's own target directory only"):
+                    runner.require_default_target(metadata)
+                # A shard that builds for itself, and the refresh, are not held to it.
+                self.assertEqual(main(["--shard-index", "0", "--shard-count", "1"]), 0)
+        # CARGO_BUILD_TARGET or build.target: the target directory is the
+        # same and the binaries go one directory deeper, target/<target>/debug,
+        # which cargo says only by where it built. No record.
+        with shard_environment(fixture_metadata(), durations=durations_document()) as shard:
+            def deeper(command, **options):
+                messages = cargo_messages(fixture_metadata(), shard.root, command).decode("utf-8")
+                return mock.Mock(returncode=0, stdout=messages.replace(
+                    f"{shard.root}/target/", f"{shard.root}/target/x86_64-unknown-linux-gnu/").encode("utf-8"))
+
+            shard.tool.side_effect = deeper
+            with self.assertRaises(SystemExit) as stopped:
+                main(["--build", "--shard-count", "2"])
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertEqual(list(runner.PREBUILT_PATH.parent.glob("prism-test-binaries*")), [])
+
+    def test_a_link_under_the_builds_directories_is_an_entry_like_a_file(self):
+        with shard_environment(fixture_metadata(), durations=durations_document()) as shard:
+            shard.tool.side_effect = lambda command, **options: mock.Mock(
+                returncode=0, stdout=cargo_messages(fixture_metadata(), shard.root, command))
+            self.assertEqual(main(["--build"]), 0)
+            record = json.loads(runner.PREBUILT_PATH.read_text(encoding="utf-8"))
+            self.assertEqual(runner.changed_since_build(record), [])
+            # Added since the build: a link to a file, and one to a directory.
+            deps = shard.root / "target/debug/deps"
+            os.symlink(deps / "absent", deps / "a-link")
+            os.symlink(shard.root, shard.root / "target/debug/a-directory")
+            self.assertEqual(runner.changed_since_build(record), [
+                "target/debug/a-directory (not there when --build ended)",
+                "target/debug/deps/a-link (not there when --build ended)"])
+            with self.assertRaises(SystemExit) as stopped:
+                main(["--shard-index", "0", "--shard-count", "1", "--prebuilt", "--unpacked"])
+            self.assertEqual((stopped.exception.code, shard.run.call_count), (2, 0))
+
     def test_the_checkout_and_the_files_are_looked_at_again_right_before_they_get_their_time(self):
         metadata = fixture_metadata()
         arguments = ["--shard-index", "0", "--shard-count", "1", "--prebuilt", "--unpacked"]

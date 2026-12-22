@@ -285,7 +285,12 @@ yet, as CI does. It looks at the checkout and at the files once more after
 fetching the dependencies' sources, right before it gives the time. `--build`
 reads the checkout again when its builds have ended, and writes no record if
 it is another commit's by then or has uncommitted changes. A change made and
-undone in between is seen by neither: nothing locks a checkout.
+undone in between is seen by neither: nothing locks a checkout. All of this
+looks in `target/debug` and `target/scale-test` of the checkout, so `--build`
+and `--prebuilt` refuse a cargo that builds elsewhere: another target
+directory (`CARGO_TARGET_DIR`, `build.target-dir`) or a build for a named
+target (`CARGO_BUILD_TARGET`, `build.target`), which goes one directory
+deeper.
 
 Re-running a failed shard alone (`gh run rerun <run> --failed`) does not run
 the build job again: the shard downloads the archive the run's first attempt
