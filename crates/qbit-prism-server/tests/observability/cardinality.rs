@@ -38,8 +38,8 @@ async fn every_http_family_and_closed_label_tuple_stays_bounded_under_varied_inp
     // eight difficulty-hint outcomes, 329 with #933's payout_validation_busy
     // connection refusal reason, 339 with #932's ten found-block endings, 347
     // with #933's four accept failure kinds, three authorize failure reasons
-    // and descriptor limit.
-    assert_eq!(startup_census.series.len(), 347);
+    // and descriptor limit, 348 with #979's published_lease stale-job cause.
+    assert_eq!(startup_census.series.len(), 348);
     assert_eq!(sample(&startup, "qbit_prism_process_max_fds"), -1.);
     assert_eq!(sample(&startup, "qbit_prism_tip_poll_age_seconds"), -1.);
     assert_eq!(sample(&startup, "qbit_prism_node_peers"), -1.);
@@ -213,8 +213,9 @@ async fn every_http_family_and_closed_label_tuple_stays_bounded_under_varied_inp
         // difficulty-hint outcomes; 1125 with #933's payout_validation_busy
         // connection refusal reason; 1135 with #932's ten found-block
         // endings; 1143 with #933's four accept failure kinds, three
-        // authorize failure reasons and descriptor limit.
-        assert_eq!(populated.series.len(), 1143);
+        // authorize failure reasons and descriptor limit; 1144 with #979's
+        // published_lease stale-job cause.
+        assert_eq!(populated.series.len(), 1144);
         assert_eq!(
             sample(&body, "qbit_prism_tip_poll_age_seconds"),
             if known { elapsed.as_secs_f64() } else { -1. }
