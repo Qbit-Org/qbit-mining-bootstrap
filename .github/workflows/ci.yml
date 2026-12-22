@@ -16,6 +16,26 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # One group per pull request: a newer run for a pull request (a push to its
+  # branch, a reopen, the signed squash) cancels that pull request's run still
+  # in progress, whose result nobody will read. The group is the pull request's
+  # number, never its branch name, so no two pull requests share one.
+  # Every other event gets a group of its own, named for its run, and is never
+  # cancelled: a push run is the record of that commit on its branch
+  # (docs/releasing.md refuses a release whose commit has a cancelled push
+  # run), and a dispatch was asked for by hand. That name has to be the run's
+  # and not the branch's: even without cancel-in-progress GitHub keeps one run
+  # of a group going and at most one waiting, and reports the waiting one
+  # cancelled when a newer one arrives, so a fixed name would cancel push runs.
+  # What a cancelled run leaves behind (neither marker, and a failed aggregate
+  # check on the commit it tested) is in docs/ci-same-tree-skip.md.
+  group: >-
+    ${{ github.event_name == 'pull_request'
+    && format('ci-pr-{0}', github.event.pull_request.number)
+    || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # The pass marker's salt (docs/ci-same-tree-skip.md): a repository variable,
   # so that bumping it (gh variable set TREE_PASS_SALT) makes every pull request
@@ -141,6 +161,13 @@ jobs:
     needs: tree-marker
     if: ${{ !cancelled() && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    # About seven times the longest of the 13 runs measured since the alert
+    # PromQL check was shortened (#976, fixed by #990): 3.1 to 4.2 min on
+    # 2026-12-22. Before that fix the job's median was 18.6 min and its longest
+    # run 46.4. A job that reaches its timeout fails the tree
+    # (tree-marker-fail), so this stays well above an honest run and still
+    # bounds a hung one; it can come down again once there are more runs.
+    timeout-minutes: 30
 
     steps:
       - name: Check out repository
@@ -681,10 +708,14 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3]
-    # Interim for #647: shards ran 25-35 min on slow runners against a 30 min
-    # cap. scripts/run_rust_test_shard.py now balances them to about 17 min of
-    # tests each; lower this again once the job summaries confirm that.
-    timeout-minutes: 45
+    # A stopgap: 60, up from 45. Shard 3 runs at the 45-minute limit on
+    # unchanged code and was cancelled there with no failed test (runs
+    # 50908393896 and 50925628573, 2026-12-21), which fails the gate proof and
+    # the aggregate and records the tree as failed. The shards are being
+    # rebalanced separately; return this to 45 once that has landed and the
+    # slowest shard is measured under it. (45 was itself interim, for #647,
+    # against an earlier 30.)
+    timeout-minutes: 60
     services:
       postgres:
         # An empty image starts no service: none under a marker skip.
