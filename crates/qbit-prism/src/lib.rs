@@ -3619,6 +3619,60 @@ fn select_onchain_accounts(
     }
 }
 
+/// `total_sats * weight / total_weight` rounded down, and what that division
+/// leaves over, exact for every `weight <= total_weight`.
+///
+/// A window weight is a sum of share difficulties, which the width table in
+/// [`window`] allows to take all of `u128`, so the product can need 192 bits:
+/// in `u128` a coinbase of 2^34 sats overflows it from a weight of 2^94. It
+/// is formed here in two words, the high one below 2^64, and divided by
+/// schoolbook long division, one quotient bit a step. The results are those
+/// the `u128` arithmetic gave wherever that did not overflow, which matters
+/// because the audit verifier recomputes this for every stored bundle.
+///
+/// `None` when the quotient does not fit `u64`, which takes
+/// `weight > total_weight`, or when `total_weight` is zero.
+fn weighted_share(total_sats: u64, weight: u128, total_weight: u128) -> Option<(u64, u128)> {
+    const HALF_BITS: u32 = 64;
+    const LOW_HALF: u128 = (1 << HALF_BITS) - 1;
+
+    // total_sats * weight = high * 2^128 + low, from the two 64-bit halves of
+    // the weight: neither partial product can overflow, and high < 2^64.
+    let total = u128::from(total_sats);
+    let low_partial = total * (weight & LOW_HALF);
+    let high_partial = total * (weight >> HALF_BITS);
+    let (low, carried) = low_partial.overflowing_add(high_partial << HALF_BITS);
+    let high = (high_partial >> HALF_BITS) + u128::from(carried);
+
+    // The quotient fits 64 bits exactly when the product's upper 128 bits are
+    // below the divisor. They start the division as its running remainder,
+    // and the lower 64 bits are then brought down one at a time.
+    let mut remainder = (high << HALF_BITS) | (low >> HALF_BITS);
+    if remainder >= total_weight {
+        return None;
+    }
+    let mut quotient = 0_u64;
+    for bit in (0..HALF_BITS).rev() {
+        // The remainder is below the divisor, so twice it and one more bit is
+        // below twice the divisor: one subtraction brings it back under.
+        // Doubling can carry out of `u128`; the value is then above every
+        // divisor, and the wrapping subtraction returns the exact difference.
+        let doubling_carries = remainder >> (u128::BITS - 1) == 1;
+        remainder = (remainder << 1) | ((low >> bit) & 1);
+        quotient <<= 1;
+        if doubling_carries || remainder >= total_weight {
+            remainder = remainder.wrapping_sub(total_weight);
+            quotient |= 1;
+        }
+    }
+    Some((quotient, remainder))
+}
+
+/// Splits `total_sats` over the entitlements in proportion to their weights:
+/// each gets its share rounded down, and the sats that rounding leaves are
+/// handed out one each, largest remainder first, ties in canonical order.
+/// Exact for every set of weights whose sum fits `u128`; a larger sum, or a
+/// sum of zero, is `PayoutPolicyOverflow`.
 fn allocate_weighted_amounts(
     total_sats: u64,
     entitlements: &[WeightedEntitlement],
@@ -3641,12 +3695,8 @@ fn allocate_weighted_amounts(
     let mut provisional = ordered
         .into_iter()
         .map(|entitlement| {
-            let product = u128::from(total_sats)
-                .checked_mul(entitlement.weight)
+            let (amount, remainder) = weighted_share(total_sats, entitlement.weight, total_weight)
                 .ok_or(PrismError::PayoutPolicyOverflow)?;
-            let base = product / total_weight;
-            let remainder = product % total_weight;
-            let amount = u64::try_from(base).map_err(|_| PrismError::PayoutPolicyOverflow)?;
             Ok((entitlement, amount, remainder))
         })
         .collect::<Result<Vec<_>, PrismError>>()?;
@@ -3705,6 +3755,9 @@ fn account_key(recipient_id: &str, order_key: &str, p2mr_program_hex: &str) -> S
 fn payout_program_key(p2mr_program_hex: &str) -> String {
     p2mr_program_hex.to_ascii_lowercase()
 }
+
+#[cfg(test)]
+mod weighted_allocation_tests;
 
 #[cfg(test)]
 mod tests {
