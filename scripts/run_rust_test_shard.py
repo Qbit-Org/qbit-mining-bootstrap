@@ -484,7 +484,16 @@ def run_command(command: list[str], environment: dict[str, str], timeout: float 
         # process makes it.
         with open(path, "ab") as sink, open(path, "rb") as source:
             def copy() -> None:
-                for chunk in iter(lambda: source.read(1 << 16), b""):
+                """Copy what had been written when this was called, and no
+                more. A process that writes without pause, the command or one
+                it left behind, never lets the end of the file be reached; and
+                the command's time limit and its end are looked at only
+                between two copies."""
+                end = os.fstat(source.fileno()).st_size
+                while source.tell() < end:
+                    chunk = source.read(min(1 << 16, end - source.tell()))
+                    if not chunk:
+                        return
                     chunks.append(chunk)
                     echo(chunk)
 

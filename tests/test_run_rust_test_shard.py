@@ -1329,6 +1329,49 @@ class RetryTests(unittest.TestCase):
             self.assertEqual(runner.process_born(os.getpid()), runner.process_born(os.getpid()))
             self.assertNotIn(os.getpid(), [pid for pid, _ in runner.descendants(os.getpid())])
 
+    def test_a_command_that_prints_without_pause_is_still_stopped_at_its_time(self):
+        # It writes a little all the time, and the log it is copied to is
+        # slower than it writes: there is always more to copy. Its time is up
+        # all the same. It ends by itself after a while, so that a runner
+        # that does not stop it fails this test instead of holding it up.
+        program = ("import os, time\nend = time.monotonic() + 20\n"
+                   "while time.monotonic() < end:\n    os.write(1, b'x')\n    time.sleep(0.001)\n")
+        printed = io.StringIO()
+
+        def slow_log(data: bytes) -> None:
+            time.sleep(0.005)
+            printed.write(data.decode("utf-8"))
+
+        started = time.monotonic()
+        with mock.patch.object(runner, "echo", slow_log):
+            outcome = run_command([sys.executable, "-c", program], dict(os.environ), timeout=1.0)
+        self.assertEqual((outcome.timed_out, outcome.status), (True, -9))
+        self.assertLess(time.monotonic() - started, 15)
+        # What it wrote until then was copied, all of it, and nothing else.
+        self.assertEqual(outcome.output, printed.getvalue())
+        self.assertEqual(set(outcome.output), {"x"})
+        # A command with no time limit that has ended, and left behind a
+        # process that goes on writing to the same output: the command's end
+        # is not held up by what that process still writes.
+        with tempfile.TemporaryDirectory() as directory:
+            left = Path(directory) / "left"
+            parent = ("import subprocess, sys\n"
+                      f"left = subprocess.Popen([sys.executable, '-c', {program!r}])\n"
+                      f"open({str(left)!r}, 'w').write(str(left.pid))\n"
+                      "print('ended', flush=True)\n")
+            printed = io.StringIO()
+            started = time.monotonic()
+            try:
+                with mock.patch.object(runner, "echo", slow_log):
+                    outcome = run_command([sys.executable, "-c", parent], dict(os.environ))
+                self.assertEqual((outcome.timed_out, outcome.status), (False, 0))
+                self.assertLess(time.monotonic() - started, 15)
+                self.assertIn("ended\n", outcome.output)
+            finally:
+                # The test's own tidying: the process it had the command leave behind.
+                with contextlib.suppress(OSError, ValueError):
+                    os.kill(int(left.read_text()), 9)
+
     def test_a_commands_output_is_copied_in_order_and_returned(self):
         program = ("import sys\nprint('one', flush=True)\nprint('two', file=sys.stderr, flush=True)\n"
                    "sys.stdout.write('three without an end')\nsys.exit(7)\n")
