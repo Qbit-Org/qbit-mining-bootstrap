@@ -1811,13 +1811,18 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
             }
         }
         let replication_start = cluster::observe_replication(&side, &plan.name).await?;
-        let statements_reset = measure::reset_statement_stats(&side).await;
-        let counters_before = measure::database_counters(&side).await;
         // The template-churn window opens here and closes after the phase's
-        // last scrape: the node's changes, the frontends' counters and the
-        // job table are all read over it.
+        // last database read: the node's changes, the frontends' counters
+        // and the job table are all read over it. The job table is scanned
+        // before the phase's own counters are read here, and after them at
+        // its end (`measure::phase_database_start` and `_end`), so the scan
+        // is in no preset's WAL, checkpoint or statement figures.
         let churn_window_opened = Instant::now();
-        let job_table_start = measure::job_table(&side).await;
+        let measure::PhaseDatabaseStart {
+            job_table: job_table_start,
+            statements_reset,
+            counters: counters_before,
+        } = measure::phase_database_start(&side).await;
         let mut before_scrapes = Vec::new();
         for child in &frontends {
             before_scrapes
@@ -1989,9 +1994,11 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
             after_scrapes
                 .push(measure::scrape_metrics(&child.spec.instance_id, &child.metrics_url()).await);
         }
-        let job_table_end = measure::job_table(&side).await;
+        let measure::PhaseDatabaseEnd {
+            counters: counters_after,
+            job_table: job_table_end,
+        } = measure::phase_database_end(&side).await;
         let churn_window_closed = Instant::now();
-        let counters_after = measure::database_counters(&side).await;
         // Its totals are the phase's only if the phase's reset took, on the
         // server that is still the primary.
         let append_call = if !statements_reset {

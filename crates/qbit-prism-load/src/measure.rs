@@ -1203,36 +1203,109 @@ pub struct JobTableReading {
     pub read_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// How long a read of the job table may take before it is given up as
-/// unknown, so a phase boundary never waits on it.
-const JOB_TABLE_READ_LIMIT: Duration = Duration::from_secs(10);
+/// How long the server may spend on a read of the job table before it
+/// cancels it, so a phase boundary never waits on it and no cancelled read
+/// runs on into the phase.
+const JOB_TABLE_STATEMENT_TIMEOUT_SECONDS: u64 = 10;
+/// How long the harness waits for the whole read, the server's own limit
+/// included, before it gives up on a connection that does not answer.
+const JOB_TABLE_READ_LIMIT: Duration = Duration::from_secs(JOB_TABLE_STATEMENT_TIMEOUT_SECONDS + 5);
 
-/// Read [`JobTableReading`] in one statement, or say why it is unknown.
+/// Read [`JobTableReading`], or say why it is unknown.
+///
+/// The read is a scan, and a scan can prune expired rows and write WAL. Two
+/// things keep that out of every phase's `database_counters`
+/// ([`phase_database_start`], [`phase_database_end`]): it is never run
+/// between a phase's two counter reads, and it publishes its own backend's
+/// statistics before it returns (`pg_stat_force_next_flush()`, PostgreSQL 15
+/// and later), where PostgreSQL would otherwise publish them up to ten
+/// seconds later, inside the phase that follows. The count, the size and
+/// the flush are one transaction on one connection, bounded by the server's
+/// `statement_timeout`.
 pub async fn job_table(pool: &PgPool) -> std::result::Result<JobTableReading, String> {
-    let read = sqlx::query(
-        "SELECT (SELECT count(*) FROM qbit_prism_jobs)::bigint AS rows, \
-                pg_total_relation_size('qbit_prism_jobs')::bigint AS bytes, \
-                clock_timestamp() AS read_at",
-    )
-    .fetch_one(pool);
-    let row = match tokio::time::timeout(JOB_TABLE_READ_LIMIT, read).await {
-        Ok(Ok(row)) => row,
-        Ok(Err(error)) => return Err(format!("qbit_prism_jobs could not be read: {error}")),
-        Err(_) => {
-            return Err(format!(
-                "qbit_prism_jobs was not read within {} s",
-                JOB_TABLE_READ_LIMIT.as_secs()
-            ))
-        }
-    };
-    (|| {
-        Ok::<_, sqlx::Error>(JobTableReading {
+    let read = async {
+        let mut tx = pool.begin().await?;
+        sqlx::query(&format!(
+            "SET LOCAL statement_timeout = '{JOB_TABLE_STATEMENT_TIMEOUT_SECONDS}s'"
+        ))
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(
+            "SELECT (SELECT count(*) FROM qbit_prism_jobs)::bigint AS rows, \
+                    pg_total_relation_size('qbit_prism_jobs')::bigint AS bytes, \
+                    clock_timestamp() AS read_at",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let reading = JobTableReading {
             rows: row.try_get("rows")?,
             total_relation_bytes: row.try_get("bytes")?,
             read_at: row.try_get("read_at")?,
-        })
-    })()
-    .map_err(|error| format!("qbit_prism_jobs could not be read: {error}"))
+        };
+        // Last, so a server without the function (before PostgreSQL 15)
+        // costs only the flush: the reading is already taken, and the
+        // transaction wrote nothing to roll back.
+        let flushed = sqlx::query("SELECT pg_stat_force_next_flush()")
+            .execute(&mut *tx)
+            .await
+            .is_ok();
+        if flushed {
+            tx.commit().await?;
+        }
+        Ok::<_, sqlx::Error>(reading)
+    };
+    match tokio::time::timeout(JOB_TABLE_READ_LIMIT, read).await {
+        Ok(Ok(reading)) => Ok(reading),
+        Ok(Err(error)) => Err(format!("qbit_prism_jobs could not be read: {error}")),
+        Err(_) => Err(format!(
+            "qbit_prism_jobs was not read within {} s",
+            JOB_TABLE_READ_LIMIT.as_secs()
+        )),
+    }
+}
+
+/// What a phase reads from the database before it is driven.
+#[derive(Clone, Debug)]
+pub struct PhaseDatabaseStart {
+    pub job_table: std::result::Result<JobTableReading, String>,
+    /// Whether `pg_stat_statements` was reset; see [`reset_statement_stats`].
+    pub statements_reset: bool,
+    pub counters: DatabaseCounters,
+}
+
+/// The database reads that open a phase, in the one order that keeps the
+/// harness's own job-table scan out of the phase's figures: the scan first,
+/// then the statement reset and the counters the phase's deltas start from.
+/// The run takes all three from here and reads none of them itself, so the
+/// order cannot drift between presets.
+pub async fn phase_database_start(pool: &PgPool) -> PhaseDatabaseStart {
+    let job_table = job_table(pool).await;
+    let statements_reset = reset_statement_stats(pool).await;
+    let counters = database_counters(pool).await;
+    PhaseDatabaseStart {
+        job_table,
+        statements_reset,
+        counters,
+    }
+}
+
+/// What a phase reads from the database once it has been driven.
+#[derive(Clone, Debug)]
+pub struct PhaseDatabaseEnd {
+    pub counters: DatabaseCounters,
+    pub job_table: std::result::Result<JobTableReading, String>,
+}
+
+/// The database reads that close a phase, the mirror of
+/// [`phase_database_start`]: the counters the phase's deltas end at, and
+/// only then the job-table scan.
+pub async fn phase_database_end(pool: &PgPool) -> PhaseDatabaseEnd {
+    let counters = database_counters(pool).await;
+    let job_table = job_table(pool).await;
+    PhaseDatabaseEnd {
+        counters,
+        job_table,
+    }
 }
 
 /// One histogram series' `_count` and `_sum` in one scrape; either is `None`
