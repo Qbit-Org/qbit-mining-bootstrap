@@ -60,10 +60,16 @@ pub struct PeerSyncStatus {
 /// How far this node's copy of one table is behind the peer's rows.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct TableSyncStatus {
-    /// Peer-originated rows the last pull saw on the peer and this node
-    /// does not hold yet.
+    /// Peer-originated rows the last pull of this table saw on the peer
+    /// and this node does not hold yet: the last reading, not the peer's
+    /// rows now, while passes do not read the peer (it is unreachable or
+    /// refused, or they fail).
     pub lag_rows: u64,
-    /// Seconds since this table was last fully caught up with the peer.
+    /// Seconds since this table was last fully caught up with the peer, or
+    /// since start before it first was. Zero only when the latest pass read
+    /// the peer and found nothing of this table left to pull; it grows
+    /// while the peer is unreachable or refused and while passes fail,
+    /// whatever `lag_rows` last read.
     pub lag_seconds: f64,
     /// When a pull of this table last completed.
     pub last_success: Option<chrono::DateTime<chrono::Utc>>,

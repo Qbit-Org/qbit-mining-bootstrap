@@ -242,8 +242,15 @@ struct Path {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct StreamState {
+    /// What the last pass that read this stream on the peer left to pull:
+    /// the last reading, not the peer's rows now, while no pass reads it.
     lag_rows: u64,
     caught_up_at: Option<Instant>,
+    /// The pass now running read this stream on the peer to its end
+    /// ([`PeerSync::stream_done`]). False from the start of every pass, so a
+    /// pass that never reaches the peer, fails, or refuses it leaves every
+    /// stream's state marked as what an earlier pass saw.
+    read_this_pass: bool,
     last_success: Option<chrono::DateTime<chrono::Utc>>,
     /// Consecutive passes whose apply of this stream's rows failed.
     failures: u32,
@@ -487,6 +494,11 @@ impl PeerSync {
     /// One pass. Public so that tests can drive the sync step by step.
     pub async fn pass(&mut self) -> Result<PassReport> {
         let mut report = PassReport::default();
+        // No stream has been read on the peer yet this pass: until one is,
+        // its lag is the last reading, and is published as that.
+        for state in self.streams.values_mut() {
+            state.read_this_pass = false;
+        }
         // First, before anything may refuse: a database restored or promoted
         // under the running frontend stops it (D-8). Its restart serves
         // nothing until own-log recovery completes, which no task started
@@ -1582,6 +1594,7 @@ impl PeerSync {
             );
         }
         state.lag_rows = lag_rows;
+        state.read_this_pass = true;
         state.last_success = Some(chrono::Utc::now());
         state.failures = 0;
         state.alerted_at = None;
@@ -1631,23 +1644,15 @@ impl PeerSync {
         }
     }
 
-    /// Publish the status and its gauges.
+    /// Publish the status and its gauges. `reachable` is true only for a
+    /// pass that reached the peer and read it without an error.
     fn publish(&mut self, reachable: bool, refusal: Option<&Refusal>) {
         let since_start = self.started.elapsed();
         let mut per_table = BTreeMap::new();
         let mut stream_lags = Vec::new();
         for (stream, tables) in STREAM_TABLES {
             let state = self.streams.get(stream).copied().unwrap_or_default();
-            let lag_seconds = state
-                .caught_up_at
-                .map_or(since_start, |at| {
-                    if state.lag_rows == 0 {
-                        Duration::ZERO
-                    } else {
-                        at.elapsed()
-                    }
-                })
-                .as_secs_f64();
+            let lag_seconds = lag_since_caught_up(&state, reachable, since_start).as_secs_f64();
             stream_lags.push((*stream, state.lag_rows, lag_seconds));
             for table in *tables {
                 per_table.insert(
@@ -1676,6 +1681,26 @@ impl PeerSync {
                 &stream_lags,
             );
         }
+    }
+}
+
+/// How long `state`'s stream has not been fully caught up with the peer, as
+/// the pass that just ended leaves it. Zero is a measurement: only a pass
+/// that reached the peer, read it without an error (`read_the_peer`) and read
+/// this stream to its end with nothing left to pull reports it. In every
+/// other case the last time that held is all that is known, so the lag is the
+/// time since then, or since start before it first did, whatever the last
+/// `lag_rows` was: it grows while the peer is unreachable or refused, while
+/// passes fail, and while the stream is behind or fails to apply.
+fn lag_since_caught_up(
+    state: &StreamState,
+    read_the_peer: bool,
+    since_start: Duration,
+) -> Duration {
+    match state.caught_up_at {
+        None => since_start,
+        Some(_) if read_the_peer && state.read_this_pass && state.lag_rows == 0 => Duration::ZERO,
+        Some(at) => at.elapsed(),
     }
 }
 
@@ -1748,6 +1773,55 @@ mod tests {
         assert_eq!(start_position(None, Some(7)), 7);
         assert_eq!(start_position(Some(5), None), 5);
         assert_eq!(start_position(None, None), 0);
+    }
+
+    /// A stream last caught up `ago` before now.
+    fn stream_last_caught_up(ago: Duration, lag_rows: u64, read_this_pass: bool) -> StreamState {
+        StreamState {
+            lag_rows,
+            caught_up_at: Some(Instant::now().checked_sub(ago).expect("a clock that old")),
+            read_this_pass,
+            ..StreamState::default()
+        }
+    }
+
+    #[test]
+    fn a_stream_reads_no_lag_only_when_this_pass_read_it_caught_up() {
+        let since_start = Duration::from_secs(900);
+        let ago = Duration::from_secs(60);
+        // Read to its end on a pass that read the peer: a real zero.
+        assert_eq!(
+            lag_since_caught_up(&stream_last_caught_up(ago, 0, true), true, since_start),
+            Duration::ZERO
+        );
+        // The same last reading, 0 rows, is not a zero lag when the pass did
+        // not reach the peer or failed on it, nor when the pass reached it
+        // and never read the stream (a refused peer).
+        for (read_this_pass, read_the_peer) in [(false, false), (true, false), (false, true)] {
+            let lag = lag_since_caught_up(
+                &stream_last_caught_up(ago, 0, read_this_pass),
+                read_the_peer,
+                since_start,
+            );
+            assert!(
+                lag >= ago && lag < since_start,
+                "{lag:?} for read_this_pass {read_this_pass}, read_the_peer {read_the_peer}"
+            );
+        }
+        // Behind on a pass that read it: the time since it last was not.
+        let lag = lag_since_caught_up(&stream_last_caught_up(ago, 3, true), true, since_start);
+        assert!(lag >= ago && lag < since_start, "{lag:?}");
+        // Never caught up: since start, whatever the pass did.
+        for read_the_peer in [false, true] {
+            let never = StreamState {
+                read_this_pass: read_the_peer,
+                ..StreamState::default()
+            };
+            assert_eq!(
+                lag_since_caught_up(&never, read_the_peer, since_start),
+                since_start
+            );
+        }
     }
 
     #[test]
