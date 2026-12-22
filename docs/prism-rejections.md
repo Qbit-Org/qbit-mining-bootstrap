@@ -243,10 +243,14 @@ append reads it (#675). Three refusals on the lease path keep the coarse
 reason without a label in this six-cause series: a lease that cannot be
 proved, lease revalidation, and commit-gate refusals. A lease cannot be proved
 when its prior balances changed, when the publication was replaced or the
-lease's bound passed while its payout state was read, or when the observed tip
+lease's bound passed while its payout state was read, when the observed tip
 returned to the published tip during that read and the payout revision has
-moved since the publication. The series' sum is therefore not a total of all
-stale responses.
+moved since the publication, or when the published tip's own observation aged
+past the submit tip age (`PRISM_SUBMIT_TIP_MAX_AGE_SECONDS`) outside the build
+budget. The budget extends that age only while the observed tip differs from
+the published one, so a poll outside a refresh that finds the tip back on the
+published tip ends the extension without renewing the observation. The series'
+sum is therefore not a total of all stale responses.
 `unknown-job` has no cause series. Stale-grace credit is an accepted
 share, counted by `qbit_prism_grace_credited_shares_total`, not a cause.
 
