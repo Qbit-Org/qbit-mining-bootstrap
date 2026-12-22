@@ -277,7 +277,15 @@ would make whatever was rebuilt there look built from the checkout, to that
 run and to every later `cargo` run, which is why it first holds every file to
 what `--build` recorded; and it leaves every other directory under `target/`
 alone, so a release build of an earlier commit in `target/release` keeps its
-age.
+age. For the same reason it refuses the record of a build that started with
+files of earlier builds in its own directories, which the record says:
+`--build` goes on beside such files, but cannot tell them from its own, so
+build for unpacking where `target/debug` and `target/scale-test` do not exist
+yet, as CI does. It looks at the checkout and at the files once more after
+fetching the dependencies' sources, right before it gives the time. `--build`
+reads the checkout again when its builds have ended, and writes no record if
+it is another commit's by then or has uncommitted changes. A change made and
+undone in between is seen by neither: nothing locks a checkout.
 
 Re-running a failed shard alone (`gh run rerun <run> --failed`) does not run
 the build job again: the shard downloads the archive the run's first attempt

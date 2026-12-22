@@ -64,7 +64,12 @@ cargo would find everything stale. `--unpacked` says that this is such a
 checkout: after checking that every file in the build's profile directories
 is as --build recorded it, the shard gives those directories, and no other
 part of target/, one modification time. It is for --build's archive, unpacked
-once into a new checkout; CI's shards pass it.
+once into a new checkout; CI's shards pass it. It refuses the record of a
+build whose profile directories already held files when it started, since
+those would get the new time with the build's own; and it checks the
+checkout and the files once more after fetching the dependencies' sources,
+right before it gives the time. --build for its part reads the checkout
+again when its builds have ended, and records nothing if it changed.
 """
 
 from __future__ import annotations
@@ -920,6 +925,14 @@ def profile_directories(binaries: dict) -> list[str]:
     return sorted({profile_directory(relative) for relative in binaries.values() if isinstance(relative, str)})
 
 
+def build_directories(commands: list[list[str]]) -> list[str]:
+    """The profile directories these cargo commands build into: target/debug unless a command names a profile."""
+    return sorted({
+        "target/" + (command[command.index("--profile") + 1] if "--profile" in command else "debug")
+        for command in commands
+    })
+
+
 def snapshot(directories: list[str]) -> dict[str, list[int]]:
     """The size and the modification time, in whole seconds, of every file
     under these directories of the checkout. Whole seconds: an archive keeps
@@ -961,6 +974,18 @@ def build_prebuilt(
         stale.unlink(missing_ok=True)
     package_ids = {package["name"]: package["id"] for package in metadata["packages"]}
     builds = build_commands(metadata)
+    # What earlier builds left where this one builds. Cargo keeps what it can
+    # of it, this build's commands may not touch all of it, and the record
+    # cannot tell the two apart: it says so, and --unpacked refuses it.
+    leftover = [
+        directory for directory in build_directories(builds)
+        if (ROOT / directory).is_dir() and any((ROOT / directory).iterdir())
+    ]
+    if leftover:
+        print(
+            f"{SHARD_PREFIX} {' and '.join(leftover)} already hold files of earlier builds; the record will say so,"
+            " and a shard run with --unpacked refuses such a record", flush=True,
+        )
     # What each `cargo test` build reported, by the command without BUILD_ONLY.
     built_by: dict[tuple[str, ...], dict[tuple[str, str], str]] = {}
     rows = []
@@ -988,6 +1013,16 @@ def build_prebuilt(
             package = command[command.index("-p") + 1]
             built_by[tuple(command[:-len(BUILD_ONLY)])] = built_binaries(messages, package_ids[package])
 
+    # The builds took minutes. A record made now names the tree read before
+    # them: if the checkout is another commit's by now, or has uncommitted
+    # changes (checkout_identity refuses those), some binary may hold source
+    # that is not that tree's. A change made and undone meanwhile is not seen.
+    if checkout_identity() != identity:
+        print(
+            f"{SHARD_PREFIX} the checkout is not the one this build started from (another commit, compiler or"
+            " path); nothing was recorded", flush=True,
+        )
+        return 1
     tested = {
         (package["name"], target["kind"][0], target["name"]):
             target["kind"][0] in ("bin", "example") or target.get("test", True)
@@ -1021,7 +1056,8 @@ def build_prebuilt(
         ),
         **identity,
         "binaries": dict(sorted(record.items())),
-        # What --unpacked holds an unpacked target/ to: see changed_since_build().
+        # What --unpacked holds an unpacked target/ to: see require_as_built().
+        "leftover": leftover,
         "files": snapshot(profile_directories(record)),
     }, indent=2) + "\n", encoding="utf-8")
     files = {ROOT / relative for relative in record.values() if relative is not None}
@@ -1110,6 +1146,35 @@ def changed_since_build(record: dict) -> list[str]:
     ]
 
 
+def require_as_built(record: dict) -> None:
+    """Refuse to give an unpacked target/ a new time unless everything that would get it is this build's own.
+
+    Two things can be there that are not: files an earlier build left in the
+    profile directories before --build started, which the record lists with
+    the build's own and says so; and files changed or added since --build
+    ended (changed_since_build). Either would look built from this checkout
+    afterwards, to this shard and to every later cargo run.
+    """
+    leftover = record.get("leftover")
+    if leftover != []:
+        raise ValueError(
+            f"the record of the prebuilt test binaries, {shown(PREBUILT_PATH)}, "
+            + ("does not say whether --build started in empty profile directories" if not isinstance(leftover, list)
+               else f"is of a build that started with files of earlier builds in {' and '.join(map(str, leftover))}")
+            + ": --unpacked would give those a new modification time with the build's own. Run --build where its"
+            " profile directories do not exist yet; without --unpacked cargo judges for itself what is stale"
+        )
+    changed = changed_since_build(record)
+    if changed:
+        raise ValueError(
+            f"{shown(PREBUILT_PATH.parent)} is not as --build left it: " + ", ".join(changed[:5])
+            + (f" and {len(changed) - 5} more" if len(changed) > 5 else "")
+            + ". --unpacked is for --build's archive unpacked into a new checkout, once: a new modification"
+            " time on these files would make cargo take them as built from this checkout. Unpack the archive"
+            " again or run --build again; without --unpacked cargo judges for itself what is stale"
+        )
+
+
 def freshen(directories: list[Path]) -> int:
     """Give everything under these directories one modification time, now; return how many entries that was.
 
@@ -1122,9 +1187,10 @@ def freshen(directories: list[Path]) -> int:
     fetch): they are unpacked with the time of the unpacking.
 
     Only the build's own profile directories, and only after
-    changed_since_build() found them as built: anything else under target/
-    (a release build of some earlier commit) would be made to look built from
-    this checkout, to every later cargo run.
+    require_as_built() found nothing in them but what --build built: anything
+    else (a release build of some earlier commit in another directory, a unit
+    an earlier build left in these) would be made to look built from this
+    checkout, to every later cargo run.
     """
     stamp = time.time()
     count = 0
@@ -1351,15 +1417,8 @@ def main(argv: list[str] | None = None) -> int:
             identity = checkout_identity()
             record = read_prebuilt(PREBUILT_PATH, identity, target_commands(plan.shards[args.shard_index]))
             built = [ROOT / directory for directory in profile_directories(record["binaries"])]
-            changed = changed_since_build(record) if args.unpacked else []
-            if changed:
-                raise ValueError(
-                    f"{shown(PREBUILT_PATH.parent)} is not as --build left it: " + ", ".join(changed[:5])
-                    + (f" and {len(changed) - 5} more" if len(changed) > 5 else "")
-                    + ". --unpacked is for --build's archive unpacked into a new checkout, once: a new modification"
-                    " time on these files would make cargo take them as built from this checkout. Unpack the archive"
-                    " again or run --build again; without --unpacked cargo judges for itself what is stale"
-                )
+            if args.unpacked:
+                require_as_built(record)
         if args.dry_run:
             for line in description:
                 print(f"# {line}")
@@ -1391,6 +1450,17 @@ def main(argv: list[str] | None = None) -> int:
             if status != 0:
                 print(f"{SHARD_PREFIX} cannot fetch the dependencies' sources (status {status}); nothing was run", flush=True)
                 return status if status > 0 else 1
+            # Both again, now that the fetch is over and right before the
+            # files get their time: the fetch can take minutes, in which a
+            # source can be edited or another cargo can write to target/.
+            # What changes between this look and the time given is not seen:
+            # nothing locks a checkout.
+            if checkout_identity() != identity:
+                raise ValueError(
+                    "the checkout changed while the dependencies' sources were fetched (another commit, compiler or"
+                    " path): no file was given a new time and nothing was run"
+                )
+            require_as_built(record)
             stamped = (
                 f"{freshen(built)} entries of {' and '.join(shown(directory) for directory in built)} share one"
                 " modification time"

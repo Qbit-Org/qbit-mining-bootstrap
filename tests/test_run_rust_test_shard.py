@@ -209,13 +209,13 @@ def shard_environment(metadata, gated=FIXTURE_GATED, durations=None, summary=Fal
         root.mkdir()
 
         # What `git status` says of the checkout's tracked files: nothing changed, until a test says otherwise.
-        checkout = types.SimpleNamespace(changes="")
+        checkout = types.SimpleNamespace(changes="", tree=FIXTURE_TREE)
 
         def answer(command, **options):
             if command[:2] == ["cargo", "metadata"]:
                 return json.dumps(metadata)
             return {
-                ("git", "rev-parse", "HEAD^{tree}"): FIXTURE_TREE + "\n",
+                ("git", "rev-parse", "HEAD^{tree}"): checkout.tree + "\n",
                 ("git", "status", "--porcelain", "--untracked-files=no"): checkout.changes,
                 ("rustc", "-vV"): FIXTURE_COMPILER + "\n",
             }[tuple(command)]
@@ -273,6 +273,12 @@ def cargo_messages(metadata: dict, root: Path, command: list[str]) -> bytes:
             continue
         harness = f"target/{profile}/deps/{name.replace('-', '_')}-{kind}0123456789abcdef"
         if kind == "lib":
+            # A library is a file other targets link, and no program.
+            library = root / f"target/{profile}/deps/lib{name}-lib0123456789abcdef.rlib"
+            library.parent.mkdir(parents=True, exist_ok=True)
+            library.write_text("library", encoding="utf-8")
+            built = 1_600_000_000 + len(list((root / "target").rglob("*")))
+            os.utime(library, (built, built))
             artifact(target, False, None)
         if kind == "bin":
             artifact(target, False, f"target/{profile}/{name}")
@@ -1606,14 +1612,8 @@ class PrebuiltTests(unittest.TestCase):
 
     def test_an_unpacked_target_that_is_not_as_the_build_left_it_is_refused(self):
         binary = "target/debug/deps/new_contract-test0123456789abcdef"
-        library = "target/debug/deps/libqbit_prism_server-0123456789abcdef.rlib"
+        library = "target/debug/deps/libqbit_prism_server-lib0123456789abcdef.rlib"
         seen = {}
-
-        def a_library(shard):
-            # There when --build ends, so in its record, though no command runs it.
-            (shard.root / library).parent.mkdir(parents=True, exist_ok=True)
-            (shard.root / library).write_text("library", encoding="utf-8")
-            os.utime(shard.root / library, (1_600_000_500, 1_600_000_500))
 
         def times(shard) -> dict[str, int]:
             return {str(path.relative_to(shard.root)): path.lstat().st_mtime_ns
@@ -1649,19 +1649,25 @@ class PrebuiltTests(unittest.TestCase):
             del record["files"]
             (root / "target/prism-test-binaries.json").write_text(json.dumps(record), encoding="utf-8")
 
-        with shard_environment(fixture_metadata(), durations=durations_document()) as environment:
-            environment.tool.side_effect = lambda command, **options: mock.Mock(
-                returncode=0, stdout=cargo_messages(fixture_metadata(), environment.root, command))
-            a_library(environment)
-            self.assertEqual(main(["--build"]), 0)
-            record = json.loads(runner.PREBUILT_PATH.read_text(encoding="utf-8"))
-            # Every file of the build's directories, with its size and its second: an archive keeps no finer time.
-            self.assertEqual(record["files"][library], [7, 1_600_000_500])
+        @contextlib.contextmanager
+        def built():
+            with shard_environment(fixture_metadata(), durations=durations_document()) as environment:
+                environment.tool.side_effect = lambda command, **options: mock.Mock(
+                    returncode=0, stdout=cargo_messages(fixture_metadata(), environment.root, command))
+                self.assertEqual(main(["--build"]), 0)
+                yield environment, json.loads(runner.PREBUILT_PATH.read_text(encoding="utf-8"))
+
+        with built() as (environment, record):
+            # Every file of the build's directories, a library no command runs
+            # among them, with its size and its second: an archive keeps no finer time.
+            self.assertEqual(record["files"][library][0], 7)
             self.assertEqual(record["files"][binary][0], 6)
             self.assertEqual(set(record["files"]), {str(path.relative_to(environment.root))
                                                     for path in (environment.root / "target").rglob("*")
                                                     if path.is_file() and path.name != "prism-test-binaries.json"})
+            self.assertEqual(record["leftover"], [])
             self.assertEqual(runner.changed_since_build(record), [])
+            runner.require_as_built(record)
             # A fraction of a second is not a change: what an archive drops.
             os.utime(environment.root / binary, ns=(record["files"][binary][1] * 10**9 + 987_654_321,) * 2)
             self.assertEqual(runner.changed_since_build(record), [])
@@ -1678,47 +1684,180 @@ class PrebuiltTests(unittest.TestCase):
             with self.subTest(case=name):
                 for arguments in ([], ["--dry-run"]):
                     seen.clear()
-                    shard = Shard({}, arguments=arguments, prebuilt=True, unpacked=True,
-                                  prepare=lambda shard: (a_library(shard), changed(how)(shard)),
+                    shard = Shard({}, arguments=arguments, prebuilt=True, unpacked=True, prepare=changed(how),
                                   after=lambda shard: seen.update(after=times(shard)))
                     # Refused before anything: no command, no fetch, and no file given a time.
                     self.assertEqual((shard.status, shard.calls, shard.tools), ("stopped with 2", [], []))
                     self.assertGreater(len(seen["before"]), 13)
                     self.assertEqual(seen["after"], seen["before"])
-                # What is wrong is said: by name where a file is.
-                with shard_environment(fixture_metadata(), durations=durations_document()) as environment:
-                    environment.tool.side_effect = lambda command, **options: mock.Mock(
-                        returncode=0, stdout=cargo_messages(fixture_metadata(), environment.root, command))
-                    a_library(environment)
-                    self.assertEqual(main(["--build"]), 0)
+                # What is wrong is said: by name where a file is, and that file alone.
+                with built() as (environment, record):
                     how(environment.root)
                     record = json.loads(runner.PREBUILT_PATH.read_text(encoding="utf-8"))
                     if "files" in record:
-                        self.assertEqual([entry for entry in runner.changed_since_build(record) if message in entry],
-                                         [entry for entry in runner.changed_since_build(record)])
-                        self.assertEqual(len(runner.changed_since_build(record)), 1)
-                    else:
-                        with self.assertRaisesRegex(ValueError, message):
-                            runner.changed_since_build(record)
+                        found = runner.changed_since_build(record)
+                        self.assertEqual((len(found), message in found[0]), (1, True), found)
+                    with self.assertRaisesRegex(ValueError, re.escape(message)):
+                        runner.require_as_built(record)
                 # Without --unpacked the shard gives no file a time, so it has
                 # nothing to refuse here: cargo judges the change for itself.
                 if how is not no_list:
                     seen.clear()
-                    shard = Shard({}, prebuilt=True, prepare=lambda shard: (a_library(shard), changed(how)(shard)),
+                    shard = Shard({}, prebuilt=True, prepare=changed(how),
                                   after=lambda shard: seen.update(after=times(shard)))
                     self.assertEqual((shard.status, shard.tools), (0, []))
                     self.assertEqual(seen["after"], seen["before"])
         # A second run with --unpacked on one target/ is such a change: the first gave the files its own time.
-        with shard_environment(fixture_metadata(), durations=durations_document()) as environment:
-            environment.tool.side_effect = lambda command, **options: mock.Mock(
-                returncode=0, stdout=cargo_messages(fixture_metadata(), environment.root, command))
-            self.assertEqual(main(["--build"]), 0)
+        with built() as (environment, record):
             arguments = ["--shard-index", "0", "--shard-count", "1", "--prebuilt", "--unpacked"]
             self.assertEqual(main(arguments), 0)
             ran = environment.run.call_count
             with self.assertRaises(SystemExit) as stopped:
                 main(arguments)
             self.assertEqual((stopped.exception.code, environment.run.call_count), (2, ran))
+
+    def test_a_build_beside_files_of_earlier_builds_says_so_and_is_not_for_unpacking(self):
+        metadata = fixture_metadata()
+        self.assertEqual(runner.build_directories(build_commands(metadata)), ["target/debug", "target/scale-test"])
+        arguments = ["--shard-index", "0", "--shard-count", "1", "--prebuilt"]
+        for earlier, leftover in [
+            (["target/debug/deps/libold_unit-89abcdef01234567.rmeta"], ["target/debug"]),
+            (["target/scale-test/.fingerprint/old-unit/lib-old"], ["target/scale-test"]),
+            (["target/debug/build/old/output", "target/scale-test/deps/old"], ["target/debug", "target/scale-test"]),
+            # Another profile's files are not where this build builds; an empty directory holds nothing.
+            (["target/release/qbit-prism-server", "target/debug/"], []),
+            ([], []),
+        ]:
+            with self.subTest(earlier=earlier), shard_environment(metadata, durations=durations_document()) as shard:
+                shard.tool.side_effect = lambda command, **options: mock.Mock(
+                    returncode=0, stdout=cargo_messages(metadata, shard.root, command))
+                for name in earlier:
+                    path = shard.root / name
+                    if name.endswith("/"):
+                        path.mkdir(parents=True)
+                        continue
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("a unit of an earlier commit", encoding="utf-8")
+                    os.utime(path, (1_500_000_000, 1_500_000_000))
+                # The build goes on, and its record says what it found.
+                self.assertEqual(main(["--build"]), 0)
+                record = json.loads(runner.PREBUILT_PATH.read_text(encoding="utf-8"))
+                self.assertEqual(record["leftover"], leftover)
+                said = [line for line in shard.output.getvalue().splitlines() if "already hold files of earlier builds" in line]
+                self.assertEqual(len(said), bool(leftover))
+                asked = shard.tool.call_count
+                before = {path: path.lstat().st_mtime_ns for path in (shard.root / "target").rglob("*")}
+                if leftover:
+                    # The earlier unit is in the record with the build's own,
+                    # and would get the new time with them: refused, before
+                    # any fetch, command or time.
+                    self.assertTrue(all(name in record["files"] for name in earlier if name.startswith(tuple(leftover))))
+                    with self.assertRaises(SystemExit) as stopped:
+                        main(arguments + ["--unpacked"])
+                    self.assertEqual((stopped.exception.code, shard.run.call_count, shard.tool.call_count), (2, 0, asked))
+                    self.assertEqual({path: path.lstat().st_mtime_ns for path in before}, before)
+                    with self.assertRaisesRegex(ValueError, "started with files of earlier builds in "
+                                                            + " and ".join(leftover)):
+                        runner.require_as_built(record)
+                else:
+                    self.assertEqual(main(arguments + ["--unpacked"]), 0)
+                    shard.run.reset_mock()
+            # In the checkout that built, without --unpacked, the same record runs: no file gets a time.
+            if leftover:
+                with shard_environment(metadata, durations=durations_document()) as shard:
+                    shard.tool.side_effect = lambda command, **options: mock.Mock(
+                        returncode=0, stdout=cargo_messages(metadata, shard.root, command))
+                    (shard.root / earlier[0]).parent.mkdir(parents=True, exist_ok=True)
+                    (shard.root / earlier[0]).write_text("a unit of an earlier commit", encoding="utf-8")
+                    self.assertEqual(main(["--build"]), 0)
+                    self.assertEqual(main(arguments), 0)
+        # A record that does not say is not taken as clean.
+        with shard_environment(metadata, durations=durations_document()) as shard:
+            shard.tool.side_effect = lambda command, **options: mock.Mock(
+                returncode=0, stdout=cargo_messages(metadata, shard.root, command))
+            self.assertEqual(main(["--build"]), 0)
+            record = json.loads(runner.PREBUILT_PATH.read_text(encoding="utf-8"))
+            del record["leftover"]
+            runner.PREBUILT_PATH.write_text(json.dumps(record), encoding="utf-8")
+            with self.assertRaises(SystemExit) as stopped:
+                main(arguments + ["--unpacked"])
+            self.assertEqual((stopped.exception.code, shard.run.call_count), (2, 0))
+            with self.assertRaisesRegex(ValueError, "does not say whether --build started in empty profile directories"):
+                runner.require_as_built(record)
+
+    def test_the_checkout_and_the_files_are_looked_at_again_right_before_they_get_their_time(self):
+        metadata = fixture_metadata()
+        arguments = ["--shard-index", "0", "--shard-count", "1", "--prebuilt", "--unpacked"]
+
+        def edited(shard):
+            shard.checkout.changes = " M crates/qbit-prism-server/src/lib.rs\n"
+
+        def another_commit(shard):
+            shard.checkout.tree = "5c9f3a1e" * 5
+
+        def written_by_another_cargo(shard):
+            (shard.root / "target/debug/deps/libanalysed-0123456789abcdef.rmeta").write_text("metadata", encoding="utf-8")
+
+        def rebuilt_by_another_cargo(shard):
+            os.utime(shard.root / "target/debug/deps/libqbit_prism_server-lib0123456789abcdef.rlib",
+                     (1_700_000_000, 1_700_000_000))
+
+        # While the dependencies' sources are fetched, which can take minutes.
+        for name, meanwhile in [("a source edited", edited), ("another commit checked out", another_commit),
+                                ("a file written under target/", written_by_another_cargo),
+                                ("a file rebuilt under target/", rebuilt_by_another_cargo), ("nothing", None)]:
+            with self.subTest(during_the_fetch=name), shard_environment(metadata, durations=durations_document()) as shard:
+                def tool(command, **options):
+                    if command[:2] == ["cargo", "fetch"] and meanwhile is not None:
+                        meanwhile(shard)
+                    return mock.Mock(returncode=0, stdout=cargo_messages(metadata, shard.root, command))
+
+                shard.tool.side_effect = tool
+                self.assertEqual(main(["--build"]), 0)
+                # The files: a directory's own time moves when a file is written into it.
+                before = {path: path.lstat().st_mtime_ns for path in (shard.root / "target").rglob("*") if path.is_file()}
+                if meanwhile is None:
+                    self.assertEqual(main(arguments), 0)
+                    self.assertNotEqual({path: path.lstat().st_mtime_ns for path in before}, before)
+                    continue
+                with self.assertRaises(SystemExit) as stopped:
+                    main(arguments)
+                # The fetch ran; nothing after it did, and no file got a time.
+                self.assertEqual((stopped.exception.code, shard.run.call_count), (2, 0))
+                self.assertEqual(shard.tool.call_args_list[-1].args[0][:2], ["cargo", "fetch"])
+                after = {path: path.lstat().st_mtime_ns for path in before
+                         if meanwhile is not rebuilt_by_another_cargo or "libqbit_prism_server" not in path.name}
+                self.assertEqual(after, {path: before[path] for path in after})
+
+    def test_a_build_reads_the_checkout_again_when_its_builds_have_ended(self):
+        metadata = fixture_metadata()
+        last = build_commands(metadata)[-1]
+        for name, change, exit_status in [
+            ("another commit checked out", lambda shard: setattr(shard.checkout, "tree", "5c9f3a1e" * 5), 1),
+            ("a source edited and left so", lambda shard: setattr(shard.checkout, "changes", " M crates/x/src/lib.rs\n"), 2),
+        ]:
+            # During the first build and during the last: any time before the record is written.
+            for during in (build_commands(metadata)[0], last):
+                with self.subTest(case=name, during=during[4]), \
+                        shard_environment(metadata, durations=durations_document()) as shard:
+                    def tool(command, **options):
+                        if command == during:
+                            change(shard)
+                        return mock.Mock(returncode=0, stdout=cargo_messages(metadata, shard.root, command))
+
+                    shard.tool.side_effect = tool
+                    try:
+                        status = main(["--build", "--shard-count", "2"])
+                    except SystemExit as stopped:
+                        status = stopped.code
+                    # Every build ran; the binaries may hold what the tree read at the start does not: no record.
+                    self.assertEqual(status, exit_status)
+                    self.assertEqual([call.args[0] for call in shard.tool.call_args_list], build_commands(metadata))
+                    self.assertEqual(list(runner.PREBUILT_PATH.parent.glob("prism-test-binaries*")), [])
+                    if exit_status == 1:
+                        self.assertEqual(shard.output.getvalue().splitlines()[-1],
+                                         "rust-test-shard: the checkout is not the one this build started from (another"
+                                         " commit, compiler or path); nothing was recorded")
 
     def test_a_missing_prebuilt_binary_fails_the_shard(self):
         scale = "target/scale-test/deps/compact_runtime_scale-test0123456789abcdef"
