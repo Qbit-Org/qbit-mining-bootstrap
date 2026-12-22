@@ -2,10 +2,14 @@
 //! Responses, credit and the coarse `stale-job` reason are unchanged.
 use super::*;
 use crate::metrics::{Metrics, StaleJobCause};
+use futures_util::poll;
+use tokio::time::timeout;
 
-/// `[resume_expired, fee_floor, parent_grace, payout_revision]`; the fifth
-/// cause, `window_not_held` (#619), is decided at the enqueue and is pinned
-/// to zero here, so every caller still compares the four submit-time causes.
+/// `[resume_expired, fee_floor, parent_grace, payout_revision]`. The other two
+/// causes are decided elsewhere and pinned to zero here, so every caller
+/// still compares the four: `window_not_held` (#619), at the enqueue, and
+/// `published_lease` (#979), at lease admission. A test that expects a lease
+/// refusal reads [`rendered_stale_causes`] instead.
 pub(crate) fn stale_causes(metrics: &Metrics) -> [f64; 4] {
     let body = metrics.render();
     let counts = StaleJobCause::ALL
@@ -24,9 +28,30 @@ pub(crate) fn stale_causes(metrics: &Metrics) -> [f64; 4] {
             values[0]
         })
         .collect::<Vec<_>>();
-    let (submit, enqueue) = counts.split_at(4);
-    assert_eq!(enqueue, [0.0], "a window_not_held refusal was counted");
+    let (submit, elsewhere) = counts.split_at(4);
+    assert_eq!(
+        elsewhere,
+        [0.0, 0.0],
+        "a window_not_held or published_lease refusal was counted"
+    );
     submit.try_into().unwrap()
+}
+
+/// Every sample of the series as the scrape renders it, in cause order.
+pub(crate) fn rendered_stale_causes(metrics: &Metrics) -> Vec<String> {
+    let body = metrics.render();
+    StaleJobCause::ALL
+        .iter()
+        .map(|cause| {
+            let key = format!(
+                "qbit_prism_stale_job_rejections_total{{cause=\"{}\"}} ",
+                cause.as_str()
+            );
+            let lines: Vec<&str> = body.lines().filter(|line| line.starts_with(&key)).collect();
+            assert_eq!(lines.len(), 1, "expected one sample: {key}");
+            lines[0].to_owned()
+        })
+        .collect()
 }
 
 /// The complete existing wire response, not only its reason.
@@ -157,4 +182,333 @@ async fn immediate_parent_grace_with_revision_drift_credits_without_a_stale_caus
     assert!(metrics
         .render()
         .contains("\nqbit_prism_grace_credited_shares_total 1\n"));
+}
+
+/// Two publications on one tip through the real refresh path, and a job
+/// issued from each. The second is a reanchor that kept the first's parent,
+/// payout revision, prior balances and fee: the class #598 names, work a
+/// session still holds live from the earlier publication.
+async fn two_publications_on_one_tip() -> (Fixture, MiningJob<JobContext>, MiningJob<JobContext>) {
+    let fixture = Fixture::build(
+        Duration::from_secs(10),
+        |config| config.snapshot_interval = Duration::ZERO,
+        None,
+    )
+    .await;
+    fixture.coordinator.refresh_once().await.unwrap();
+    let worker = fixture.job(1, 0, "original.worker").context.worker.clone();
+    let earlier = fixture
+        .coordinator
+        .build_job(&worker, "00000000", 1e-12, 0.0)
+        .await
+        .unwrap();
+    fixture.coordinator.refresh_once().await.unwrap();
+    let current = fixture
+        .coordinator
+        .build_job(&worker, "00000001", 1e-12, 0.0)
+        .await
+        .unwrap();
+    let (first, second) = (&earlier.context.prepared, &current.context.prepared);
+    assert!(
+        !tip_observation::PreparedIdentity::of(first).matches(second),
+        "the second refresh did not republish"
+    );
+    assert_eq!(first.template["previousblockhash"], hash(1));
+    assert_eq!(second.template["previousblockhash"], hash(1));
+    assert_eq!(
+        first.snapshot.payout_revision,
+        second.snapshot.payout_revision
+    );
+    assert_eq!(
+        first.window.prior_balances_digest,
+        second.window.prior_balances_digest
+    );
+    assert_eq!(first.fee, second.fee);
+    (fixture, earlier, current)
+}
+
+/// `count` share proofs on `job` that no two submits would record as one.
+fn distinct_share_proofs(
+    fixture: &Fixture,
+    job: &MiningJob<JobContext>,
+    count: usize,
+) -> Vec<codec::Submission> {
+    let mut proofs: Vec<codec::Submission> = Vec::new();
+    for nonce in 0.. {
+        if proofs.len() == count {
+            break;
+        }
+        let mut proof = fixture.proof(job, nonce);
+        if proofs
+            .iter()
+            .all(|seen| seen.block_hash_hex != proof.block_hash_hex)
+        {
+            // A plain share: no block capture, candidate or found-block path.
+            proof.block_pass = false;
+            proofs.push(proof);
+        }
+    }
+    proofs
+}
+
+/// #979, the rule: while a new tip is being built, a share is admitted on the
+/// published lease only for work of the exact publication the lease was
+/// taken for. A job from an earlier publication of the same tip that kept the
+/// parent, payout revision, prior balances and fee is refused `stale-job`
+/// there, although the ordinary path just before the window and stale grace
+/// just after it, which compare parent and payout revision alone, credit it.
+/// The refusal is deliberate and counted once under `published_lease`.
+/// Relaxing `revision_for` to the #598 class credits the share and fails
+/// this test.
+#[tokio::test]
+async fn a_published_lease_admits_only_its_exact_publication_and_counts_earlier_work_once() {
+    let (fixture, earlier, current) = two_publications_on_one_tip().await;
+    let metrics = fixture.coordinator.metrics.clone();
+    let worker = &earlier.context.worker;
+    let mut proofs = distinct_share_proofs(&fixture, &earlier, 3).into_iter();
+    let mut submit_earlier = |grace: bool| {
+        fixture
+            .coordinator
+            .submit(worker, &earlier, proofs.next().unwrap(), grace.into())
+    };
+    let credited = || fixture.store.records.lock().unwrap().len();
+    let no_cause: Vec<String> = [
+        "resume_expired",
+        "fee_floor",
+        "parent_grace",
+        "payout_revision",
+        "window_not_held",
+        "published_lease",
+    ]
+    .iter()
+    .map(|cause| format!("qbit_prism_stale_job_rejections_total{{cause=\"{cause}\"}} 0"))
+    .collect();
+
+    // Just before the window, the session's job from the earlier publication
+    // is ordinary credit: the published tip is the observed tip.
+    submit_earlier(false).await.unwrap();
+    assert_eq!(credited(), 1);
+    assert_eq!(rendered_stale_causes(&metrics), no_cause);
+
+    // A new tip is observed and not yet published: shares are admitted on
+    // the published lease, and the current publication's job is credited.
+    fixture.detect(2).await;
+    let selected = fixture.coordinator.submit_tip_view().await.unwrap();
+    assert_eq!(selected.hash, hash(1));
+    assert!(selected.share_lease);
+    let mut proof = fixture.proof(&current, 0);
+    proof.block_pass = false;
+    fixture
+        .coordinator
+        .submit(worker, &current, proof, false.into())
+        .await
+        .unwrap();
+    assert_eq!(credited(), 2);
+    assert_eq!(rendered_stale_causes(&metrics), no_cause);
+
+    // The same job as before the window is refused on the lease, with the
+    // unchanged wire answer, and that one decision is counted once.
+    assert_stale_wire(submit_earlier(false).await.unwrap_err(), "stale job");
+    assert_eq!(credited(), 2);
+    assert_eq!(
+        rendered_stale_causes(&metrics),
+        [
+            "qbit_prism_stale_job_rejections_total{cause=\"resume_expired\"} 0",
+            "qbit_prism_stale_job_rejections_total{cause=\"fee_floor\"} 0",
+            "qbit_prism_stale_job_rejections_total{cause=\"parent_grace\"} 0",
+            "qbit_prism_stale_job_rejections_total{cause=\"payout_revision\"} 0",
+            "qbit_prism_stale_job_rejections_total{cause=\"window_not_held\"} 0",
+            "qbit_prism_stale_job_rejections_total{cause=\"published_lease\"} 1",
+        ]
+    );
+
+    // Just after the window, the new tip's work is published and the job is
+    // credited again, by stale grace, and no cause moves.
+    fixture.coordinator.refresh_once().await.unwrap();
+    assert!(
+        !fixture
+            .coordinator
+            .submit_tip_view()
+            .await
+            .unwrap()
+            .share_lease
+    );
+    submit_earlier(true).await.unwrap();
+    let records = fixture.store.records.lock().unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[2].0.credit_policy.as_deref(), Some("stale-grace"));
+    assert_eq!(
+        rendered_stale_causes(&metrics)[5],
+        "qbit_prism_stale_job_rejections_total{cause=\"published_lease\"} 1"
+    );
+}
+
+/// Lease revalidation is another decision and keeps the coarse reason: a
+/// publication that completes after the lease admitted the share, and before
+/// its append, refuses it `stale-job` under no cause. `published_lease`
+/// counts the lease-admission refusal alone.
+#[tokio::test]
+async fn a_publication_after_lease_admission_refuses_at_revalidation_under_no_cause() {
+    let fixture = Fixture::new(Duration::from_secs(10)).await;
+    let metrics = fixture.coordinator.metrics.clone();
+    let coordinator = &fixture.coordinator;
+    fixture.observe(1, true).await;
+    fixture.detect(2).await;
+    let job = fixture.job(1, 0, "original.worker");
+    let replacement = fixture
+        .job(2, 0, "original.worker")
+        .context
+        .prepared
+        .clone();
+    let state = Arc::new(Gate::default());
+    *fixture.store.compact.state_gate.lock().unwrap() = Some(state.clone());
+    let append = Arc::new(Gate::default());
+    *fixture.store.append_gate.lock().unwrap() = Some(append);
+    let mut proof = fixture.proof(&job, 0);
+    proof.block_pass = false;
+    let submitted = coordinator.submit(&job.context.worker, &job, proof, false.into());
+    tokio::pin!(submitted);
+
+    // The submit stops in the lease proof's payout-state read, holding no
+    // lock. With the tip held, its lease selection then stops holding its
+    // prepared and readiness reads.
+    assert!(poll!(&mut submitted).is_pending());
+    assert!(fixture.store.compact.state_gate.lock().unwrap().is_none());
+    let tip = coordinator.observed_tip.write().await;
+    state.release.notify_one();
+    assert!(poll!(&mut submitted).is_pending());
+    // A readiness writer queued now gets the lock when the selection drops
+    // its view, ahead of the submit's own later readiness read. So the
+    // submit runs through the selection and `revision_for`, which both
+    // admit it, and stops at that read: after lease admission, before
+    // revalidation.
+    let readiness = coordinator.readiness.write();
+    tokio::pin!(readiness);
+    assert!(poll!(&mut readiness).is_pending());
+    drop(tip);
+    assert!(poll!(&mut submitted).is_pending());
+    let readiness = timeout(Duration::from_secs(5), readiness).await.unwrap();
+
+    // The new tip's work is published, as a refresh publishes it.
+    {
+        let mut prepared = coordinator.prepared.write().await;
+        let mut observed = coordinator.observed_tip.write().await;
+        observed.publish(&hash(2)).unwrap();
+        *prepared = Some(replacement);
+    }
+    drop(readiness);
+    assert_stale_wire(
+        timeout(Duration::from_secs(5), submitted)
+            .await
+            .unwrap()
+            .unwrap_err(),
+        "stale job",
+    );
+    assert!(
+        fixture.store.append_gate.lock().unwrap().is_some(),
+        "the refusal came from the append, not from lease revalidation"
+    );
+    assert!(fixture.store.records.lock().unwrap().is_empty());
+    assert!(
+        rendered_stale_causes(&metrics)
+            .iter()
+            .all(|line| line.ends_with(" 0")),
+        "lease revalidation counted a cause: {:?}",
+        rendered_stale_causes(&metrics)
+    );
+}
+
+/// The lease decision runs before the parent and payout-revision decisions,
+/// so on a published lease a job on an older parent, or on an older payout
+/// revision of the published parent, is counted `published_lease` and under
+/// neither of theirs.
+#[tokio::test]
+async fn published_lease_precedes_parent_grace_and_payout_revision_drift() {
+    let expected = [
+        "qbit_prism_stale_job_rejections_total{cause=\"resume_expired\"} 0",
+        "qbit_prism_stale_job_rejections_total{cause=\"fee_floor\"} 0",
+        "qbit_prism_stale_job_rejections_total{cause=\"parent_grace\"} 0",
+        "qbit_prism_stale_job_rejections_total{cause=\"payout_revision\"} 0",
+        "qbit_prism_stale_job_rejections_total{cause=\"window_not_held\"} 0",
+        "qbit_prism_stale_job_rejections_total{cause=\"published_lease\"} 1",
+    ];
+    // An older parent that stale grace would otherwise credit.
+    let fixture = Fixture::new(Duration::from_secs(10)).await;
+    let old_parent = fixture.job(1, 0, "original.worker");
+    fixture.observe(1, true).await;
+    fixture.observe(2, true).await;
+    fixture.detect(3).await;
+    assert_stale_wire(
+        fixture.submit(&old_parent, true).await.unwrap_err(),
+        "stale job",
+    );
+    assert_eq!(
+        rendered_stale_causes(&fixture.coordinator.metrics),
+        expected
+    );
+    assert!(fixture.store.records.lock().unwrap().is_empty());
+
+    // An older payout revision of the published parent.
+    let fixture = Fixture::new(Duration::from_secs(10)).await;
+    fixture.coordinator.refresh_once().await.unwrap();
+    let worker = fixture.job(1, 0, "original.worker").context.worker.clone();
+    let old_revision = fixture
+        .coordinator
+        .build_job(&worker, "00000000", 1e-12, 0.0)
+        .await
+        .unwrap();
+    fixture.store.revision.store(1, Ordering::SeqCst);
+    fixture.coordinator.refresh_once().await.unwrap();
+    let published = fixture.coordinator.prepared.read().await.clone().unwrap();
+    assert_eq!(published.snapshot.payout_revision, 1);
+    assert_eq!(old_revision.context.prepared.snapshot.payout_revision, 0);
+    fixture.detect(2).await;
+    let mut proof = fixture.proof(&old_revision, 0);
+    proof.block_pass = false;
+    assert_stale_wire(
+        fixture
+            .coordinator
+            .submit(&worker, &old_revision, proof, false.into())
+            .await
+            .unwrap_err(),
+        "stale job",
+    );
+    assert_eq!(
+        rendered_stale_causes(&fixture.coordinator.metrics),
+        expected
+    );
+    assert!(fixture.store.records.lock().unwrap().is_empty());
+}
+
+/// A lease that cannot be proved is another decision and keeps the coarse
+/// reason: when the prior balances changed after the publication, no share is
+/// admitted on its lease, the exact publication's included, under no cause.
+#[tokio::test]
+async fn a_lease_whose_prior_balances_changed_refuses_under_no_cause() {
+    let fixture = Fixture::new(Duration::from_secs(10)).await;
+    fixture.observe(1, true).await;
+    fixture.detect(2).await;
+    fixture
+        .store
+        .snapshot
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .prior_balances
+        .push(qbit_prism::CarryForwardBalance {
+            recipient_id: "changed-recipient".into(),
+            order_key: "changed-recipient".into(),
+            p2mr_program_hex: hash(0xac),
+            balance_sats: 1,
+        });
+    assert_stale_wire(
+        fixture
+            .submit(&fixture.job(1, 0, "original.worker"), false)
+            .await
+            .unwrap_err(),
+        "stale job",
+    );
+    assert_eq!(stale_causes(&fixture.coordinator.metrics), [0., 0., 0., 0.]);
+    assert!(fixture.store.records.lock().unwrap().is_empty());
 }

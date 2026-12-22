@@ -166,6 +166,12 @@ impl IssuanceAuthority {
 }
 
 impl PublishedLease {
+    /// The lease's coherent revision, for work of the exact publication the
+    /// lease was taken for and for no other. The ordinary path and stale
+    /// grace compare the payout revision alone; the lease deliberately does
+    /// not (#979), so work of an earlier publication of the same tip, parent
+    /// and revision gets `None`, and its share is refused `stale-job` under
+    /// the cause `published_lease`.
     pub(super) fn revision_for(&self, prepared: &Prepared) -> Option<i64> {
         self.identity
             .matches(prepared)
