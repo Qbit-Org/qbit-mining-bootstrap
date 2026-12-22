@@ -232,13 +232,21 @@ round trips never return to the delivery path.
 Every `stale-job` rejection keeps its wire reason, numeric code 21 and message.
 `qbit_prism_stale_job_rejections_total{cause}` records which of the six
 decisions below refused the share, once, at that decision. The share observation
-counts the same rejection once as `reason_id="stale-job"`. On a published
-lease, only the refusal of a job that is not the lease's publication has a
-cause, `published_lease`. A lease that cannot be proved before that check
-(its prior balances changed, or the publication was replaced or the lease's
-bound passed while its payout state was read), lease revalidation and
-commit-gate refusals keep that coarse reason without a label in this
-six-cause series; its sum is not a total of all stale responses.
+counts the same rejection once as `reason_id="stale-job"`. While a published
+lease is in force, `published_lease` is the lease's one refusal with a cause:
+the job is not the lease's publication. The other causes keep their own
+decisions around it. `resume_expired` and `fee_floor` are decided before the
+lease is taken and count as they do without one, and a share the lease
+admitted is still subject to the append's payout-revision fence, which counts
+it under `payout_revision` when a settlement moves the revision before the
+append reads it (#675). Three refusals on the lease path keep the coarse
+reason without a label in this six-cause series: a lease that cannot be
+proved, lease revalidation, and commit-gate refusals. A lease cannot be proved
+when its prior balances changed, when the publication was replaced or the
+lease's bound passed while its payout state was read, or when the observed tip
+returned to the published tip during that read and the payout revision has
+moved since the publication. The series' sum is therefore not a total of all
+stale responses.
 `unknown-job` has no cause series. Stale-grace credit is an accepted
 share, counted by `qbit_prism_grace_credited_shares_total`, not a cause.
 
