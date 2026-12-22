@@ -260,13 +260,21 @@ class RustTestShardTests(unittest.TestCase):
         # before anything runs, in the dry run too.
         with self.assertRaisesRegex(ValueError, "no workspace target: app::renamed, other::cases"):
             plan_shards(metadata, 4, weights(), gated | {("app", "renamed"), ("other", "cases")})
-        with shard_environment(metadata, gated="app::renamed::a_case\n", durations=durations_document()) as shard:
-            for arguments in ([], ["--dry-run"]):
-                with self.assertRaises(SystemExit) as stopped:
-                    main(["--shard-index", "0", "--shard-count", "1"] + arguments)
-                self.assertEqual(stopped.exception.code, 2)
-            self.assertEqual(shard.run.call_count, 0)
-            self.assertNotIn("cargo test", shard.output.getvalue())
+        # So is a list that is unsorted, repeats a line or is empty: the list
+        # is read before the first command.
+        for name, text in {
+            "a stale line": "app::renamed::a_case\n",
+            "unsorted": "app::case_01::b\napp::case_00::a\n",
+            "a repeated line": "app::case_00::a\napp::case_00::a\n",
+            "empty": "# nothing listed\n",
+        }.items():
+            with self.subTest(case=name), shard_environment(metadata, gated=text, durations=durations_document()) as shard:
+                for arguments in ([], ["--dry-run"]):
+                    with self.assertRaises(SystemExit) as stopped:
+                        main(["--shard-index", "0", "--shard-count", "1"] + arguments)
+                    self.assertEqual(stopped.exception.code, 2)
+                self.assertEqual(shard.run.call_count, 0)
+                self.assertNotIn("cargo test", shard.output.getvalue())
 
     def test_heavy_targets_spread_across_shards_and_loads_stay_balanced(self):
         # Round-robin over the sorted list put the server lib,
@@ -438,6 +446,7 @@ class RustTestShardTests(unittest.TestCase):
             "a bad date": good | {"measured": good["measured"] | {"first": "yesterday"}},
             "a text default": good | {"default_seconds": "20"},
             "a true default": good | {"default_seconds": True},
+            "a zero default": good | {"default_seconds": 0},
             "a negative weight": good | {"seconds": {"core::test::test": -1}},
             "a null weight": good | {"seconds": {"core::test::test": None}},
             "a bad key": good | {"seconds": {"core::test": 5}},
@@ -514,30 +523,31 @@ class RustTestShardTests(unittest.TestCase):
         scale = key(COMPACT_SCALE)
         document, report = self.refresh({
             "a.log": [
-                "rust-test-shard-run: run=11 shard=0/4 date=2026-12-03",
+                "rust-test-shard-run: run=11 shard=0/2 date=2026-12-03",
                 "cargo test --locked -p core --lib -- --nocapture",
                 "rust-test-shard-duration: passed 10.4 core::lib::lib ordinary",
                 f"rust-test-shard-duration: passed 100.0 {scale} ordinary",
                 "test output between the two",
                 f"rust-test-shard-duration: passed 40.0 {scale} ignored",
                 "rust-test-shard-duration: passed 99.0 core::test::deleted ordinary",
-                "rust-test-shard-duration: passed 5.0 core::bin::bin ordinary",
+                # A test that ends its output without a newline glues the line to it.
+                "test output without an endrust-test-shard-duration: passed 5.0 core::bin::bin ordinary",
                 # An --ignored run of a target that has no such selection is not part of its weight.
                 "rust-test-shard-duration: passed 500.0 core::bin::bin ignored",
             ],
             "b.log": [
-                "rust-test-shard-run: run=12 shard=1/4 date=2026-12-01",
+                "rust-test-shard-run: run=12 shard=0/1 date=2026-12-01",
                 "rust-test-shard-duration: passed 30.0 core::lib::lib ordinary",
                 f"rust-test-shard-duration: passed 120.0 {scale} ordinary",
                 f"rust-test-shard-duration: passed 60.0 {scale} ignored",
                 "rust-test-shard-duration: passed 98.0 core::test::deleted ordinary",
             ],
             "c.log": [
-                "rust-test-shard-run: run=11 shard=1/4 date=2026-12-03",
+                "rust-test-shard-run: run=11 shard=1/2 date=2026-12-03",
                 "rust-test-shard-duration: passed 20.0 core::lib::lib ordinary",
                 f"rust-test-shard-duration: passed 200.0 {scale} ordinary",
                 f"rust-test-shard-duration: passed 70.0 {scale} ignored",
-                " rust-test-shard-duration: passed 1.0 core::example::example ordinary",
+                "rust-test-shard-duration: passed 1.0 core::example::example ordinary.",
                 "rust-test-shard-duration: passed 1.0 core::example::example ordinary trailing",
                 "rust-test-shard-duration: passed fast core::example::example ordinary",
             ],
@@ -549,11 +559,13 @@ class RustTestShardTests(unittest.TestCase):
         self.assertEqual(document["spread"], {scale: {"fastest": 140, "slowest": 270, "samples": 3}})
         self.assertEqual(document["measured"], {"first": "2026-12-01", "last": "2026-12-03", "logs": 3, "runs": ["11", "12"]})
         self.assertIn("do not edit by hand", document["about"])
+        self.assertTrue(report[0].startswith("wrote 3 of 12 workspace targets from 3 logs of 2 runs to "), report[0])
         self.assertEqual(report[1], "dropped 1 targets that no longer exist: core::test::deleted")
+        self.assertTrue(report[2].startswith("9 workspace targets have no weight from these logs"), report[2])
 
     def test_refresh_ignores_the_duration_of_a_failed_command(self):
         scale = key(COMPACT_SCALE)
-        header = "rust-test-shard-run: run={} shard=0/4 date=2026-12-03"
+        header = "rust-test-shard-run: run={} shard=0/1 date=2026-12-03"
         document, report = self.refresh({
             "a.log": [
                 header.format(21),
@@ -578,10 +590,12 @@ class RustTestShardTests(unittest.TestCase):
             ],
         })
         self.assertEqual(document["seconds"], {"core::lib::lib": 50, "core::test::test": 7, scale: 150})
-        self.assertEqual(
-            report[1:],
-            ["1 targets have only failed or incomplete runs in these logs and stay unmeasured: core::bin::bin"],
-        )
+        self.assertEqual(len(report), 2)
+        self.assertTrue(report[1].startswith(
+            "9 workspace targets have no weight from these logs and weigh the default: "
+        ), report[1])
+        self.assertIn(" core::bin::bin (only failed or incomplete runs)", report[1])
+        self.assertNotIn("core::lib::lib", report[1])
 
     def test_refresh_refuses_logs_that_cannot_be_attributed_or_measure_nothing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -590,11 +604,16 @@ class RustTestShardTests(unittest.TestCase):
             log = Path(directory) / "shard.log"
             for lines, message in [
                 (["rust-test-shard-duration: passed 5.0 core::lib::lib ordinary"], "does not say which run"),
-                (["rust-test-shard-run: run=1 shard=0/4 date=2026-12-03"], "no passed duration"),
-                (["rust-test-shard-run: run=1 shard=0/4 date=2026-12-03",
+                (["rust-test-shard-run: run=1 shard=0/1 date=2026-12-03"], "no passed duration"),
+                (["rust-test-shard-run: run=1 shard=0/1 date=2026-12-03",
                   "rust-test-shard-duration: failed 5.0 core::lib::lib ordinary"], "no passed duration"),
-                (["rust-test-shard-run: run=1 shard=0/4 date=2026-12-03",
+                (["rust-test-shard-run: run=1 shard=0/1 date=2026-12-03",
                   "rust-test-shard-duration: passed 5.0 core::test::deleted ordinary"], "no passed duration"),
+                (["rust-test-shard-run: run=1 shard=0/1 date=2026-12-03",
+                  "rust-test-shard-run: run=2 shard=0/1 date=2026-12-03",
+                  "rust-test-shard-duration: passed 5.0 core::lib::lib ordinary"], "one shard at a time"),
+                (["rust-test-shard-run: run=1 shard=4/4 date=2026-12-03",
+                  "rust-test-shard-duration: passed 5.0 core::lib::lib ordinary"], "shard 4 of 4"),
             ]:
                 log.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
                 with self.subTest(lines=lines), self.assertRaisesRegex(ValueError, message):
@@ -603,6 +622,84 @@ class RustTestShardTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "cannot read the shard log"):
                 refresh_durations([Path(directory) / "absent.log"], fixture_metadata(), target)
             self.assertEqual(target.read_text(encoding="utf-8"), "kept")
+
+    def test_refresh_refuses_logs_that_do_not_cover_every_shard_of_a_run(self):
+        # The file is rewritten whole: from the logs of two of four shards the
+        # heavy target of a third would silently weigh the default.
+        def log(run, shard, count, *targets):
+            return [f"rust-test-shard-run: run={run} shard={shard}/{count} date=2026-12-03"] + [
+                f"rust-test-shard-duration: passed 5.0 {target} ordinary" for target in targets
+            ]
+        cases = {
+            "two of four shards": (
+                {"a.log": log(7, 0, 4, "core::lib::lib"), "b.log": log(7, 2, 4, "core::bin::bin")},
+                "do not cover run 7: of its 4 shards, 1 and 3 missing",
+            ),
+            "one run whole, another in part": (
+                {"a.log": log(7, 0, 1, "core::lib::lib"), "b.log": log(8, 1, 2, "core::bin::bin")},
+                "do not cover run 8: of its 2 shards, 0 missing",
+            ),
+            "one shard twice": (
+                {"a.log": log(7, 0, 2, "core::lib::lib"), "b.log": log(7, 0, 2, "core::lib::lib"),
+                 "c.log": log(7, 1, 2, "core::bin::bin")},
+                "are both shard 0 of run 7",
+            ),
+            "logs that disagree on the number of shards": (
+                {"a.log": log(7, 0, 2, "core::lib::lib"), "b.log": log(7, 1, 3, "core::bin::bin")},
+                "disagree on its number of shards",
+            ),
+        }
+        for name, (logs, message) in cases.items():
+            with self.subTest(case=name), shard_environment(fixture_metadata(), durations=durations_document()) as shard:
+                paths = []
+                for file_name, lines in logs.items():
+                    paths.append(shard.directory / file_name)
+                    paths[-1].write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+                kept = shard.durations.read_text(encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, message):
+                    refresh_durations(paths, fixture_metadata(), shard.durations)
+                with self.assertRaises(SystemExit) as stopped:
+                    main(["--refresh-durations"] + [str(path) for path in paths])
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertEqual(shard.durations.read_text(encoding="utf-8"), kept)
+        # Every shard of every run: accepted, in any order.
+        document, report = self.refresh({
+            "a.log": log(7, 1, 2, "core::bin::bin"), "b.log": log(8, 0, 1, "core::lib::lib"),
+            "c.log": log(7, 0, 2, "core::lib::lib"),
+        })
+        self.assertEqual(document["seconds"], {"core::bin::bin": 5, "core::lib::lib": 5})
+        self.assertEqual(document["measured"]["runs"], ["7", "8"])
+
+    def test_refresh_names_every_workspace_target_it_has_no_weight_for(self):
+        # The logs cover the run, and still not every target gets a weight:
+        # one is new since the run, one failed, one line is unreadable.
+        metadata = workspace({"app": {"targets": [
+            ("lib", "app"), ("test", "measured"), ("test", "new_since_the_run"), ("test", "failed"),
+            ("test", "garbled"), ("test", "zero"),
+        ]}})
+        document, report = self.refresh({"a.log": [
+            "rust-test-shard-run: run=9 shard=0/1 date=2026-12-03",
+            "rust-test-shard-duration: passed 300.0 app::test::measured ordinary",
+            "rust-test-shard-duration: passed 0.2 app::test::zero ordinary",
+            "rust-test-shard-duration: failed 4.0 app::test::failed ordinary",
+            "rust-test-shard-duration: passed 4.0 app::test::garbled ordinary and more on the line",
+            "rust-test-shard-duration: passed 8.0 app::lib::app ordinary",
+        ]}, metadata)
+        self.assertEqual(document["seconds"], {"app::lib::app": 8, "app::test::measured": 300, "app::test::zero": 0})
+        self.assertEqual(report, [
+            report[0],
+            "3 workspace targets have no weight from these logs and weigh the default: app::test::failed (only failed"
+            " or incomplete runs) app::test::garbled (no duration line) app::test::new_since_the_run (no duration line)",
+        ])
+        self.assertTrue(report[0].startswith("wrote 3 of 6 workspace targets from 1 logs of 1 runs to "), report[0])
+        self.assertTrue(report[0].endswith("; default 8 s"), report[0])
+        # A default is never zero: nothing would weigh anything.
+        document, report = self.refresh({"a.log": [
+            "rust-test-shard-run: run=9 shard=0/1 date=2026-12-03",
+            "rust-test-shard-duration: passed 0.2 app::test::zero ordinary",
+            "rust-test-shard-duration: passed 0.4 app::lib::app ordinary",
+        ]}, metadata)
+        self.assertEqual((document["seconds"], document["default_seconds"]), ({"app::lib::app": 0, "app::test::zero": 0}, 1))
 
     def test_a_shard_log_is_what_the_refresh_reads(self):
         metadata = fixture_metadata()

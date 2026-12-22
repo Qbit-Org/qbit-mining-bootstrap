@@ -5,8 +5,10 @@ Keep each test binary intact so its fixtures and process-wide locks retain
 Cargo's normal semantics. Discover targets from Cargo so new suites join CI.
 Every workspace target runs, in exactly one shard: a gated test can be written
 in any of them, and scripts/check_gate_manifest.py proves from what the shards
-executed that none was skipped. A line of test/prism-gated-tests.txt that
-names a binary no target builds is refused before anything runs.
+executed that none was skipped. Documentation tests are not run: each
+command names one library, binary, test, bench or example. The gated list is
+read before anything runs, so a list that is missing, unsorted or repeats a
+line, or a line that names a binary no target builds, stops the shard.
 
 Balance. Targets go longest first to the lightest shard. The weights are the
 measured seconds in test/prism-rust-shard-durations.json, which also names the
@@ -23,7 +25,8 @@ the first of them, so a weight can hold a build that another target pays
 after the next refresh.
 
 Failures. Every command of the shard runs. The failures are printed together
-at the end and the exit status is that of the first failing command.
+at the end and the exit status is that of the first failing command, or 1
+when a signal killed that command.
 """
 
 from __future__ import annotations
@@ -82,6 +85,9 @@ DURATION_LINE = re.compile(
     + r" (passed|failed) (\d+(?:\.\d+)?) ([A-Za-z0-9_-]+)::(" + "|".join(KINDS) + r")::([A-Za-z0-9_.-]+)"
     r" (ordinary|ignored)"
 )
+# A test may end its output without a newline, which glues the duration line
+# to it: the refresh takes the record from the end of a line.
+DURATION_AT_END = re.compile(DURATION_LINE.pattern + "$")
 TARGET_KEY = re.compile(r"([A-Za-z0-9_-]+)::(" + "|".join(KINDS) + r")::([A-Za-z0-9_.-]+)")
 
 
@@ -154,6 +160,9 @@ def load_durations(path: Path) -> Durations:
             if name not in data:
                 raise ValueError(f"has no {name!r}")
         default = _seconds(data["default_seconds"], "default_seconds")
+        if default <= 0:
+            # With no weight at all every target would go to the first shard.
+            raise ValueError("default_seconds must be more than zero")
         measured = data["measured"]
         if not isinstance(measured, dict):
             raise ValueError("'measured' must be an object")
@@ -349,9 +358,17 @@ def refresh_durations(logs: list[Path], metadata: dict, path: Path) -> list[str]
     A target whose slowest sample is a minute or more over its fastest is
     also listed under "spread", so the file says where a median hides two
     behaviours.
+
+    The logs must be one per shard and cover every shard of each run they
+    come from: the file is rewritten whole, so a refresh from part of a run
+    would leave the targets of the other shards at the default weight.
+    Nothing is written when they do not. Every workspace target that still
+    gets no weight (new since the runs, failed in them, or without a readable
+    duration line) is named in the report.
     """
     samples: dict[Target, list[float]] = {}
-    runs: set[str] = set()
+    covered: dict[str, dict[int, Path]] = {}
+    shard_counts: dict[str, set[int]] = {}
     dates: set[str] = set()
     rejected: set[Target] = set()
     for log in logs:
@@ -362,11 +379,18 @@ def refresh_durations(logs: list[Path], metadata: dict, path: Path) -> list[str]
         headers = [matched for matched in map(RUN_LINE.fullmatch, lines) if matched]
         if not headers:
             raise ValueError(f"{log} has no '{RUN_PREFIX}' line, so it does not say which run it measured")
-        for header in headers:
-            runs.add(header[1])
-            dates.add(header[4])
+        if len(headers) > 1:
+            raise ValueError(f"{log} has {len(headers)} '{RUN_PREFIX}' lines; give the log of one shard at a time")
+        run, index, count = headers[0][1], int(headers[0][2]), int(headers[0][3])
+        if index >= count:
+            raise ValueError(f"{log} says it is shard {index} of {count}")
+        if index in covered.setdefault(run, {}):
+            raise ValueError(f"{covered[run][index]} and {log} are both shard {index} of run {run}")
+        covered[run][index] = log
+        shard_counts.setdefault(run, set()).add(count)
+        dates.add(headers[0][4])
         seen: dict[Target, dict[str, list[tuple[str, float]]]] = {}
-        for matched in filter(None, map(DURATION_LINE.fullmatch, lines)):
+        for matched in filter(None, map(DURATION_AT_END.search, lines)):
             target = (matched[3], matched[4], matched[5])
             seen.setdefault(target, {}).setdefault(matched[6], []).append((matched[1], float(matched[2])))
         for target, by_run in seen.items():
@@ -376,6 +400,17 @@ def refresh_durations(logs: list[Path], metadata: dict, path: Path) -> list[str]
                 samples.setdefault(target, []).append(sum(result[0][1] for result in results))
             else:
                 rejected.add(target)
+    for run in sorted(covered):
+        if len(shard_counts[run]) > 1:
+            raise ValueError(f"the logs of run {run} disagree on its number of shards")
+        count = next(iter(shard_counts[run]))
+        absent = sorted(set(range(count)) - set(covered[run]))
+        if absent:
+            raise ValueError(
+                f"the logs do not cover run {run}: of its {count} shards, {' and '.join(map(str, absent))}"
+                " missing; a refresh from part of a run would leave their targets without a weight"
+            )
+    runs = set(covered)
     existing = set(workspace_targets(metadata))
     seconds = {
         key(target): round(statistics.median(values))
@@ -392,7 +427,8 @@ def refresh_durations(logs: list[Path], metadata: dict, path: Path) -> list[str]
             " `python3 scripts/run_rust_test_shard.py --refresh-durations <shard logs>`;"
             " do not edit by hand."
         ),
-        "default_seconds": round(statistics.median(seconds.values())),
+        # At least one second: a default of zero would weigh nothing.
+        "default_seconds": max(1, round(statistics.median(seconds.values()))),
         "measured": {
             "first": min(dates),
             "last": max(dates),
@@ -408,17 +444,21 @@ def refresh_durations(logs: list[Path], metadata: dict, path: Path) -> list[str]
     }
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     gone = sorted(key(target) for target in samples if target not in existing)
-    unmeasured = sorted(key(target) for target in rejected if target in existing and key(target) not in seconds)
+    unweighed = sorted(key(target) for target in existing if key(target) not in seconds)
     report = [
-        f"wrote {len(seconds)} targets from {len(logs)} logs of {len(runs)} runs to {shown(path)};"
-        f" default {data['default_seconds']} s",
+        f"wrote {len(seconds)} of {len(existing)} workspace targets from {len(logs)} logs of {len(runs)} runs"
+        f" to {shown(path)}; default {data['default_seconds']} s",
     ]
     if gone:
         report.append(f"dropped {len(gone)} targets that no longer exist: " + " ".join(gone))
-    if unmeasured:
+    if unweighed:
         report.append(
-            f"{len(unmeasured)} targets have only failed or incomplete runs in these logs and stay unmeasured: "
-            + " ".join(unmeasured)
+            f"{len(unweighed)} workspace targets have no weight from these logs and weigh the default: "
+            + " ".join(
+                name + (" (only failed or incomplete runs)" if TARGET_KEY.fullmatch(name).groups() in rejected
+                        else " (no duration line)")
+                for name in unweighed
+            )
         )
     return report
 

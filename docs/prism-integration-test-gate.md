@@ -139,8 +139,13 @@ The job has four shards, each with its own PostgreSQL service and qbitd.
 [scripts/run_rust_test_shard.py](../scripts/run_rust_test_shard.py) discovers
 all workspace targets from Cargo metadata and runs each of them in exactly one
 shard, so a new gated test that is not yet in the list still executes here
-and fails the proof, wherever it is written. A line of the list that names a
-binary no target builds is refused before anything runs. The targets are
+and fails the proof, in whichever library, binary, integration test, bench or
+example of the workspace it is written. Documentation tests are not among
+these commands, here or in the list, so a gated doctest would run nowhere.
+The script reads the list before it runs anything: a list that is missing,
+unsorted or holds a line twice, or a line that names a binary no target
+builds, stops every shard at once, where an unsorted or repeated line used
+to fail only the proof job. The targets are
 assigned longest first, each to
 the shard with the least estimated time so far. The estimates are the measured
 seconds in
