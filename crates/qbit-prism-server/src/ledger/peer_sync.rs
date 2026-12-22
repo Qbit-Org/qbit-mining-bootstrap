@@ -686,6 +686,33 @@ pub mod peer {
         )
     }
 
+    /// [`attached_share_ranges`]'s statement: the bounds of the share
+    /// ledger's partitions as `pg_inherits` shows them attached, read from
+    /// the catalog as [`ORIGIN_INDEX_VALID`] is, which the peer's sync role
+    /// needs no grant for. A partition whose detach is pending is left out:
+    /// the parent hides its rows already. So is one whose bound is no range
+    /// of two values.
+    pub const ATTACHED_SHARE_RANGES: &str =
+        "SELECT NULLIF(m[1],'MINVALUE')::bigint,NULLIF(m[2],'MAXVALUE')::bigint \
+         FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid \
+         CROSS JOIN LATERAL regexp_match(pg_get_expr(c.relpartbound,c.oid),\
+            '^FOR VALUES FROM \\(''?(-?[0-9]+|MINVALUE)''?\\) TO \\(''?(-?[0-9]+|MAXVALUE)''?\\)$') AS m \
+         WHERE i.inhparent=to_regclass('qbit_share_ledger') AND NOT i.inhdetachpending AND m IS NOT NULL \
+         ORDER BY 1 NULLS FIRST";
+
+    /// The `share_seq` ranges the peer's share ledger has a partition
+    /// attached for: `(lower, upper)`, the lower bound included and the
+    /// upper one not, `None` for an open end. The peer archives and detaches
+    /// its partitions one at a time, each on its own conditions, so a range
+    /// it has detached can lie above rows it still holds.
+    pub async fn attached_share_ranges(
+        connection: &mut PgConnection,
+    ) -> Result<Vec<(Option<i64>, Option<i64>)>> {
+        Ok(sqlx::query_as(ATTACHED_SHARE_RANGES)
+            .fetch_all(&mut *connection)
+            .await?)
+    }
+
     /// [`shares_held`]'s statement: `$1` origin, `$2` the positions. The
     /// positions are looked up first, alone, through the primary key, and
     /// the origin is a filter on the rows found: with the origin beside

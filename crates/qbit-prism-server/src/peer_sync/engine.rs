@@ -953,7 +953,8 @@ impl PeerSync {
             // batch short of its limit is the last.
             let last = (batch.row_count as i64) < self.batch_rows;
             // The own shares held here in this batch's range that the peer
-            // has scanned past and does not hold. Four bounds, each needed:
+            // has scanned past and does not hold. Four bounds here, each
+            // needed, and a fifth where they are recorded:
             // accepted (a rejected share the peer refused is in no window and
             // leaves no mark); above a row the peer holds (below its lowest,
             // its retention may have dropped what this node still keeps, or
@@ -1001,6 +1002,30 @@ impl PeerSync {
                     };
                     let full = lacked.len() as i64 == LACKED_SHARES_PER_READ;
                     above = if full { *highest } else { through };
+                    // A fifth bound, read after the batch and never kept for
+                    // the next: in a range the peer still has a partition
+                    // attached for. It archives and detaches its partitions
+                    // one at a time, each on its own conditions, so the rows
+                    // it holds below say nothing of a range above them; and
+                    // one detached before the batch was read is detached
+                    // now, so a share the batch lacks for that reason is
+                    // never taken for one the peer will not read.
+                    let attached = bounded(peer::attached_share_ranges(connection)).await?;
+                    // None read is no answer: with it every share here would
+                    // pass for one the peer has archived.
+                    ensure!(
+                        !attached.is_empty(),
+                        "the peer's share ledger shows no attached partition whose bounds can be \
+                         read, so own-log recovery cannot tell which of this node's shares the \
+                         peer keeps"
+                    );
+                    let lacked: Vec<(i64, String)> = lacked
+                        .into_iter()
+                        .filter(|(share_seq, _)| in_ranges(&attached, *share_seq))
+                        .collect();
+                    if lacked.is_empty() {
+                        continue;
+                    }
                     self.own_rows_unread().await?;
                     applied.merge(
                         self.ledger
@@ -1578,6 +1603,14 @@ fn start_position(held: Option<i64>, floor: Option<i64>) -> i64 {
         (Some(position), None) | (None, Some(position)) => position,
         (None, None) => 0,
     }
+}
+
+/// Whether `share_seq` lies in one of `ranges`: each a lower bound, which
+/// is in it, and an upper one, which is not, `None` for an open end.
+fn in_ranges(ranges: &[(Option<i64>, Option<i64>)], share_seq: i64) -> bool {
+    ranges.iter().any(|(lower, upper)| {
+        lower.is_none_or(|lower| lower <= share_seq) && upper.is_none_or(|upper| share_seq < upper)
+    })
 }
 
 /// The `share_seq` of each of a batch's rows, in their order, the lowest
