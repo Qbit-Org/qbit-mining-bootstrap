@@ -5892,23 +5892,24 @@ either node. With synchronized clocks a restored node does not issue an epoch
 again. Where it does, because a lost epoch ran ahead of this node's clock,
 recovery stops on it as on any own row that differs.
 
-If recovery finds an own row missing here, it forgets the verification and
-logs once `ALERT: own rows the peer holds are missing here although this
-database showed the evidence of its last own-log verification (a restore that
-kept the timeline): the verification is forgotten, and this node does not
-serve until it has recovered them from the peer`. That line says rows were
-missing, not that a key was issued again: recovery goes on, nothing stops for
-it, and no conflict is recorded.
+If recovery finds an own row missing here, it forgets the verification and,
+if the database still held one, logs once `ALERT: own rows the peer holds are
+missing here although this database showed the evidence of its last own-log
+verification (a restore that kept the timeline): the verification is
+forgotten, and this node does not serve until it has recovered them from the
+peer`. That line says rows were missing, not that a key was issued again:
+recovery does not stop on it and no conflict is recorded, and that frontend
+serves only once recovery completes.
 
 If nothing it reads back is held here with other content, recovery
 completes, raises the sequences and sets the latch, and the node serves. The
 rows under the reused keys stay different on the two nodes, and no conflict
 is recorded (#972, #1004).
 
-What can be recorded is a landed block the restore lost. Recovery reads such
-a block back whole, and its payout and carry-forward rows carry
-`payout_entry_seq` and `carry_forward_seq`: primary keys, drawn from two more
-of the node's sequences, which the restored node issues again. If the node
+The other case that can be recorded is a landed block the restore lost.
+Recovery reads such a block back whole, and its payout and carry-forward rows
+carry `payout_entry_seq` and `carry_forward_seq`: primary keys, drawn from two
+more of the node's sequences, which the restored node issues again. If the node
 has landed another block since the restore, that block's rows may hold the
 same keys. The insert of the lost block then fails on the duplicate key, the
 block is recorded in `qbit_prism_peer_sync_conflicts`, and recovery stops with
@@ -6084,10 +6085,13 @@ run. Start when no long transaction is open on either database. Then:
    halt lasts from the moment the first database has the new column until the
    second has it.
 2. On every frontend of both nodes, check that no
-   `qbit_prism_peer_sync_refused` reason is 1, that
-   `qbit_prism_peer_sync_failures_total` does not rise, and that
+   `qbit_prism_peer_sync_refused` reason is 1 and that
+   `qbit_prism_peer_sync_failures_total` does not rise. Across the frontends
+   of each node, check that the sum of
    `qbit_prism_peer_sync_rows_total{table="qbit_share_ledger"}` rises again
-   while the peer's miners submit shares.
+   while the peer's miners submit shares: a node's frontends pull into one
+   database from one cursor, and each counts only the rows it inserted
+   itself, so one frontend's counter can stay flat while another's rises.
 3. Replace the binaries node by node, as the release's notes describe.
 
 If the second `migrate` fails, the halt goes on until it succeeds, with the
@@ -6225,8 +6229,8 @@ Its limits:
   After one that keeps the timeline, a filesystem or volume snapshot, it
   serves at once on the restored ledger without own-log recovery, and issues
   keys the peer already holds. Nothing repairs that later, and a restart can
-  detect it only where the restore lost a landed block and the node has
-  landed another since, or reused a journal epoch.
+  detect it only where the node reused a journal epoch, or the restore lost a
+  landed block and the node has landed another since.
   Before a restored node's first start, migrate the database that is behind,
   and after a restore that keeps the timeline clear the restored node's
   verification first
