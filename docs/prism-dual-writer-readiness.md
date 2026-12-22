@@ -121,19 +121,30 @@ current:
 - `qbit_prism_peer_sync_lag_seconds{stream}` (and `lag_seconds` under
   `peer_sync.per_table` in `/healthz`) is the time since the stream was last
   fully caught up with the peer, or since the frontend started before it
-  first was. It is 0 only when the latest pass reached the peer, read it
-  without an error and found nothing of that stream left to pull. It keeps
-  growing, pass after pass, while the peer is unreachable on both paths,
-  while passes fail, while the sync refuses the peer, and while the stream is
-  behind or its rows fail to apply, whatever the stream's last `lag_rows`
-  was.
+  first was. It is 0 only when the latest pass reached the peer, read that
+  stream on it without an error and found nothing of it left to pull. It
+  keeps growing, pass after pass, while the peer is unreachable on both
+  paths, while passes fail, while the sync refuses the peer, and while the
+  stream is behind or its rows fail to apply, whatever the stream's last
+  `lag_rows` was. Landed blocks and prepared jobs (`stream="blocks"`,
+  `"prepared"`) are read only up to a mark taken at the peer's sync barrier,
+  so they have one more case: a pass that finds the barrier held by a peer
+  writer and has no earlier mark on its connection, which is the first pass
+  after a start, a reconnect or a change of path, reads neither stream.
+  Their lag then keeps growing from when they were last caught up and is not
+  reset, beside `peer_reachable` 1 and a shares lag that may be 0, until a
+  pass takes the barrier. A pass that finds the barrier held and has an
+  earlier mark reads both streams up to that mark. A pass that takes the
+  barrier on a peer that has written no row of either stream yet has nothing
+  to pull, and reads 0.
 - `qbit_prism_peer_sync_lag_rows{stream}` (and `lag_rows`) is what the last
   pass that read the stream saw on the peer and this node did not hold yet.
-  While `qbit_prism_peer_sync_peer_reachable` is 0, and while
-  `qbit_prism_peer_sync_refused` is 1 for a reason, it is that last reading,
-  not the peer's rows now: a stream that was caught up when the peer went
-  away shows 0 rows for the whole outage, and its `lag_seconds` beside it
-  shows how old that reading is.
+  While `qbit_prism_peer_sync_peer_reachable` is 0, while
+  `qbit_prism_peer_sync_refused` is 1 for a reason, and for landed blocks and
+  prepared jobs on a pass that could not read them behind a held sync
+  barrier, it is that last reading, not the peer's rows now: a stream that
+  was caught up when the peer went away shows 0 rows for the whole outage,
+  and its `lag_seconds` beside it shows how old that reading is.
 - `qbit_prism_peer_sync_peer_reachable` is 1 when the latest pass reached
   the peer and read it without an error. It is 0 when neither path answered,
   when the pass failed on the peer, and when the pass stopped at this
@@ -338,7 +349,10 @@ non-owner serving miners" reads `qbit_prism_dual_writer_carry_owner == 0` with
 - Gated, `tests/dual_writer_sync.rs`: a stream caught up when the peer went
   away reports a lag that grows through the outage, beside `lag_rows` 0 and
   `peer_reachable` 0, and 0 again once the peer answers; a stream read caught
-  up reports exactly 0, pass after pass; the lag grows through a refusal too.
+  up reports exactly 0, pass after pass; the lag grows through a refusal too;
+  after an outage, with a peer writer holding the sync barrier, the lag of
+  landed blocks and prepared jobs keeps growing unreset while shares read 0,
+  and returns to 0 once the barrier is free and both are pulled.
 - Gated, `tests/dual_writer_peer_in_recovery.rs`: a fallback URL that names a
   hot standby of the peer's server is refused on every pass with no row
   pulled and no cursor moved; the peer's primary is accepted, and so is the
