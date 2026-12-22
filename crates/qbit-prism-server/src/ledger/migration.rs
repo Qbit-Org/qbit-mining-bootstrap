@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub(super) mod block_solvers;
+mod older_binaries;
 mod online;
 mod partition;
 mod share_hashes;
@@ -27,7 +28,9 @@ pub(super) use table_locks::migrate_schema_committed;
 /// The schema migrations every native start requires, each checked on its
 /// own. Add every new migration file here and to the `required_versions`
 /// of `scripts/prism-recovery-evidence.sql`, whose export refuses the
-/// databases startup refuses. `Ledger::connect` refuses a
+/// databases startup refuses, and declare in `older_binaries.rs` whether a
+/// binary without it may run on a database that has it. `Ledger::connect`
+/// refuses a
 /// database missing any of them even without `initialize`, so a newer binary
 /// never reaches the claim path on a database it has not migrated, and a
 /// later number never hides an earlier gap: 007 landed after 008, 009 and 010. A migration this
@@ -148,6 +151,28 @@ const NATIVE_CAPABILITIES: &[(&str, i32)] = &[
 /// its entry in `NATIVE_CAPABILITIES`, and declare it only in a release
 /// whose rollback target has that entry.
 pub(super) const PERSONALISED_CAPABILITY: (&str, i32) = ("dual_writer_personalised", 1);
+
+/// The capabilities of `NATIVE_CAPABILITIES` that no migration after 006
+/// declares, each with the place that declares it. A migration that
+/// declares one says so in `older_binaries.rs`, as `Fenced`; the two lists
+/// together are compared for equality with `NATIVE_CAPABILITIES` there, so a
+/// new capability names its declaring migration in that table or its
+/// declaring site here. Nothing reads this at runtime.
+#[cfg_attr(not(test), allow(dead_code))]
+const DECLARED_ELSEWHERE: &[(&str, &str)] = &[
+    (
+        "candidate_storage_version",
+        "migrations/006_source_schema.sql, below the range of `older_binaries.rs`",
+    ),
+    (
+        share_hashes::PENDING_CAPABILITY,
+        "share_hashes.rs, `declare_pending`: the transaction that creates migration 2's cursor",
+    ),
+    (
+        PERSONALISED_CAPABILITY.0,
+        "nothing yet: a later release's `node-identity` commands",
+    ),
+];
 
 /// How many blocking outbox rows a drain refusal names.
 const BLOCKING_ROWS_NAMED: usize = 16;
