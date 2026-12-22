@@ -489,6 +489,8 @@ RESULT_LINE = re.compile(
     r" finished in \d+(?:\.\d+)?s"
 )
 RERUN_LINE = re.compile(r"error: test failed, to rerun pass `[^`]*`")
+# Cargo's line before it starts a test binary: `Running tests/x.rs (target/debug/deps/x-<hash>)`.
+RAN_LINE = re.compile(r"^\s+Running (?:unittests )?\S+ \((.+)\)$", flags=re.MULTILINE)
 
 
 def _lines(output: str) -> list[str]:
@@ -539,6 +541,14 @@ def failed_tests(output: str) -> list[str] | None:
     if running is None or int(running[1]) != passed + failed + ignored + measured:
         return None
     return names
+
+
+def ran_binary(output: str) -> str | None:
+    """The test binary cargo says it started for a command, as cargo spells
+    its path; None when cargo started none (a build that was refused, an
+    example, which has no tests)."""
+    matched = RAN_LINE.search(output)
+    return matched[1] if matched else None
 
 
 def retry_passed(outcome: Outcome) -> bool:
@@ -634,15 +644,17 @@ class Failure:
 
 def run_shard(
     plan: Plan, index: int, summary: str | None, environment: dict[str, str],
-    refused: Path | None = None, deadline: float | None = None,
+    refused: Path | None = None, deadline: float | None = None, binaries: dict | None = None,
 ) -> int:
     """Run every command of the shard, then each failed test once more, alone;
     return the shard's exit status.
 
-    `refused` is the file a --prebuilt shard's compiler wrapper writes to: the
-    shard stops at the command that made cargo ask for a compile. `deadline`
-    is the time.monotonic() by which the shard must have ended: no retry
-    starts with less than its margin left, and none runs past it.
+    `refused` is the file a --prebuilt shard's compiler wrapper writes to, and
+    `binaries` the record's binary for each command: the shard stops at the
+    command that made cargo ask for a compile, and at one for which cargo
+    started another binary than the recorded one. `deadline` is the
+    time.monotonic() by which the shard must have ended: no retry starts with
+    less than its margin left, and none runs past it.
     """
     commands = target_commands(plan.shards[index])
 
@@ -656,7 +668,8 @@ def run_shard(
 
     note("| Command | Seconds | Result |\n| --- | ---: | --- |\n")
     failures: list[Failure] = []
-    stopped: list[str] = []
+    # Why a --prebuilt shard stopped before its last command, when it did.
+    stopped: str | None = None
     ran = 0
     started_shard = time.monotonic()
     for target, run, command in commands:
@@ -671,10 +684,29 @@ def run_shard(
         # early, so the refresh never takes them as a weight.
         print(f"{DURATION_PREFIX} {result} {outcome.seconds:.1f} {key(target)} {run}", flush=True)
         note(f"| `{shlex.join(command)}` | {outcome.seconds:.0f} | {result} |\n")
-        if refused is not None:
-            stopped = refused_crates(refused)
-            if stopped:
-                break
+        compiles = refused_crates(refused) if refused is not None else []
+        expected = (binaries or {}).get(f"{key(target)} {run}")
+        started = ran_binary(outcome.output)
+        if compiles:
+            stopped = (
+                f"cargo asked to compile {', '.join(compiles)}, and a shard that runs prebuilt test binaries"
+                f" compiles nothing; {len(commands) - ran} of {len(commands)} commands were not run. The binaries"
+                " --build left are not fresh for this checkout, or a test built something --build does not"
+                " (TEST_TIME_BUILDS)"
+            )
+        elif expected is not None and started is not None and (
+                os.path.realpath(ROOT / started) != os.path.realpath(ROOT / expected)):
+            # Cargo found a binary to run without building, and not the one
+            # --build recorded: it is looking somewhere else (a build target
+            # named in its configuration). Whatever that binary did is not
+            # this shard's result.
+            stopped = (
+                f"cargo started {started} for this command, and the record names {expected}: the shard is not"
+                f" running the binaries --build recorded; {len(commands) - ran} of {len(commands)} commands were"
+                " not run"
+            )
+        if stopped:
+            break
     # Not run is its own result: neither passed nor failed.
     for _, _, command in commands[ran:]:
         note(f"| `{shlex.join(command)}` | | not run |\n")
@@ -753,12 +785,7 @@ def run_shard(
     ]
     closing.extend(f"failed with status {failure.status}: {shlex.join(failure.command)}" for failure in failures)
     if stopped:
-        closing.append(
-            f"stopped after {shlex.join(commands[ran - 1][2])}: cargo asked to compile {', '.join(stopped)}, and a"
-            f" shard that runs prebuilt test binaries compiles nothing; {len(commands) - ran} of {len(commands)}"
-            " commands were not run. The binaries --build left are not fresh for this checkout, or a test built"
-            " something --build does not (TEST_TIME_BUILDS)"
-        )
+        closing.append(f"stopped after {shlex.join(commands[ran - 1][2])}: {stopped}")
     closing.extend(flaky + standing)
     failed = bool(standing or stopped)
     if failures and not failed:
@@ -935,14 +962,33 @@ def build_directories(commands: list[list[str]]) -> list[str]:
     })
 
 
-def require_default_target(metadata: dict) -> None:
-    """Refuse a cargo whose target directory is not this checkout's target/.
+def in_target(built: str, metadata: dict) -> str:
+    """A path cargo reports under its target directory, as target/... of the
+    checkout: relative to cargo's own spelling of that directory, which may
+    reach it through a link that ROOT's spelling does not go through."""
+    return "target/" + os.path.relpath(built, metadata.get("target_directory") or ROOT / "target")
 
-    --build and --prebuilt keep the record there, and look there for what
-    earlier builds left, what changed since and what gets a new time. With
-    CARGO_TARGET_DIR or build.target-dir set, cargo builds elsewhere and
-    those looks would miss it.
+
+def require_default_target(metadata: dict, environment: dict[str, str]) -> None:
+    """Refuse a cargo that does not build in target/<profile> of this checkout.
+
+    --build and --prebuilt keep the record in target/, and look in its
+    profile directories for what earlier builds left, what changed since and
+    what gets a new time. With CARGO_TARGET_DIR or build.target-dir set,
+    cargo builds elsewhere and those looks would miss it; cargo's metadata
+    says where. With a build target named, cargo builds one directory
+    deeper, in target/<target>/<profile>. CARGO_BUILD_TARGET is refused here.
+    One named in cargo's configuration files is not read here: --build finds
+    it at its first build, whose binaries are not where it builds, and a
+    --prebuilt shard at its first command, for which cargo starts another
+    binary than the recorded one or asks to compile.
     """
+    named = environment.get("CARGO_BUILD_TARGET", "").strip()
+    if named:
+        raise ValueError(
+            f"CARGO_BUILD_TARGET is {named}: cargo then builds in target/{named}/<profile>, and --build and"
+            " --prebuilt work with a build for the host in target/<profile> only; unset it"
+        )
     target = metadata.get("target_directory")
     # The same place by either name: cargo and this script may spell a path through a link differently.
     if target is not None and os.path.realpath(target) != os.path.realpath(ROOT / "target"):
@@ -1029,7 +1075,22 @@ def build_prebuilt(
         if command[-len(BUILD_ONLY):] == BUILD_ONLY:
             messages = finished.stdout.decode("utf-8", errors="replace") if isinstance(finished.stdout, bytes) else ""
             package = command[command.index("-p") + 1]
-            built_by[tuple(command[:-len(BUILD_ONLY)])] = built_binaries(messages, package_ids[package])
+            reported = {
+                name: in_target(built, metadata) for name, built in built_binaries(messages, package_ids[package]).items()
+            }
+            astray = sorted(
+                relative for relative in reported.values() if profile_directory(relative) not in build_directories(builds)
+            )
+            if astray:
+                # A build for a target named in cargo's configuration
+                # (build.target) goes to target/<target>/<profile>, where
+                # nothing here looks. Said at the first build, not the last.
+                raise ValueError(
+                    f"cargo built {astray[0]}, which is not in {' or '.join(build_directories(builds))}: --build works"
+                    " with a build for the host in cargo's own target directory only; take build.target out of"
+                    " cargo's configuration. Nothing was recorded"
+                )
+            built_by[tuple(command[:-len(BUILD_ONLY)])] = reported
 
     # The builds took minutes. A record made now names the tree read before
     # them: if the checkout is another commit's by now, or has uncommitted
@@ -1059,16 +1120,7 @@ def build_prebuilt(
                 missing.append(f"{key(target)} {run}")
             record[f"{key(target)} {run}"] = None
             continue
-        relative = os.path.relpath(built, ROOT)
-        if profile_directory(relative) not in build_directories(builds):
-            # A build for a named target (CARGO_BUILD_TARGET, build.target)
-            # goes to target/<target>/<profile>, where nothing here looks.
-            raise ValueError(
-                f"cargo built {built}, which is not in {' or '.join(build_directories(builds))} of this checkout:"
-                " --build works with cargo's own target directory and a build for the host only; unset"
-                " CARGO_BUILD_TARGET and build.target. Nothing was recorded"
-            )
-        record[f"{key(target)} {run}"] = relative
+        record[f"{key(target)} {run}"] = built
     if missing:
         print(f"{SHARD_PREFIX} cargo reported no test binary for: {', '.join(missing)}; nothing was recorded", flush=True)
         return 1
@@ -1425,7 +1477,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(line)
             return 0
         if args.build or args.prebuilt:
-            require_default_target(metadata)
+            require_default_target(metadata, dict(os.environ))
         if args.build:
             # The plan first: a bad count, list or weights file stops the build before it starts.
             plan = None if args.shard_count is None else plan_shards(
@@ -1498,7 +1550,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"{PREBUILT_NOTICE} {shown(PREBUILT_PATH)}, built from tree {identity['tree']}; {stamped}, and nothing"
                 " is compiled in this shard", flush=True,
             )
-            return run_shard(plan, args.shard_index, summary, environment, refused, deadline)
+            return run_shard(plan, args.shard_index, summary, environment, refused, deadline, record["binaries"])
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
     except ValueError as error:

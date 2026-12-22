@@ -128,9 +128,14 @@ def ended(status: int = 0, output: str = "", effect=None) -> types.SimpleNamespa
     return types.SimpleNamespace(returncode=status, output=output, effect=effect)
 
 
-def libtest_failure(*failed: str, passed: int = 3, ignored: int = 0, before: str = "") -> str:
+# The binary the fixture's build leaves for its `new_contract` test: what cargo says it started for that command.
+CONTRACT_BINARY = "target/debug/deps/new_contract-test0123456789abcdef"
+
+
+def libtest_failure(*failed: str, passed: int = 3, ignored: int = 0, before: str = "",
+                    binary: str = CONTRACT_BINARY) -> str:
     """What `cargo test -- --nocapture` prints when its binary ran to its end and these tests failed."""
-    lines = [f"     Running tests/it.rs (target/debug/deps/it-0123456789abcdef)", "",
+    lines = [f"     Running tests/new_contract.rs ({binary})", "",
              f"running {passed + len(failed) + ignored} tests"]
     lines += [f"test passes_{number} ... ok" for number in range(passed)]
     lines += [f"test {name} ... FAILED" for name in failed]
@@ -1827,23 +1832,102 @@ class PrebuiltTests(unittest.TestCase):
                 self.assertTrue(runner.PREBUILT_PATH.exists())
                 with self.assertRaisesRegex(ValueError, "cargo's target directory is .*: --build and --prebuilt work in"
                                                         " cargo's own target directory only"):
-                    runner.require_default_target(metadata)
+                    runner.require_default_target(metadata, {})
                 # A shard that builds for itself, and the refresh, are not held to it.
                 self.assertEqual(main(["--shard-index", "0", "--shard-count", "1"]), 0)
-        # CARGO_BUILD_TARGET or build.target: the target directory is the
-        # same and the binaries go one directory deeper, target/<target>/debug,
-        # which cargo says only by where it built. No record.
+        # A build target named: the target directory is the same and the
+        # binaries go one directory deeper, target/<target>/debug.
+        # CARGO_BUILD_TARGET says so before anything starts: both modes
+        # refuse it, and the record of an earlier build stays.
+        triple = "x86_64-unknown-linux-gnu"
+        with shard_environment(fixture_metadata(), durations=durations_document()) as shard:
+            shard.tool.side_effect = lambda command, **options: mock.Mock(
+                returncode=0, stdout=cargo_messages(fixture_metadata(), shard.root, command))
+            self.assertEqual(main(["--build"]), 0)
+            asked = shard.tool.call_count
+            with mock.patch.dict("os.environ", {"CARGO_BUILD_TARGET": triple}):
+                for mode in (["--build"], arguments, arguments + ["--unpacked"], arguments + ["--dry-run"]):
+                    with self.assertRaises(SystemExit) as stopped:
+                        main(mode)
+                    self.assertEqual((stopped.exception.code, shard.tool.call_count, shard.run.call_count), (2, asked, 0))
+                self.assertTrue(runner.PREBUILT_PATH.exists())
+                with self.assertRaisesRegex(ValueError, f"CARGO_BUILD_TARGET is {triple}: cargo then builds in"
+                                                        f" target/{triple}/<profile>"):
+                    runner.require_default_target(fixture_metadata(), dict(os.environ))
+                # A shard that builds for itself is not held to it.
+                self.assertEqual(main(["--shard-index", "0", "--shard-count", "1"]), 0)
+            # Set and empty is not set.
+            with mock.patch.dict("os.environ", {"CARGO_BUILD_TARGET": " "}):
+                self.assertEqual(main(["--build"]), 0)
+        # Named in cargo's configuration files, only cargo knows: --build
+        # sees it in where its first build put its binaries, stops there and
+        # records nothing.
         with shard_environment(fixture_metadata(), durations=durations_document()) as shard:
             def deeper(command, **options):
                 messages = cargo_messages(fixture_metadata(), shard.root, command).decode("utf-8")
                 return mock.Mock(returncode=0, stdout=messages.replace(
-                    f"{shard.root}/target/", f"{shard.root}/target/x86_64-unknown-linux-gnu/").encode("utf-8"))
+                    f"{shard.root}/target/", f"{shard.root}/target/{triple}/").encode("utf-8"))
 
             shard.tool.side_effect = deeper
             with self.assertRaises(SystemExit) as stopped:
                 main(["--build", "--shard-count", "2"])
-            self.assertEqual(stopped.exception.code, 2)
+            self.assertEqual((stopped.exception.code, shard.tool.call_count), (2, 1))
             self.assertEqual(list(runner.PREBUILT_PATH.parent.glob("prism-test-binaries*")), [])
+        # And a --prebuilt shard sees it at its first command that runs a
+        # binary: cargo started one that is not the recorded one. The shard
+        # stops there and fails, whatever that binary did.
+        strayed = f"target/{triple}/debug/deps/new_contract-test0123456789abcdef"
+        for status, output in [(0, f"     Running tests/new_contract.rs ({strayed})\n" + libtest_pass(passed=4)),
+                               (101, libtest_failure(NAME, binary=strayed))]:
+            with self.subTest(status=status):
+                shard = Shard({CONTRACT: ended(status, output), COUNT: ended(0, libtest_pass())}, prebuilt=True, unpacked=True)
+                self.assertEqual(shard.calls, shard.expected[:CONTRACT + 1])
+                self.assertEqual(shard.status, status or 1)
+                self.assertEqual(len(shard.said(
+                    f"stopped after {shlex.join(shard.expected[CONTRACT])}: cargo started {strayed} for this command,"
+                    f" and the record names {CONTRACT_BINARY}: the shard is not running the binaries --build recorded;"
+                    f" {COUNT - CONTRACT - 1} of {COUNT} commands were not run")), 1)
+                self.assertEqual(shard.lines[-1].split(": ", 1)[1].split(":")[0], "the shard fails")
+                self.assertFalse(shard.said("FLAKY "))
+        # The recorded binary by another spelling is the recorded binary.
+        shard = Shard({CONTRACT: ended(0, f"     Running tests/new_contract.rs (./target/debug/../debug/deps/"
+                                          f"{CONTRACT_BINARY.rsplit('/', 1)[1]})\n" + libtest_pass(passed=4))},
+                      prebuilt=True, unpacked=True)
+        self.assertEqual((shard.status, shard.calls), (0, shard.expected))
+        # A shard that builds for itself has no record to hold cargo to.
+        shard = Shard({CONTRACT: ended(0, f"     Running tests/new_contract.rs ({strayed})\n" + libtest_pass(passed=4))})
+        self.assertEqual((shard.status, shard.calls), (0, shard.expected))
+
+    def test_a_target_directory_reached_through_a_link_is_this_checkouts_all_the_same(self):
+        # target/ is a link to a larger disk, and cargo is told that disk's
+        # name: the same place by either name. The build's record names its
+        # binaries under target/, where the link leads to them.
+        with shard_environment(fixture_metadata(), durations=durations_document()) as shard:
+            big = shard.directory / "big" / "target"
+            big.mkdir(parents=True)
+            os.symlink(big, shard.root / "target")
+            metadata = fixture_metadata() | {"target_directory": str(big)}
+            shard.check_output.side_effect = lambda command, **options: (
+                json.dumps(metadata) if command[:2] == ["cargo", "metadata"] else
+                {"git": lambda: FIXTURE_TREE + "\n" if command[1] == "rev-parse" else "",
+                 "rustc": lambda: FIXTURE_COMPILER + "\n"}[command[0]]())
+
+            def as_cargo_spells_it(command, **options):
+                messages = cargo_messages(metadata, shard.root, command).decode("utf-8")
+                return mock.Mock(returncode=0, stdout=messages.replace(f"{shard.root}/target/", f"{big}/").encode("utf-8"))
+
+            shard.tool.side_effect = as_cargo_spells_it
+            self.assertEqual(main(["--build", "--shard-count", "2"]), 0)
+            record = json.loads(runner.PREBUILT_PATH.read_text(encoding="utf-8"))
+            self.assertEqual(record["binaries"]["qbit-prism-server::test::new_contract ordinary"], CONTRACT_BINARY)
+            self.assertTrue(all(name.startswith(("target/debug/", "target/scale-test/")) for name in record["files"]))
+            self.assertTrue((big / "debug/deps/new_contract-test0123456789abcdef").is_file())
+            # The shard runs on it, and takes cargo's spelling of the binary it started for the recorded one.
+            shard.run.side_effect = lambda command, **options: ended(
+                0, f"     Running tests/new_contract.rs ({big}/debug/deps/new_contract-test0123456789abcdef)\n"
+                + libtest_pass(passed=4)) if "new_contract" in command else ended()
+            self.assertEqual(main(["--shard-index", "0", "--shard-count", "1", "--prebuilt", "--unpacked"]), 0)
+            self.assertEqual(shard.run.call_count, COUNT)
 
     def test_a_link_under_the_builds_directories_is_an_entry_like_a_file(self):
         with shard_environment(fixture_metadata(), durations=durations_document()) as shard:
