@@ -5827,11 +5827,12 @@ frontend started since, and prove nothing
 
 ### Restoring a node from its own backup
 
-Restore the node's own backup. If the two databases' schema migrations
-differ, migrate the one that is behind before the restored node's frontend
-starts (the end of this section says how). Then start the frontend in dual
-mode as usual. The own-log latch keeps the node out of service until
-it has pulled back its own rows the peer holds. pgBackRest's normal restore
+Stop every frontend of the node, then restore the node's own backup. If the
+two databases' schema migrations differ, migrate the one that is behind
+before the restored node's frontends start (the end of this section says
+how). Then start the frontends in dual mode as usual. The own-log latch keeps
+the node out of service until it has pulled back its own rows the peer holds.
+pgBackRest's normal restore
 recovers through the WAL archive and starts a new timeline, which the latch
 reads as rollback evidence even with the peer down, so the node waits for the
 peer. A restore that keeps the timeline, such as a base backup started without
@@ -5844,6 +5845,13 @@ verification first, so the node waits for the peer:
 UPDATE qbit_prism_node_lineage
 SET verified_system_identifier = NULL, verified_timeline = NULL, verified_at = NULL;
 ```
+
+Start the node's frontends only after that, and leave none running through
+the restore. A frontend that runs through a restore that keeps the timeline
+is not stopped by it and never reads the cleared verification: its latch is
+already set, and each of its passes compares only the system identifier and
+the timeline, which that restore keeps. It goes on serving on the restored
+ledger.
 
 **A restored database whose schema differs from the peer's.** Own-log
 recovery reads the peer, and while the two databases' copied columns differ
@@ -5918,8 +5926,9 @@ block is recorded in `qbit_prism_peer_sync_conflicts`, and recovery stops with
 pull of the new block can meet the same keys from its side: it records the
 conflict there and passes that block by. Neither repairs anything.
 
-The only protection is the step before the restored node's first start: clear
-the verification as above, so that it waits for the peer whatever the peer
+The only protection is the procedure above, before the restored node's first
+start: with every frontend of the node stopped since before the restore,
+clear the verification, so that it waits for the peer whatever the peer
 answers, and migrate, so that the wait can end.
 
 Wherever recovery meets an own row that differs here, it stops with that
@@ -6173,7 +6182,7 @@ Its limits:
 | Both databases migrated, old binaries on both nodes | Pulls again from the next pass. The old binaries carry every new column of the tables carried whole and none of the two fixed-list tables. |
 | One node's binaries replaced | Pulls: the two catalogs are the same, and the check compares nothing else. What else differs between the two releases is in the new release's notes; keep this state short. Each frontend runs its own sync, so a node's database is pulled into by the old rules until its last old frontend is gone. |
 | Binaries rolled back to an earlier 3.1 release | Pulls: the migration stays applied on both databases, and the earlier binary starts on it with the warning above. It carries by its own rules again: it copies a column the newer release keeps local, the rows it pulls of the two fixed-list tables take the default, for good, in a column the newer release added to the list, and it neither compares nor pulls a copied table the newer release added. |
-| One database restored from a backup taken before the migration | If the migration added a column to a table carried whole, every frontend whose binary carries that column refuses until both databases carry the same columns: the restored node's, and the peer's too unless its binary keeps the column local. Meanwhile a node restored onto a new timeline never becomes ready, and one restored on the same timeline (a filesystem or volume snapshot) serves at once without own-log recovery and issues keys the peer already holds, which nothing repairs later; a lost landed block is detected only if the node has landed another block since: clear its verification and migrate the database that is behind before its first start. If the migration added only a fixed-list column that the peer's binary lists, the peer's passes fail instead of refusing ([restoring a node](#restoring-a-node-from-its-own-backup)). |
+| One database restored from a backup taken before the migration | If the migration added a column to a table carried whole, every frontend whose binary carries that column refuses until both databases carry the same columns: the restored node's, and the peer's too unless its binary keeps the column local. Meanwhile a node restored onto a new timeline never becomes ready, and one restored on the same timeline (a filesystem or volume snapshot) serves at once without own-log recovery and issues keys the peer already holds, which nothing repairs later; a lost landed block is detected only if the node has landed another block since: stop every frontend of the node before the restore, and clear its verification and migrate the database that is behind before its first start. If the migration added only a fixed-list column that the peer's binary lists, the peer's passes fail instead of refusing ([restoring a node](#restoring-a-node-from-its-own-backup)). |
 | A 3.0.0 or 3.0.0-rc.6 binary on either database | No check written for this case refuses it. Never start one (below). |
 
 **What the halt costs while it lasts.**
@@ -6232,9 +6241,9 @@ Its limits:
   keys the peer already holds. Nothing repairs that later, and a restart can
   detect it only where the node reused a journal epoch, or the restore lost a
   landed block and the node has landed another since.
-  Before a restored node's first start, migrate the database that is behind,
-  and after a restore that keeps the timeline clear the restored node's
-  verification first
+  Stop every frontend of a node before it is restored. Before its first
+  start, migrate the database that is behind, and after a restore that keeps
+  the timeline clear the restored node's verification first
   ([restoring a node](#restoring-a-node-from-its-own-backup)).
 - **Carry ownership stands.** The owner guard reads the peer's journal live,
   on its own connection and not through the sync, so the owner keeps paying
@@ -6258,8 +6267,9 @@ else returns with the earlier binary. There are no down-migrations, so a
 migration leaves one database only through a restore to a backup taken before
 it. That halts the sync. A node restored onto a new timeline is then not
 ready until its database is migrated again; one restored on the same timeline
-serves at once without own-log recovery, so its verification is cleared and
-its database migrated before its first start
+serves at once without own-log recovery, so every frontend of the node is
+stopped before the restore, and its verification is cleared and its database
+migrated before its first start
 ([restoring a node](#restoring-a-node-from-its-own-backup)).
 
 **Never start a 3.0.0 or 3.0.0-rc.6 binary on a personalised database,**
