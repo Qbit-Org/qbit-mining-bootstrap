@@ -272,11 +272,21 @@ pub struct PeerSync {
     /// before inserting or recording them.
     own_rows_missing: bool,
     /// Own-log recovery has seen that this database's own log is not the
-    /// peer's copy of it, and has not completed since. Set in memory before
-    /// the statement that forgets the verification, so that this process
-    /// never sets the latch from that evidence meanwhile, even when that
-    /// statement is the one that fails.
+    /// peer's copy of it, and has not completed since. The rule: from the
+    /// moment a pass has seen an own share the peer may lack, or one of the
+    /// peer's this database lacks, nothing that can fail stands before this
+    /// note. So it is set, in memory, by the comparison that finds the
+    /// difference, before that comparison returns
+    /// ([`Self::holds_alike`], [`Self::own_shares_the_peer_lacks`]), and
+    /// this process never sets the latch from the local evidence while it
+    /// stands, whichever later statement fails, the one that forgets the
+    /// verification included.
     own_log_in_doubt: bool,
+    /// A read of the peer that runs in a transaction of its own
+    /// ([`peer::shares_of_attached`]) began and has not returned its rows:
+    /// the transaction may be open on the peer connection, which is then
+    /// closed, never handed back for another pass to read through.
+    peer_read_open: bool,
     safe_sync_mark: Option<i64>,
     streams: BTreeMap<&'static str, StreamState>,
     started: Instant,
@@ -317,6 +327,7 @@ impl PeerSync {
             own_log_diverged: false,
             own_rows_missing: false,
             own_log_in_doubt: false,
+            peer_read_open: false,
             safe_sync_mark: None,
             streams: BTreeMap::new(),
             started: Instant::now(),
@@ -494,6 +505,13 @@ impl PeerSync {
         // This database's copied columns, read before the peer is touched, so
         // that a local failure fails the pass before any peer read.
         let local_columns = self.ledger.carried_columns().await?;
+        if std::mem::take(&mut self.peer_read_open) {
+            // A pass that was dropped inside that read handed its connection
+            // back with the transaction open: no pass reads through it.
+            if let Some(pool) = self.paths[self.active].pool.take() {
+                tokio::spawn(async move { pool.close().await });
+            }
+        }
         let mut connection = match self.peer_connection().await {
             Ok(connection) => connection,
             Err(error) => {
@@ -518,6 +536,11 @@ impl PeerSync {
         // pass with an error, and that conflict is a sighting too.
         if let Some(metrics) = &self.metrics {
             metrics.record_peer_sync_applied(&report.applied);
+        }
+        if std::mem::take(&mut self.peer_read_open) {
+            // Dropped, and so closed, where the pool would keep it: the
+            // server ends the transaction and frees the lock it holds.
+            drop(connection.detach());
         }
         if let Err(error) = on_peer {
             // A peer that answers the connection but cannot be read is as
@@ -948,20 +971,40 @@ impl PeerSync {
                 .highest;
         }
         loop {
-            let batch = bounded(peer::shares_of(connection, after, self.batch_rows, node)).await?;
+            // The batch and the ranges the peer has a partition attached
+            // for, read as one, the ranges first: a share here that the
+            // batch lacks counts only in a range that was attached for the
+            // whole of the batch's read. The peer archives and detaches its
+            // partitions one at a time, each on its own conditions, so the
+            // rows it holds below a share say nothing of the share's range.
+            self.peer_read_open = true;
+            let (attached, batch) = bounded(peer::shares_of_attached(
+                connection,
+                after,
+                self.batch_rows,
+                node,
+            ))
+            .await?;
+            self.peer_read_open = false;
+            // None read is no answer: with it every share here would pass
+            // for one the peer has archived.
+            ensure!(
+                !attached.is_empty(),
+                "the peer's share ledger shows no attached partition whose bounds can be read, \
+                 so own-log recovery cannot tell which of this node's shares the peer keeps"
+            );
             // The peer inserted this node's rows in `share_seq` order, so a
             // batch short of its limit is the last.
             let last = (batch.row_count as i64) < self.batch_rows;
             // The own shares held here in this batch's range that the peer
-            // has scanned past and does not hold. Four bounds here, each
-            // needed, and a fifth where they are recorded:
+            // has scanned past and does not hold. Five bounds, each needed:
             // accepted (a rejected share the peer refused is in no window and
             // leaves no mark); above a row the peer holds (below its lowest,
-            // its retention may have dropped what this node still keeps, or
             // it began reading above them); above its refused mark (at or
             // below it, the peer may have refused the row, and recorded that
             // itself); at or below its cursor (above it, the peer has yet to
-            // read the row).
+            // read the row); in a range the peer had a partition attached
+            // for while the batch was read.
             //
             // They are recorded before the batch is applied, and what follows
             // relies on that order. Applying the batch moves the end of the
@@ -970,11 +1013,9 @@ impl PeerSync {
             // statement that failed, would leave the next one nothing that
             // leads it back here, and it would set the latch over them.
             // Recorded first, each is met again from the conflicts table,
-            // whatever stops this pass; and the verification is forgotten
-            // before the first is recorded, so a record that fails leaves no
-            // evidence to latch on either. The batch's rows change nothing
-            // in what is read: they go in at the peer's positions, which
-            // the read leaves out.
+            // whatever stops this pass. The batch's rows change nothing in
+            // what is read: they go in at the peer's positions, which the
+            // read leaves out.
             let positions = share_seqs(&batch)?;
             if let (Some(cursor), Some(above)) =
                 (cursors.shares, held_below.or(positions.first().copied()))
@@ -987,42 +1028,13 @@ impl PeerSync {
                     _ => cursor,
                 };
                 while above < through {
-                    let lacked = self
-                        .ledger
-                        .own_shares_absent_from(
-                            node,
-                            above,
-                            through,
-                            &positions,
-                            LACKED_SHARES_PER_READ,
-                        )
+                    let (lacked, next) = self
+                        .own_shares_the_peer_lacks(above, through, &positions, &attached)
                         .await?;
-                    let Some((highest, _)) = lacked.last() else {
+                    let Some(next) = next else {
                         break;
                     };
-                    let full = lacked.len() as i64 == LACKED_SHARES_PER_READ;
-                    above = if full { *highest } else { through };
-                    // A fifth bound, read after the batch and never kept for
-                    // the next: in a range the peer still has a partition
-                    // attached for. It archives and detaches its partitions
-                    // one at a time, each on its own conditions, so the rows
-                    // it holds below say nothing of a range above them; and
-                    // one detached before the batch was read is detached
-                    // now, so a share the batch lacks for that reason is
-                    // never taken for one the peer will not read.
-                    let attached = bounded(peer::attached_share_ranges(connection)).await?;
-                    // None read is no answer: with it every share here would
-                    // pass for one the peer has archived.
-                    ensure!(
-                        !attached.is_empty(),
-                        "the peer's share ledger shows no attached partition whose bounds can be \
-                         read, so own-log recovery cannot tell which of this node's shares the \
-                         peer keeps"
-                    );
-                    let lacked: Vec<(i64, String)> = lacked
-                        .into_iter()
-                        .filter(|(share_seq, _)| in_ranges(&attached, *share_seq))
-                        .collect();
+                    above = next;
                     if lacked.is_empty() {
                         continue;
                     }
@@ -1037,12 +1049,12 @@ impl PeerSync {
             // A batch held here as the peer holds it is passed over, as on
             // an ordinary start every one is: nothing is written, and the
             // verification stays.
-            if batch.row_count > 0 && !self.ledger.holds_shares_alike(&batch).await? {
+            if batch.row_count > 0 && !self.holds_alike(&batch).await? {
                 self.own_rows_missing().await?;
                 *clock_ms = (*clock_ms).max(batch.highest_accepted_at_ms);
                 applied.merge(
                     self.ledger
-                        .apply_share_batch(node, node, &batch, None, own_rows_through)
+                        .apply_share_batch(node, node, &batch, None, own_rows_through, None)
                         .await?,
                 );
             }
@@ -1082,12 +1094,12 @@ impl PeerSync {
                 return Ok(());
             };
             let batch = bounded(peer::shares_with_ids(connection, node, &keys)).await?;
-            if batch.row_count > 0 && !self.ledger.holds_shares_alike(&batch).await? {
+            if batch.row_count > 0 && !self.holds_alike(&batch).await? {
                 self.own_rows_missing().await?;
                 *clock_ms = (*clock_ms).max(batch.highest_accepted_at_ms);
                 applied.merge(
                     self.ledger
-                        .apply_share_batch(node, node, &batch, None, own_rows_through)
+                        .apply_share_batch(node, node, &batch, None, own_rows_through, None)
                         .await?,
                 );
             }
@@ -1109,6 +1121,7 @@ impl PeerSync {
                         .filter(|(share_seq, _)| !held.contains(share_seq))
                         .collect();
                     if !lacked.is_empty() {
+                        self.own_log_in_doubt = true;
                         self.own_rows_unread().await?;
                         applied.merge(
                             self.ledger
@@ -1161,7 +1174,7 @@ impl PeerSync {
         let Some(mut unlike) = top.highest else {
             return Ok((held, None));
         };
-        if unlike <= floor || self.ledger.holds_shares_alike(&top).await? {
+        if unlike <= floor || self.holds_alike(&top).await? {
             return Ok((held, Some(unlike)));
         }
         // From here this database is known to lack an own share the peer
@@ -1208,6 +1221,61 @@ impl PeerSync {
         Ok((alike, below.highest))
     }
 
+    /// Whether this database holds every row of `batch` as the peer holds
+    /// it ([`Ledger::holds_shares_alike`]). Every comparison of the peer's
+    /// rows with the ones held here goes through this, and a batch that is
+    /// not held alike is noted here, in memory, before the answer is
+    /// returned: whatever statement a caller runs next, the latch is not
+    /// set from the local evidence if it fails.
+    async fn holds_alike(&mut self, batch: &ShareBatch) -> Result<bool> {
+        let alike = self.ledger.holds_shares_alike(batch).await?;
+        if !alike {
+            self.own_log_in_doubt = true;
+        }
+        Ok(alike)
+    }
+
+    /// The accepted own shares held here with `share_seq` in `(above,
+    /// through]`, at none of `peer_positions` and inside `attached`, the
+    /// ranges the peer had a partition attached for while it read those
+    /// positions: one read of at most [`LACKED_SHARES_PER_READ`], and where
+    /// the next one starts, `None` once the range is exhausted. Like
+    /// [`Self::holds_alike`], it notes any it finds before it returns them.
+    async fn own_shares_the_peer_lacks(
+        &mut self,
+        above: i64,
+        through: i64,
+        peer_positions: &[i64],
+        attached: &[(Option<i64>, Option<i64>)],
+    ) -> Result<(Vec<(i64, String)>, Option<i64>)> {
+        let found = self
+            .ledger
+            .own_shares_absent_from(
+                self.node,
+                above,
+                through,
+                peer_positions,
+                LACKED_SHARES_PER_READ,
+            )
+            .await?;
+        let Some((highest, _)) = found.last() else {
+            return Ok((found, None));
+        };
+        let next = if found.len() as i64 == LACKED_SHARES_PER_READ {
+            *highest
+        } else {
+            through
+        };
+        let lacked: Vec<(i64, String)> = found
+            .into_iter()
+            .filter(|(share_seq, _)| in_ranges(attached, *share_seq))
+            .collect();
+        if !lacked.is_empty() {
+            self.own_log_in_doubt = true;
+        }
+        Ok((lacked, Some(next)))
+    }
+
     /// The `share_seq` of the highest share of this node's the peer holds
     /// at or below `at` and above `alike`, when this database lacks it or
     /// holds it with other content.
@@ -1220,7 +1288,7 @@ impl PeerSync {
         let probe = bounded(peer::share_at_or_below(connection, at, self.node)).await?;
         match probe.highest {
             Some(share_seq) if share_seq > alike => {
-                Ok((!self.ledger.holds_shares_alike(&probe).await?).then_some(share_seq))
+                Ok((!self.holds_alike(&probe).await?).then_some(share_seq))
             }
             _ => Ok(None),
         }
@@ -1323,7 +1391,17 @@ impl PeerSync {
         let mut shares_moved = false;
         match self
             .ledger
-            .apply_share_batch(self.node, peer, &batch, Some(SHARES), None)
+            .apply_share_batch(
+                self.node,
+                peer,
+                &batch,
+                Some(SHARES),
+                None,
+                // The server the latch was set on: a database promoted or
+                // restored since this pass checked it does not get its
+                // cursor moved (the check at the top of `pass` is per pass).
+                self.latch.evidence,
+            )
             .await
         {
             Ok(applied) => {

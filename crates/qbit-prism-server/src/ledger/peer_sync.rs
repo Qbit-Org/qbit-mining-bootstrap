@@ -49,6 +49,11 @@ pub const HIGHEST_SHARE: &str =
     "SELECT share_seq FROM qbit_share_ledger WHERE origin_node BETWEEN $1 AND $1 \
      ORDER BY origin_node DESC,share_seq DESC LIMIT 1";
 
+/// How [`Ledger::holds_shares_alike`]'s statement starts: the comparison
+/// every own-log recovery makes of the peer's rows with the ones held here.
+pub const HOLDS_SHARES_ALIKE_START: &str =
+    "SELECT NOT EXISTS (SELECT 1 FROM jsonb_populate_recordset(NULL::qbit_share_ledger,$1) i";
+
 /// [`Ledger::own_shares_absent_from`]'s statement: `$1` origin, `$2` above,
 /// `$3` through, `$4` the positions of the peer's rows, `$5` limit, in the
 /// shape of [`peer::shares_of_sql`], so it walks the (origin_node,
@@ -713,6 +718,51 @@ pub mod peer {
             .await?)
     }
 
+    /// The `share_seq` ranges the peer's share ledger has a partition
+    /// attached for, and the rows `origin` wrote above `after`
+    /// ([`shares_of`]), read as one: own-log recovery takes a share of its
+    /// own that the rows lack for one the peer will never read only inside
+    /// those ranges, so each range must have been attached for the whole of
+    /// the read that did not find the share.
+    ///
+    /// One REPEATABLE READ transaction, read only, that first takes the
+    /// parent table in ACCESS SHARE mode, which the peer's sync role may
+    /// (it reads the table), and only then reads: the ranges, then the rows,
+    /// on the one snapshot the first read takes. A plain DETACH PARTITION
+    /// needs the parent in ACCESS EXCLUSIVE mode, so it has committed before
+    /// the snapshot or waits for this transaction. DETACH ... CONCURRENTLY
+    /// marks its partition before the snapshot, and both reads leave it
+    /// out, or after it, and both still see it; it finalizes only once this
+    /// transaction is over. An ATTACH PARTITION that commits meanwhile can
+    /// only add rows to what is read, in a range the ranges read does not
+    /// name.
+    ///
+    /// When this fails, or its future is dropped, the transaction may be
+    /// open on `connection`: the caller closes that connection and never
+    /// runs another statement on it.
+    pub async fn shares_of_attached(
+        connection: &mut PgConnection,
+        after: i64,
+        limit: i64,
+        origin: NodeIndex,
+    ) -> Result<(Vec<(Option<i64>, Option<i64>)>, ShareBatch)> {
+        for statement in ATTACHED_READ_START {
+            sqlx::query(statement).execute(&mut *connection).await?;
+        }
+        let attached = attached_share_ranges(&mut *connection).await?;
+        let batch = shares_of(&mut *connection, after, limit, origin).await?;
+        sqlx::query("COMMIT").execute(&mut *connection).await?;
+        Ok((attached, batch))
+    }
+
+    /// What [`shares_of_attached`] runs before its first read. `ONLY`: the
+    /// parent's lock is what a detach waits for, and a lock on every
+    /// partition would be hundreds.
+    pub const ATTACHED_READ_START: [&str; 2] = [
+        "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+        "LOCK TABLE ONLY qbit_share_ledger IN ACCESS SHARE MODE",
+    ];
+
     /// [`shares_held`]'s statement: `$1` origin, `$2` the positions. The
     /// positions are looked up first, alone, through the primary key, and
     /// the origin is a filter on the rows found: with the origin beside
@@ -1239,6 +1289,13 @@ impl Ledger {
     /// bounds every own row the peer holds: the higher of its cursor over
     /// this node's shares and its own lineage floor.
     ///
+    /// `on` is the server the caller's latch was set on, for a pull: the
+    /// transaction that moves the cursor commits only while this database
+    /// still shows it. Own-log recovery counts everything appended since
+    /// the last pull as lying above that cursor, so a pull must never move
+    /// it on a database that was restored or promoted after the pass's own
+    /// evidence check: it would pass the shares the rollback lost.
+    ///
     /// A peer row is inserted only after this node's share sequence is
     /// above it and a partition holds it. An own row is inserted under
     /// ORDER_LOCK (D-14). A row whose header this node already credits to
@@ -1253,6 +1310,7 @@ impl Ledger {
         batch: &ShareBatch,
         stream: Option<&str>,
         own_rows_through: Option<i64>,
+        on: Option<super::node_identity::LineageEvidence>,
     ) -> Result<Applied> {
         let mut applied = Applied::default();
         let own = origin == node;
@@ -1441,6 +1499,24 @@ impl Ledger {
         }
         if let (Some(stream), Some(through)) = (stream, batch.through) {
             Self::advance_cursor(&mut tx, stream, origin, through, refused_through).await?;
+        }
+        if let Some(on) = on {
+            // The last statement before the commit, on the connection that
+            // commits: a database promoted or restored since is another
+            // server by now, or shows another timeline.
+            let same: bool = sqlx::query_scalar(&format!(
+                "SELECT ({})=($1::bigint,$2::int)",
+                super::node_identity::LINEAGE_EVIDENCE_SQL.trim_start_matches("SELECT ")
+            ))
+            .bind(on.system_identifier)
+            .bind(on.timeline)
+            .fetch_one(&mut *tx)
+            .await?;
+            ensure!(
+                same,
+                "this database's system identifier or WAL timeline changed during the pull (a \
+                 failover or restore); the pull is not committed and its cursor does not move"
+            );
         }
         tx.commit().await?;
         Ok(applied)
@@ -1975,7 +2051,7 @@ impl Ledger {
             .await?
             .replace('"', "");
         Ok(sqlx::query_scalar(&format!(
-            "SELECT NOT EXISTS (SELECT 1 FROM jsonb_populate_recordset(NULL::qbit_share_ledger,$1) i \
+            "{HOLDS_SHARES_ALIKE_START} \
              WHERE NOT EXISTS (SELECT 1 FROM qbit_share_ledger l WHERE l.share_seq=i.share_seq \
              AND ROW({local}) IS NOT DISTINCT FROM ROW({theirs})))",
             local = prefixed(&columns, "l."),
