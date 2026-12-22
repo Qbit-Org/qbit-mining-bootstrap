@@ -134,16 +134,17 @@ current:
   pass, pulls what lies at or below it, and reports the time since the last
   pass that took the barrier and found nothing left: the peer may have
   committed rows above that mark since. With no mark it reads neither. A
-  mark is kept for one connection to the peer only, so there is none on the
-  first pass after a start, after a change of path, and after any new
-  connection, one the sync's pool opens by itself included. In all these
-  cases the two streams' lag keeps growing and is not reset, beside
-  `peer_reachable` 1 and a shares lag that may be 0, until a pass takes the
-  barrier. Under steady writes on the peer they therefore read small values
-  above 0 on some passes; a value that keeps growing means the barrier was
-  held at every pass since, as by a transaction left open on the peer. A
-  pass that takes the barrier on a peer that has written no row of either
-  stream yet has nothing to pull, and reads 0.
+  mark belongs to the session on the peer's server that read it, so there is
+  none on the first pass after a start, after a change of path, and whenever
+  another session answers, as on a connection the sync's pool opens by
+  itself after the last one died. In all these cases the two streams' lag
+  keeps growing and is not reset, beside `peer_reachable` 1 and a shares lag
+  that may be 0, until a pass takes the barrier. Under steady writes on the
+  peer they therefore read small values above 0 on some passes; a value that
+  keeps growing means the barrier was held at every pass since, as by a
+  transaction left open on the peer. A pass that takes the barrier on a peer
+  that has written no row of either stream yet has nothing to pull, and
+  reads 0.
 - `qbit_prism_peer_sync_lag_rows{stream}` (and `lag_rows`) is what the last
   pass that read the stream saw on the peer and this node did not hold yet.
   While `qbit_prism_peer_sync_peer_reachable` is 0, while
@@ -361,9 +362,9 @@ non-owner serving miners" reads `qbit_prism_dual_writer_carry_owner == 0` with
   with a peer writer holding the sync barrier, after an outage (no mark) and
   without one (an earlier pass's mark), the lag of landed blocks and
   prepared jobs keeps growing unreset while shares read 0, and returns to 0
-  once the barrier is free and both are pulled; a mark is dropped with the
-  connection it was read on, also when the pool replaces that connection by
-  itself.
+  once the barrier is free and both are pulled; a mark is dropped when
+  another session on the peer answers, as after the pool replaces a dead
+  connection by itself.
 - Gated, `tests/dual_writer_peer_in_recovery.rs`: a fallback URL that names a
   hot standby of the peer's server is refused on every pass with no row
   pulled and no cursor moved; the peer's primary is accepted, and so is the
