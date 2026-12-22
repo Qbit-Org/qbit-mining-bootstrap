@@ -153,6 +153,16 @@ describe. The Rust migrator refuses to start against a live legacy Python
 writer lease and against an undrained legacy block outbox, as a guard against
 an accidental cutover.
 
+A dual-writer pair crosses a release whose migration adds a column to a
+copied table by migrating both nodes' databases first, back to back, and only
+then replacing binaries: the peer sync pulls nothing while the two databases'
+copied columns differ. The ledger operations guide has the order and its
+limits, what the stop costs while it lasts, how a restored node is brought to
+its peer's schema, and why a 3.0.0 or 3.0.0-rc.6 binary must never start on a
+personalised database, which nothing refuses today:
+[upgrading, rolling back and restoring a pair across a schema change](../docs/prism-ledger-ops.md#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change).
+No upgrade from 3.1.0 to 3.1.3 adds such a column.
+
 Decision D5 in #260 declares one-way native migration with forward repair and
 isolated-restore reconciliation, without down-migrations. #287 supplies the
 numbered procedures and exact queries in `docs/prism-rust-migration.md` and
