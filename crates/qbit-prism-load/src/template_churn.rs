@@ -1,0 +1,348 @@
+//! The side report's template-churn block (`--template-changes-per-minute`).
+//!
+//! A node with a busy mempool changes its block template between polls
+//! without a new tip. The server fingerprints the template, so each change a
+//! frontend sees makes it advance its generation and send every session new
+//! work. This block says what that cost in one phase: how often the node
+//! changed its template, how often each frontend republished for it, how
+//! many jobs the frontends delivered, how the job table grew, and which tips
+//! the phase's tip-to-notify figures belong to.
+//!
+//! It measures and does not judge: no gate reads it.
+//!
+//! EP-OBSERVABILITY: every number names its unit, its clock and its counter.
+//! A frontend whose scrape failed, or whose server lacks a series, reads
+//! unknown with the reason, and so does a total that would need it; a run
+//! without churn reads a real zero.
+
+use crate::measure::{self, AckSplit, CounterDelta, JobTableReading, MetricsScrape};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The flag the block answers for.
+pub const FLAG: &str = "--template-changes-per-minute";
+
+/// Where a side report states the rate its node ran with, which is what
+/// makes two runs the same workload (`compare::expected_settings`). The
+/// block is per phase and the rate is the node's, so every phase states the
+/// same one; the first phase is the one every run has.
+pub const CONFIGURED_RATE_POINTER: &str =
+    "/phases/0/template_churn/node/configured_changes_per_minute";
+
+/// The template changes a node made in a phase's window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NodeChanges {
+    /// The fake node: the rate it was opened with and the changes its own
+    /// schedule placed in the window.
+    Fake {
+        configured_changes_per_minute: f64,
+        changes: u64,
+    },
+    /// A real node: the harness changes nothing (the flag is refused above
+    /// 0), its template is its mempool's, and those changes are not counted.
+    Real,
+}
+
+/// One frontend's counters over a phase's window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrontendCounters {
+    pub instance_id: String,
+    /// The increase of `qbit_prism_refresh_seconds_count{trigger="template"}`,
+    /// summed over `acquisition`.
+    pub template_republications: CounterDelta,
+    /// The increase of `qbit_prism_job_delivery_successes_total`.
+    pub job_deliveries: CounterDelta,
+    /// The same family's increase under every trigger a scrape carried, or
+    /// why it is unknown.
+    pub refreshes_by_trigger: Result<BTreeMap<String, f64>, String>,
+}
+
+/// One frontend's [`FrontendCounters`] from the scrapes that bracket the
+/// phase, and each restart inside it.
+pub fn frontend_counters(
+    before: &MetricsScrape,
+    splits: &[&AckSplit],
+    after: &MetricsScrape,
+    restarts: usize,
+) -> FrontendCounters {
+    let refreshes = |trigger: &str| {
+        measure::counter_delta_across_restarts(
+            &format!("{}_count{{trigger=\"{trigger}\"}}", measure::REFRESH_FAMILY),
+            |scrape| scrape.churn.refreshes(trigger),
+            before,
+            splits,
+            after,
+            restarts,
+        )
+    };
+    let mut scrapes = vec![before, after];
+    for split in splits {
+        scrapes.push(&split.end_of_previous);
+        scrapes.push(&split.start_of_next);
+    }
+    let triggers: BTreeSet<&str> = scrapes
+        .iter()
+        .flat_map(|scrape| scrape.churn.refreshes_by_trigger.keys())
+        .map(String::as_str)
+        .chain([measure::TEMPLATE_TRIGGER])
+        .collect();
+    let mut by_trigger = Ok(BTreeMap::new());
+    for trigger in triggers {
+        let delta = refreshes(trigger);
+        match (delta.count, &mut by_trigger) {
+            (Some(count), Ok(known)) => {
+                known.insert(trigger.to_owned(), count);
+            }
+            (None, Ok(_)) => {
+                by_trigger = Err(delta
+                    .unavailable_reason
+                    .unwrap_or_else(|| "unknown".to_owned()));
+            }
+            (_, Err(_)) => {}
+        }
+    }
+    FrontendCounters {
+        instance_id: after.instance_id.clone(),
+        template_republications: refreshes(measure::TEMPLATE_TRIGGER),
+        job_deliveries: measure::counter_delta_across_restarts(
+            measure::JOB_DELIVERIES_FAMILY,
+            |scrape| scrape.churn.deliveries(),
+            before,
+            splits,
+            after,
+            restarts,
+        ),
+        refreshes_by_trigger: by_trigger,
+    }
+}
+
+/// The frontends' sum, known only when every frontend's is: a total that
+/// left a frontend out would read as the pool's and be less than it.
+pub fn total<'a>(deltas: impl IntoIterator<Item = (&'a str, &'a CounterDelta)>) -> CounterDelta {
+    let mut sum = 0.0;
+    let mut unknown = Vec::new();
+    let mut frontends = 0;
+    for (instance_id, delta) in deltas {
+        frontends += 1;
+        match delta.count {
+            Some(count) => sum += count,
+            None => unknown.push(format!(
+                "{instance_id}: {}",
+                delta.unavailable_reason.as_deref().unwrap_or("unknown")
+            )),
+        }
+    }
+    if frontends == 0 {
+        return CounterDelta::unknown("no frontend was scraped".to_owned());
+    }
+    if unknown.is_empty() {
+        CounterDelta {
+            count: Some(sum),
+            unavailable_reason: None,
+        }
+    } else {
+        CounterDelta::unknown(format!(
+            "unknown on {} of {frontends} frontend(s), so no total covers them all: {}",
+            unknown.len(),
+            unknown.join("; ")
+        ))
+    }
+}
+
+/// `count` a minute over `window_seconds`; unknown when the count is, or
+/// when the window has no length.
+pub fn per_minute(count: Option<f64>, window_seconds: f64) -> Option<f64> {
+    count
+        .filter(|_| window_seconds > 0.0)
+        .map(|count| count * 60.0 / window_seconds)
+}
+
+/// One tip the phase's tip-to-notify figures belong to, as
+/// `time_to_usable_work.tips` reports it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TipFigure {
+    pub tip: String,
+    pub height: u64,
+    pub all_sessions_milliseconds: Option<f64>,
+    pub all_sessions_unavailable_reason: Option<String>,
+}
+
+/// What one phase's window measured.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhaseChurn {
+    /// The window's length on the harness's monotonic clock.
+    pub window_seconds: f64,
+    pub node: NodeChanges,
+    pub frontends: Vec<FrontendCounters>,
+    pub job_table_start: Result<JobTableReading, String>,
+    pub job_table_end: Result<JobTableReading, String>,
+}
+
+const WINDOW_CLOCK: &str =
+    "the harness's monotonic clock, from just before the job table was read and the frontends' \
+     /metrics were scraped ahead of the phase to just after they were scraped and the table was \
+     read at its end; the window holds the phase and is a little longer than its \
+     duration_seconds, and every count and rate in this block is over it";
+
+fn counter_json(delta: &CounterDelta, window_seconds: f64) -> Value {
+    json!({
+        "count": delta.count,
+        "per_minute": per_minute(delta.count, window_seconds),
+        "unavailable_reason": delta.unavailable_reason,
+    })
+}
+
+impl PhaseChurn {
+    /// The frontends' template republications, summed; see [`total`].
+    pub fn template_republications(&self) -> CounterDelta {
+        total(self.frontends.iter().map(|frontend| {
+            (
+                frontend.instance_id.as_str(),
+                &frontend.template_republications,
+            )
+        }))
+    }
+
+    /// The frontends' job deliveries, summed; see [`total`].
+    pub fn job_deliveries(&self) -> CounterDelta {
+        total(
+            self.frontends
+                .iter()
+                .map(|frontend| (frontend.instance_id.as_str(), &frontend.job_deliveries)),
+        )
+    }
+
+    /// The phase's `template_churn` block. `tips` are the phase's own tips
+    /// with the figure the run already reports for each.
+    pub fn report(&self, tips: &[TipFigure]) -> Value {
+        let seconds = self.window_seconds;
+        let node = match &self.node {
+            NodeChanges::Fake {
+                configured_changes_per_minute,
+                changes,
+            } => json!({
+                "configured_changes_per_minute": configured_changes_per_minute,
+                "configured_source": format!(
+                    "{FLAG}, as the fake node was opened with it; 0 is no churn"
+                ),
+                "changed_field": "coinbasevalue",
+                "sats_per_change": crate::node::TEMPLATE_CHANGE_FEE_SATS,
+                "template_changes": changes,
+                "template_changes_per_minute": per_minute(Some(*changes as f64), seconds),
+                "unit": "template changes on an unchanged tip",
+                "source": "the fake node's own schedule on its monotonic clock: one change \
+                           every 60 / configured_changes_per_minute seconds from the instant \
+                           each tip was set, counted where it falls inside the window, whether \
+                           or not a frontend polled in time to see it",
+                "unavailable_reason": null,
+            }),
+            NodeChanges::Real => json!({
+                // `--node qbitd` refuses the flag above 0, so the harness
+                // asked for none; what the node's mempool did is not known.
+                "configured_changes_per_minute": 0.0,
+                "configured_source": format!(
+                    "{FLAG}, which a real node refuses above 0: the harness changed nothing"
+                ),
+                "template_changes": null,
+                "template_changes_per_minute": null,
+                "unit": "template changes on an unchanged tip",
+                "unavailable_reason": "a real node's template changes are its mempool's, and \
+                                       the harness does not count them",
+            }),
+        };
+        let frontends = |pick: fn(&FrontendCounters) -> &CounterDelta, by_trigger: bool| {
+            self.frontends
+                .iter()
+                .map(|frontend| {
+                    let mut entry = counter_json(pick(frontend), seconds);
+                    entry["instance_id"] = json!(frontend.instance_id);
+                    if by_trigger {
+                        entry["refreshes_by_trigger"] =
+                            json!(frontend.refreshes_by_trigger.as_ref().ok());
+                        entry["refreshes_by_trigger_unavailable_reason"] =
+                            json!(frontend.refreshes_by_trigger.as_ref().err());
+                    }
+                    entry
+                })
+                .collect::<Vec<_>>()
+        };
+        let growth = match (&self.job_table_start, &self.job_table_end) {
+            (Ok(start), Ok(end)) => json!({
+                "rows": end.rows - start.rows,
+                "total_relation_bytes": end.total_relation_bytes - start.total_relation_bytes,
+            }),
+            _ => Value::Null,
+        };
+        let table_reason = [&self.job_table_start, &self.job_table_end]
+            .into_iter()
+            .find_map(|reading| reading.as_ref().err());
+        json!({
+            "definition": "what a template that changes on an unchanged tip cost in this phase; \
+                           it measures and does not judge, and no gate reads it",
+            "window": {
+                "seconds": seconds,
+                "unit": "seconds",
+                "clock": WINDOW_CLOCK,
+            },
+            "node": node,
+            "server_republications": {
+                "counter": format!(
+                    "the increase of {}_count{{trigger=\"{}\"}}, summed over acquisition, \
+                     between the two /metrics scrapes that bracket the phase on each frontend, \
+                     and across each restart inside it",
+                    measure::REFRESH_FAMILY,
+                    measure::TEMPLATE_TRIGGER
+                ),
+                "unit": "refreshes that published rebuilt work, each of which sends every \
+                         session of that frontend new work",
+                "clock": "the server observes a refresh when it publishes; the scrapes are the \
+                          window's ends",
+                "note": "a frontend sees at most one changed template per poll \
+                         (--blockpoll-seconds), so this is at most the polls in the window \
+                         however fast the node changes. The server names a new tip, a payout \
+                         revision, changed balances, a reanchor, new shares and a fee change \
+                         ahead of template when several inputs changed on one poll, so a \
+                         changed template that coincided with one of them is counted under \
+                         that trigger: refreshes_by_trigger has them all",
+                "total": counter_json(&self.template_republications(), seconds),
+                "frontends": frontends(|frontend| &frontend.template_republications, true),
+            },
+            "job_deliveries": {
+                "counter": format!(
+                    "the increase of {} between the same scrapes",
+                    measure::JOB_DELIVERIES_FAMILY
+                ),
+                "unit": "jobs delivered to sessions for any reason (a first job, a new tip, a \
+                         difficulty change, a republication); deliveries, not rows written: \
+                         the server exports no count of job rows inserted",
+                "total": counter_json(&self.job_deliveries(), seconds),
+                "frontends": frontends(|frontend| &frontend.job_deliveries, false),
+            },
+            "job_table": {
+                "source": "count(*) of qbit_prism_jobs and \
+                           pg_total_relation_size('qbit_prism_jobs') in one statement at each \
+                           end of the window; read_at is the database's clock_timestamp()",
+                "unit": "rows, and bytes of heap, indexes and TOAST",
+                "note": "the table at two instants. Growth is rows inserted less rows expired \
+                         between them, and deleting rows need not shrink the relation, so \
+                         neither is rows written",
+                "start": self.job_table_start.as_ref().ok(),
+                "end": self.job_table_end.as_ref().ok(),
+                "growth": growth,
+                "unavailable_reason": table_reason,
+            },
+            "tip_to_notify": {
+                "source": "unchanged, where the run already reports it: \
+                           time_to_usable_work.tips, by tip, for the tips minted in this \
+                           phase, and churn.tip_delivery.tips for a churn phase's own tips",
+                "unit": "milliseconds, client monotonic clock against the node's tip stamp",
+                "tips": tips.iter().map(|tip| json!({
+                    "tip": tip.tip,
+                    "height": tip.height,
+                    "all_sessions_milliseconds": tip.all_sessions_milliseconds,
+                    "all_sessions_unavailable_reason": tip.all_sessions_unavailable_reason,
+                })).collect::<Vec<_>>(),
+            },
+        })
+    }
+}

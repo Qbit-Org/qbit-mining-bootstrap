@@ -1049,6 +1049,190 @@ pub struct MetricsScrape {
     /// [`AccountedSeries::key`]; see [`SeriesSample`] for when a missing
     /// series is a zero and when it is unknown.
     pub series: BTreeMap<String, SeriesSample>,
+    /// The counters the template-churn block reads; see [`ChurnCounters`].
+    pub churn: ChurnCounters,
+}
+
+/// The server family whose `_count` is one per refresh that published
+/// rebuilt work, labelled by what triggered it and how its window was
+/// acquired (`docs/prism-native-metrics.md`).
+pub const REFRESH_FAMILY: &str = "qbit_prism_refresh_seconds";
+/// The `trigger` of a refresh that rebuilt work for a changed template and
+/// for none of the reasons the server names ahead of it.
+pub const TEMPLATE_TRIGGER: &str = "template";
+/// The server's counter of jobs it delivered to sessions.
+pub const JOB_DELIVERIES_FAMILY: &str = "qbit_prism_job_delivery_successes_total";
+
+/// What one scrape says about republications and job deliveries
+/// (`--template-changes-per-minute`). As for [`SeriesSample`], a family the
+/// scrape declares (its `# TYPE` line) with no line for a series is a real
+/// zero for that process, because the server samples a series on its first
+/// observation; a family the scrape does not declare is a server without
+/// it, and unknown.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ChurnCounters {
+    /// Whether the scrape declared [`REFRESH_FAMILY`].
+    pub refreshes_declared: bool,
+    /// `qbit_prism_refresh_seconds_count`, summed over `acquisition`, by
+    /// `trigger`; only the triggers the scrape carried a line for.
+    pub refreshes_by_trigger: BTreeMap<String, f64>,
+    /// Whether the scrape declared [`JOB_DELIVERIES_FAMILY`].
+    pub job_deliveries_declared: bool,
+    /// `qbit_prism_job_delivery_successes_total`, when the scrape had it.
+    pub job_deliveries: Option<f64>,
+}
+
+impl ChurnCounters {
+    /// Refreshes published under `trigger` since the process started; `None`
+    /// when the server does not export the family.
+    pub fn refreshes(&self, trigger: &str) -> Option<f64> {
+        self.refreshes_declared.then(|| {
+            self.refreshes_by_trigger
+                .get(trigger)
+                .copied()
+                .unwrap_or(0.0)
+        })
+    }
+
+    /// Jobs delivered since the process started; `None` when the server does
+    /// not export the counter.
+    pub fn deliveries(&self) -> Option<f64> {
+        self.job_deliveries
+            .or(self.job_deliveries_declared.then_some(0.0))
+    }
+}
+
+/// Read [`ChurnCounters`] from a `/metrics` body into `scrape.churn`.
+pub fn parse_churn_counters(body: &str, scrape: &mut MetricsScrape) {
+    let counters = &mut scrape.churn;
+    for line in body.lines() {
+        let line = line.trim();
+        if let Some(declaration) = line.strip_prefix("# TYPE ") {
+            match declaration.split_whitespace().next().unwrap_or_default() {
+                REFRESH_FAMILY => counters.refreshes_declared = true,
+                JOB_DELIVERIES_FAMILY => counters.job_deliveries_declared = true,
+                _ => {}
+            }
+            continue;
+        }
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let Some(value) = sample_value(line) else {
+            continue;
+        };
+        let name = line.split(['{', ' ']).next().unwrap_or_default();
+        if name == JOB_DELIVERIES_FAMILY {
+            counters.job_deliveries = Some(value);
+        } else if name.strip_prefix(REFRESH_FAMILY) == Some("_count") {
+            if let Some(trigger) = label(line, "trigger") {
+                *counters.refreshes_by_trigger.entry(trigger).or_insert(0.0) += value;
+            }
+        }
+    }
+}
+
+/// A counter's increase over a phase on one frontend, or why it is unknown.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct CounterDelta {
+    pub count: Option<f64>,
+    pub unavailable_reason: Option<String>,
+}
+
+impl CounterDelta {
+    pub fn unknown(reason: String) -> Self {
+        Self {
+            count: None,
+            unavailable_reason: Some(reason),
+        }
+    }
+}
+
+/// [`series_delta_across_restarts`] for one counter `read` from each scrape:
+/// one segment per process, each bracketed by its own scrapes. A failed
+/// scrape, a server that does not export the counter, a counter that went
+/// backwards or an unbracketed restart leaves it unknown, never zero
+/// (EP-OBSERVABILITY); a counter that did not move is a real zero.
+pub fn counter_delta_across_restarts(
+    what: &str,
+    read: impl Fn(&MetricsScrape) -> Option<f64>,
+    before: &MetricsScrape,
+    splits: &[&AckSplit],
+    after: &MetricsScrape,
+    restarts: usize,
+) -> CounterDelta {
+    let pairs = match segment_pairs(before, splits, after, restarts) {
+        Ok(pairs) => pairs,
+        Err(reason) => return CounterDelta::unknown(reason),
+    };
+    let mut count = 0.0;
+    for (from, to) in pairs {
+        if !from.ok || !to.ok {
+            return CounterDelta::unknown(format!(
+                "a /metrics scrape bracketing the phase failed: {}",
+                to.error
+                    .as_deref()
+                    .or(from.error.as_deref())
+                    .unwrap_or("no reason recorded")
+            ));
+        }
+        let (Some(from_value), Some(to_value)) = (read(from), read(to)) else {
+            return CounterDelta::unknown(format!("the frontend's /metrics did not export {what}"));
+        };
+        if to_value < from_value {
+            return CounterDelta::unknown(format!(
+                "{what} went backwards between two scrapes without a recorded restart"
+            ));
+        }
+        count += to_value - from_value;
+    }
+    CounterDelta {
+        count: Some(count),
+        unavailable_reason: None,
+    }
+}
+
+/// One read of the issued-job table, on the database's own clock.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct JobTableReading {
+    /// `count(*)` of `qbit_prism_jobs`.
+    pub rows: i64,
+    /// `pg_total_relation_size('qbit_prism_jobs')`: heap, indexes and TOAST.
+    pub total_relation_bytes: i64,
+    /// The server's `clock_timestamp()` when the statement ran.
+    pub read_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// How long a read of the job table may take before it is given up as
+/// unknown, so a phase boundary never waits on it.
+const JOB_TABLE_READ_LIMIT: Duration = Duration::from_secs(10);
+
+/// Read [`JobTableReading`] in one statement, or say why it is unknown.
+pub async fn job_table(pool: &PgPool) -> std::result::Result<JobTableReading, String> {
+    let read = sqlx::query(
+        "SELECT (SELECT count(*) FROM qbit_prism_jobs)::bigint AS rows, \
+                pg_total_relation_size('qbit_prism_jobs')::bigint AS bytes, \
+                clock_timestamp() AS read_at",
+    )
+    .fetch_one(pool);
+    let row = match tokio::time::timeout(JOB_TABLE_READ_LIMIT, read).await {
+        Ok(Ok(row)) => row,
+        Ok(Err(error)) => return Err(format!("qbit_prism_jobs could not be read: {error}")),
+        Err(_) => {
+            return Err(format!(
+                "qbit_prism_jobs was not read within {} s",
+                JOB_TABLE_READ_LIMIT.as_secs()
+            ))
+        }
+    };
+    (|| {
+        Ok::<_, sqlx::Error>(JobTableReading {
+            rows: row.try_get("rows")?,
+            total_relation_bytes: row.try_get("bytes")?,
+            read_at: row.try_get("read_at")?,
+        })
+    })()
+    .map_err(|error| format!("qbit_prism_jobs could not be read: {error}"))
 }
 
 /// One histogram series' `_count` and `_sum` in one scrape; either is `None`
@@ -1166,6 +1350,7 @@ pub async fn scrape_metrics(instance_id: &str, url: &str) -> MetricsScrape {
     };
     parse_share_ack(&body, &mut scrape);
     parse_accounted_series(&body, &mut scrape);
+    parse_churn_counters(&body, &mut scrape);
     scrape.ok = true;
     scrape
 }
