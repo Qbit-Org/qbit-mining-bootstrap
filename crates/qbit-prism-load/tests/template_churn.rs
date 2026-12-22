@@ -421,6 +421,7 @@ fn block_of(phase: &PhaseChurn) -> Value {
 fn phase(frontends: Vec<FrontendCounters>) -> PhaseChurn {
     PhaseChurn {
         window_seconds: 30.0,
+        job_table_reads_seconds: 50.0,
         node: NodeChanges::Fake {
             configured_changes_per_minute: 12.0,
             changes: 6,
@@ -619,6 +620,83 @@ fn an_unreadable_republication_count_is_unknown_not_zero() {
     assert!(block["node"]["template_changes"].is_null());
     assert!(block["node"]["unavailable_reason"].is_string());
     assert_eq!(block["node"]["configured_changes_per_minute"], 0.0);
+}
+
+#[test]
+fn every_rate_is_over_the_scrapes_window_however_long_the_job_table_reads_took() {
+    // One frontend that republished 5 times and delivered 60 jobs between
+    // its two scrapes, 30 s apart, while the node changed its template 6
+    // times. The job table was read before the first scrape and after the
+    // last, and those reads were 50 s apart.
+    let before = scraped(
+        "load-fe-0",
+        &metrics_body(&[("initial", "full", 1), ("template", "cached", 3)], 40),
+    );
+    let after = scraped(
+        "load-fe-0",
+        &metrics_body(&[("initial", "full", 1), ("template", "cached", 8)], 100),
+    );
+    let counters = || template_churn::frontend_counters(&before, &[], &after, 0);
+    let rates = |block: &Value| {
+        [
+            block["node"]["template_changes_per_minute"].clone(),
+            block["server_republications"]["total"]["per_minute"].clone(),
+            block["server_republications"]["frontends"][0]["per_minute"].clone(),
+            block["job_deliveries"]["total"]["per_minute"].clone(),
+            block["job_deliveries"]["frontends"][0]["per_minute"].clone(),
+        ]
+    };
+    let measured = phase(vec![counters()]);
+    assert_eq!(
+        (measured.window_seconds, measured.job_table_reads_seconds),
+        (30.0, 50.0)
+    );
+    let block = block_of(&measured);
+    // Each rate is its count over the 30 s the counts were taken in: the
+    // node's 6 changes, the frontend's 5 republications and 60 deliveries.
+    assert_eq!(
+        rates(&block),
+        [
+            json!(12.0),
+            json!(10.0),
+            json!(10.0),
+            json!(120.0),
+            json!(120.0)
+        ]
+    );
+    // The block gives both intervals, each under the figures it belongs to.
+    assert_eq!(block["window"]["seconds"], 30.0);
+    assert_eq!(block["job_table"]["between_reads"]["seconds"], 50.0);
+    for clock in [
+        &block["window"]["clock"],
+        &block["job_table"]["between_reads"]["clock"],
+    ] {
+        assert!(clock
+            .as_str()
+            .is_some_and(|clock| clock.contains("monotonic")));
+    }
+
+    // A job table that takes long to scan makes the reads' interval longer
+    // and changes no rate: the same counts over the same scrapes.
+    let mut slow_scans = phase(vec![counters()]);
+    slow_scans.job_table_reads_seconds = 90.0;
+    let slow = block_of(&slow_scans);
+    assert_eq!(rates(&slow), rates(&block));
+    assert_eq!(slow["window"]["seconds"], 30.0);
+    assert_eq!(slow["job_table"]["between_reads"]["seconds"], 90.0);
+    assert_eq!(slow["node"], block["node"]);
+    assert_eq!(
+        slow["server_republications"],
+        block["server_republications"]
+    );
+    assert_eq!(slow["job_deliveries"], block["job_deliveries"]);
+    // The scrapes' window is what a rate follows.
+    let mut longer_window = phase(vec![counters()]);
+    longer_window.window_seconds = 60.0;
+    assert_eq!(
+        rates(&block_of(&longer_window)),
+        [json!(6.0), json!(5.0), json!(5.0), json!(60.0), json!(60.0)]
+    );
 }
 
 #[test]
@@ -1613,6 +1691,17 @@ async fn a_debug_frontend_republishes_on_the_same_tip_only_when_the_node_churns(
             "{block}"
         );
         let window = block["window"]["seconds"].as_f64().context("window")?;
+        // The window is the scrapes' own. The job table was read before it
+        // opened and after it closed, so the reads' interval is the longer
+        // one, and no count or rate here is over that.
+        let between_reads = block["job_table"]["between_reads"]["seconds"]
+            .as_f64()
+            .context("the job-table reads' interval")?;
+        assert!(
+            window < between_reads,
+            "the window ({window} s) is the scrapes', inside the job-table reads' interval \
+             ({between_reads} s): {block}"
+        );
         assert!(
             window >= phases[0]["duration_seconds"].as_f64().context("duration")?,
             "the window holds the phase: {block}"

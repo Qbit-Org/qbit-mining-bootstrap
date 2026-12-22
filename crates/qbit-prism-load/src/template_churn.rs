@@ -168,10 +168,25 @@ pub struct TipFigure {
 }
 
 /// What one phase's window measured.
+///
+/// Two intervals, both on the harness's monotonic clock, because the
+/// figures cannot all cover one: the frontends' counters rise between their
+/// two scrapes, and the job table is read outside those, before the first
+/// and after the last. A scan of a large job table takes time, and the node
+/// goes on changing its template through it, so a count or a rate taken
+/// over the wider interval would set changes against republications that
+/// were never scraped.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PhaseChurn {
-    /// The window's length on the harness's monotonic clock.
+    /// The scrapes' interval: from just before the frontends were scraped
+    /// ahead of the phase to just after they were scraped at its end. The
+    /// node's changes and the frontends' counters are counted over it, and
+    /// every rate is divided by it.
     pub window_seconds: f64,
+    /// The job-table reads' interval: from just before the start read was
+    /// begun to just after the end read returned. It holds the window and
+    /// both scans; only the table's growth is over it.
+    pub job_table_reads_seconds: f64,
     pub node: NodeChanges,
     pub frontends: Vec<FrontendCounters>,
     /// The read before the phase's database counters were first read.
@@ -241,10 +256,17 @@ pub fn read_warnings(phase: &str, which: &str, read: &JobTableRead) -> Vec<Strin
 }
 
 const WINDOW_CLOCK: &str =
-    "the harness's monotonic clock, from just before the job table was read and the frontends' \
-     /metrics were scraped ahead of the phase to just after they were scraped and the table was \
-     read at its end; the window holds the phase and its own database counter reads, is a \
-     little longer than its duration_seconds, and every count and rate in this block is over it";
+    "the harness's monotonic clock, from just before the frontends' /metrics were scraped ahead \
+     of the phase to just after they were scraped at its end. The window holds the phase and is \
+     a little longer than its duration_seconds. The node's template changes, the frontends' \
+     republications and job deliveries, and every per_minute in this block are over it. The job \
+     table is read outside it, before and after: see job_table.between_reads";
+const JOB_TABLE_READS_CLOCK: &str =
+    "the harness's monotonic clock, from just before the start read of the job table was begun \
+     to just after the end read returned. It holds window and both scans, so it is longer than \
+     window by what the two reads and the database counter reads between them took; the two \
+     readings were taken inside it, each at its read_at on the database's clock. Only the \
+     table's growth is over this interval: no count and no rate of the node or the frontends is";
 
 fn counter_json(delta: &CounterDelta, window_seconds: f64) -> Value {
     json!({
@@ -412,8 +434,14 @@ impl PhaseChurn {
             },
             "job_table": {
                 "source": "count(*) of qbit_prism_jobs and \
-                           pg_total_relation_size('qbit_prism_jobs') in one statement at each \
-                           end of the window; read_at is the database's clock_timestamp()",
+                           pg_total_relation_size('qbit_prism_jobs') in one statement before \
+                           the window opens and one after it closes; read_at is the database's \
+                           clock_timestamp()",
+                "between_reads": {
+                    "seconds": self.job_table_reads_seconds,
+                    "unit": "seconds",
+                    "clock": JOB_TABLE_READS_CLOCK,
+                },
                 "unit": "rows, and bytes of heap, indexes and TOAST",
                 "note": "the table at two instants. Growth is rows inserted less rows expired \
                          between them, and deleting rows need not shrink the relation, so \

@@ -1811,15 +1811,14 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
             }
         }
         let replication_start = cluster::observe_replication(&side, &plan.name).await?;
-        // The template-churn window opens here and closes after the phase's
-        // last database read: the node's changes, the frontends' counters
-        // and the job table are all read over it. The job table is scanned
-        // before the phase's own counters are read here, and after them at
-        // its end. `measure::phase_database_start` and `_end` are the only
-        // way to that scan, so it cannot be placed between the two counter
-        // reads, and its WAL records, bytes and full-page images are in no
-        // preset's figures.
-        let churn_window_opened = Instant::now();
+        // The job table is scanned before the phase's own counters are read
+        // here, and after them at its end. `measure::phase_database_start`
+        // and `_end` are the only way to that scan, so it cannot be placed
+        // between the two counter reads, and its WAL records, bytes and
+        // full-page images are in no preset's figures. The two scans bound
+        // an interval of their own, wider than the scrapes': the table's
+        // growth is over it, and nothing else is.
+        let job_table_reads_opened = Instant::now();
         let measure::PhaseDatabaseStart {
             job_table: job_table_start,
             statements_reset,
@@ -1828,6 +1827,13 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
         for warning in crate::template_churn::read_warnings(&plan.name, "start", &job_table_start) {
             eprintln!("{warning}");
         }
+        // The template-churn window is the scrapes' own: it opens just
+        // before the frontends are scraped here and closes just after they
+        // are scraped at the phase's end. The frontends' counters rise
+        // between those scrapes and nowhere else, so the node's changes are
+        // counted over the same interval and every rate is divided by it. A
+        // job-table scan that takes long does not stretch it.
+        let churn_window_opened = Instant::now();
         let mut before_scrapes = Vec::new();
         for child in &frontends {
             before_scrapes
@@ -1999,6 +2005,7 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
             after_scrapes
                 .push(measure::scrape_metrics(&child.spec.instance_id, &child.metrics_url()).await);
         }
+        let churn_window_closed = Instant::now();
         let measure::PhaseDatabaseEnd {
             counters: counters_after,
             job_table: job_table_end,
@@ -2006,7 +2013,7 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
         for warning in crate::template_churn::read_warnings(&plan.name, "end", &job_table_end) {
             eprintln!("{warning}");
         }
-        let churn_window_closed = Instant::now();
+        let job_table_reads_closed = Instant::now();
         // Its totals are the phase's only if the phase's reset took, on the
         // server that is still the primary.
         let append_call = if !statements_reset {
@@ -2101,6 +2108,9 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
             template_churn: crate::template_churn::PhaseChurn {
                 window_seconds: churn_window_closed
                     .saturating_duration_since(churn_window_opened)
+                    .as_secs_f64(),
+                job_table_reads_seconds: job_table_reads_closed
+                    .saturating_duration_since(job_table_reads_opened)
                     .as_secs_f64(),
                 node: match &ctx.node {
                     RunNode::Fake(state) => crate::template_churn::NodeChanges::Fake {

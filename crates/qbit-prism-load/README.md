@@ -681,10 +681,16 @@ a tip happens `n` periods after the instant the tip was set, on the node's
 monotonic clock, whoever polls. 0, the default, is off.
 
 Every phase of the side report carries a `template_churn` block, with or
-without churn. All of it is over one window, on the harness's monotonic
-clock: from just before the frontends' `/metrics` are scraped ahead of the
-phase to just after they are scraped at its end (`window.seconds`, a little
-longer than the phase's `duration_seconds`).
+without churn. Its counts and rates are over one window, on the harness's
+monotonic clock: from just before the frontends' `/metrics` are scraped ahead
+of the phase to just after they are scraped at its end (`window.seconds`, a
+little longer than the phase's `duration_seconds`). The frontends' counters
+rise between those scrapes and nowhere else, so the node's changes are
+counted over the same interval and every `per_minute` is divided by it. The
+job table is read outside the window, before it opens and after it closes;
+`job_table.between_reads.seconds` is that wider interval, and only the
+table's growth is over it. A scan that takes long makes the second interval
+longer and changes no count and no rate.
 
 - `node`: `configured_changes_per_minute`, the rate the node was opened with;
   `template_changes`, the changes its schedule placed in the window, and the
@@ -711,8 +717,10 @@ longer than the phase's `duration_seconds`).
   are deliveries for any reason (a first job, a new tip, a difficulty change,
   a republication).
 - `job_table`: `count(*)` of `qbit_prism_jobs` and
-  `pg_total_relation_size('qbit_prism_jobs')` at each end of the window, with
-  the database's `clock_timestamp()`, and the growth between them. See below
+  `pg_total_relation_size('qbit_prism_jobs')` before the window opens and
+  after it closes, with the database's `clock_timestamp()`, the growth
+  between them, and `between_reads.seconds`, the interval that growth is
+  over. See below
   for what these two reads do to a phase's `database_counters`.
 - `tip_to_notify`: the tips minted in the phase, each with the
   `all_sessions_milliseconds` that `time_to_usable_work` already reports for
