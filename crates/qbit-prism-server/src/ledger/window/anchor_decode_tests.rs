@@ -7,7 +7,7 @@ use futures_util::future::LocalBoxFuture;
 use qbit_prism_test_gate as gate;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 
 /// How long a statement that must not wait for the anchor is given. The
@@ -75,6 +75,65 @@ impl HeldDecode {
 impl Drop for HeldDecode {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// A key no ledger lock uses, for [`HeldCommit`].
+const COMMIT_GATE: i64 = 0x616e_6368_6f72;
+
+/// The anchor, stopped inside its COMMIT with both advisory locks and the
+/// cluster row still held. A deferred constraint trigger on the cluster row,
+/// which the anchor's clock UPDATE queues, waits at COMMIT for an advisory
+/// lock this holds. Whatever a test commits while the anchor waits there is
+/// visible before the COMMIT returns, so to every statement that could
+/// follow it, wherever that statement is placed.
+struct HeldCommit(Transaction<'static, Postgres>);
+
+impl HeldCommit {
+    async fn install(pool: &PgPool) -> Result<Self> {
+        let mut gate = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(COMMIT_GATE)
+            .execute(&mut *gate)
+            .await?;
+        sqlx::raw_sql(&format!(
+            "CREATE FUNCTION hold_anchor_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock_shared({COMMIT_GATE}); RETURN NULL; END $$; \
+             CREATE CONSTRAINT TRIGGER hold_anchor_commit AFTER UPDATE ON qbit_prism_cluster \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_anchor_commit();"
+        ))
+        .execute(pool)
+        .await?;
+        Ok(Self(gate))
+    }
+
+    /// Returns once a backend waits for the gate inside a COMMIT while it
+    /// holds `ORDER_LOCK`: the anchor, with its balance rows already read.
+    async fn entered(&self, pool: &PgPool) -> Result<()> {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let committing: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_locks gate JOIN pg_locks held USING (pid) JOIN pg_stat_activity activity USING (pid) \
+                     WHERE gate.locktype='advisory' AND NOT gate.granted AND (gate.classid::bigint<<32)|gate.objid::bigint=$1 \
+                     AND held.locktype='advisory' AND held.granted AND (held.classid::bigint<<32)|held.objid::bigint=$2 \
+                     AND upper(btrim(activity.query))='COMMIT')",
+                )
+                .bind(COMMIT_GATE)
+                .bind(ORDER_LOCK)
+                .fetch_one(pool)
+                .await?;
+                if committing {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the anchor never waited inside its COMMIT")?
+    }
+
+    async fn release(self) -> Result<()> {
+        self.0.rollback().await?;
+        Ok(())
     }
 }
 
@@ -185,30 +244,40 @@ async fn the_decoded_balances_are_those_read_under_the_anchor() -> Result<()> {
         Box::pin(async move {
             seed_prior(&ledger.pool, "12345").await?;
             let revision = ledger.payout_revision().await?;
-            let held = HeldDecode::install(ledger);
+            let commit = HeldCommit::install(&ledger.pool).await?;
+            let decode = HeldDecode::install(ledger);
             let source = ledger.clone();
             let snapshot = AbortOnDropHandle::new(tokio::spawn(async move {
                 source.snapshot(100).await
             }));
-            held.entered().await?;
-            // What a landing commits, between the anchor and its decode:
-            // other balances and the next revision.
-            timeout(BOUND, async {
-                let mut landing = ledger.pool.begin().await?;
+            commit.entered(&ledger.pool).await?;
+            // Other balances, committed while the anchor is inside its
+            // COMMIT: a second read of the balances, anywhere after that
+            // COMMIT, returns these and not the anchor's. No landing can
+            // commit here, since the anchor holds SETTLEMENT_LOCK; the
+            // balance table itself is under none of the anchor's locks.
+            timeout(
+                BOUND,
                 sqlx::query("UPDATE qbit_payout_carry_forward_current SET balance_sats=67890")
-                    .execute(&mut *landing)
-                    .await?;
+                    .execute(&ledger.pool),
+            )
+            .await
+            .context("a balance change waited for the anchor inside its COMMIT")??;
+            commit.release().await?;
+            decode.entered().await?;
+            // The rest of what a landing commits, between the anchor and its
+            // decode: the next revision, which the anchor's lock on the
+            // cluster row kept out until its COMMIT returned.
+            timeout(
+                BOUND,
                 sqlx::query(
                     "UPDATE qbit_prism_cluster SET payout_revision=payout_revision+1 WHERE singleton",
                 )
-                .execute(&mut *landing)
-                .await?;
-                landing.commit().await?;
-                Ok::<_, anyhow::Error>(())
-            })
+                .execute(&ledger.pool),
+            )
             .await
-            .context("a balance change waited for the anchor while its prior balances were decoded")??;
-            held.release();
+            .context("a revision change waited for the anchor while its prior balances were decoded")??;
+            decode.release();
             let snapshot = timeout(BOUND, snapshot).await???;
             ensure!(
                 snapshot.payout_revision == revision
