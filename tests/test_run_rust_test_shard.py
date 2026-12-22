@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections import Counter
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -11,12 +13,17 @@ import tempfile
 import unittest
 from unittest import mock
 
+from scripts import run_rust_test_shard as runner
 from scripts.run_rust_test_shard import (
-    COMPACT_SCALE, DURATION_SECONDS, IGNORED, main, shard_commands, typical_seconds, workspace_targets,
+    COMPACT_SCALE, DURATION_LINE, DURATIONS_PATH, IGNORED, RUN_LINE, Durations, key, load_durations, main,
+    plan_shards, refresh_durations, shard_commands, workspace_targets,
 )
 
 
-NATIVE_SCRIPT = Path(__file__).resolve().parents[1] / "test" / "prism-native-tests.sh"
+ROOT = Path(__file__).resolve().parents[1]
+NATIVE_SCRIPT = ROOT / "test" / "prism-native-tests.sh"
+# A gated list for the fixture below: one line, naming a target it has.
+FIXTURE_GATED = "core::test::a_gated_case\n"
 
 
 def fixture_metadata():
@@ -42,11 +49,105 @@ def fixture_metadata():
     return {"packages": packages, "workspace_members": ["server", "core"]}
 
 
+def weights(seconds=None, default=20):
+    return Durations(default, dict(seconds or {}), ("1",), "2026-12-01", "2026-12-01")
+
+
+def commands(metadata, index, count, gated=frozenset(), durations=None):
+    return shard_commands(plan_shards(metadata, count, durations or weights(), set(gated)), index)
+
+
+def workspace(packages: dict) -> dict:
+    """The `cargo metadata` of a workspace.
+
+    `packages` maps a package name to its dependencies, as (name, kind,
+    rename) with kind None, "dev" or "build", and its targets, as (kind, name).
+    """
+    return {
+        "packages": [{
+            "id": name, "name": name,
+            "targets": [{"kind": [kind], "name": target} for kind, target in spec["targets"]],
+            "dependencies": [
+                {"name": dependency, "kind": kind, "rename": rename}
+                for dependency, kind, rename in spec.get("deps", [])
+            ],
+        } for name, spec in packages.items()],
+        "workspace_members": list(packages),
+    }
+
+
+def base_commands(metadata: dict) -> list[list[str]]:
+    """Every command the workspace's targets need, written out as the base
+    script built them: one ordinary command a target and, for a key of
+    IGNORED, its --ignored command."""
+    expected = []
+    for package in metadata["packages"]:
+        if package["id"] not in metadata["workspace_members"]:
+            continue
+        for target in package["targets"]:
+            kind, name = target["kind"][0], target["name"]
+            if kind == "custom-build":
+                continue
+            command = ["cargo", "test", "--locked", "-p", package["name"], f"--{kind}"] + ([] if kind == "lib" else [name])
+            expected.append(command + ["--", "--nocapture"])
+            if (package["name"], kind, name) in IGNORED:
+                profile = ["--release"] if (package["name"], kind, name) == COMPACT_SCALE else []
+                expected.append(
+                    command + profile + ["--", "--ignored", "--nocapture"] + IGNORED[package["name"], kind, name]
+                )
+    return expected
+
+
+def ran(shards) -> Counter:
+    """How often each target's ordinary command runs: (package, kind, name), the name empty for a library."""
+    return Counter(
+        (command[4], command[5][2:], "" if command[5] == "--lib" else command[6])
+        for shard in shards for command in shard if "--ignored" not in command
+    )
+
+
+def durations_document(seconds=None, default=20):
+    return {
+        "default_seconds": default,
+        "measured": {"first": "2026-12-01", "last": "2026-12-02", "logs": 1, "runs": ["1"]},
+        "seconds": dict(seconds or {}),
+    }
+
+
+@contextlib.contextmanager
+def shard_environment(metadata, gated=FIXTURE_GATED, durations=None, summary=False):
+    """Run `main` against a metadata fixture, with the two data files in a temporary directory."""
+    with tempfile.TemporaryDirectory() as directory:
+        durations_path = Path(directory) / "durations.json"
+        if durations is not None:
+            durations_path.write_text(durations if isinstance(durations, str) else json.dumps(durations), encoding="utf-8")
+        gated_path = Path(directory) / "gated.txt"
+        gated_path.write_text(gated, encoding="utf-8")
+        environment = {"GITHUB_RUN_ID": "77"}
+        if summary:
+            environment["GITHUB_STEP_SUMMARY"] = str(Path(directory) / "summary.md")
+        output = io.StringIO()
+        with (
+            mock.patch.dict("os.environ", environment),
+            mock.patch.object(runner, "DURATIONS_PATH", durations_path),
+            mock.patch.object(runner, "GATED_LIST_PATH", gated_path),
+            mock.patch.object(runner.subprocess, "check_output", return_value=json.dumps(metadata)) as check_output,
+            mock.patch.object(runner.subprocess, "run", return_value=mock.Mock(returncode=0)) as run,
+            contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()),
+        ):
+            if not summary:
+                os.environ.pop("GITHUB_STEP_SUMMARY", None)
+            yield mock.Mock(
+                run=run, check_output=check_output, output=output, durations=durations_path,
+                summary=Path(directory) / "summary.md", directory=Path(directory),
+            )
+
+
 class RustTestShardTests(unittest.TestCase):
     def test_disjoint_shards_cover_all_targets_and_keep_ignored_runs_with_owner(self):
         metadata = fixture_metadata()
-        expected = shard_commands(metadata, 0, 1)
-        shards = [shard_commands(metadata, i, 4) for i in range(4)]
+        expected = commands(metadata, 0, 1)
+        shards = [commands(metadata, i, 4) for i in range(4)]
         self.assertCountEqual([cmd for shard in shards for cmd in shard], expected)
         ordinary = [cmd for cmd in expected if "--ignored" not in cmd]
         self.assertEqual(len(ordinary), 12)
@@ -71,102 +172,553 @@ class RustTestShardTests(unittest.TestCase):
         metadata["packages"].reverse()
         for package in metadata["packages"]:
             package["targets"].reverse()
-        self.assertEqual(shards, [shard_commands(metadata, i, 4) for i in range(4)])
+        self.assertEqual(shards, [commands(metadata, i, 4) for i in range(4)])
+
+    def test_every_target_from_metadata_runs_in_exactly_one_shard(self):
+        # Packages of every relation to one another, targets of every kind,
+        # weights from zero to heavy and none at all, and a gated list that
+        # names one target: none of it decides whether a target runs.
+        kinds = lambda name: [("lib", name.replace("-", "_")), ("bin", name), ("test", "cases"), ("example", "demo"), ("bench", "speed")]
+        metadata = workspace({
+            "qbit-prism-test-gate": {"targets": [("lib", "qbit_prism_test_gate"), ("test", "process")]},
+            "uses-gate": {"deps": [("qbit-prism-test-gate", "dev", None)], "targets": kinds("uses-gate")},
+            "apart": {"targets": kinds("apart")},
+            "beside": {"deps": [("apart", None, "other-name"), ("outside-the-workspace", "dev", None)], "targets": kinds("beside")},
+            "qbit-prism-server": {"targets": [(kind, name) for _, kind, name in IGNORED] + [("test", "unlisted")]},
+        })
+        metadata["packages"].append({"id": "outside", "name": "outside-the-workspace", "targets": [{"kind": ["lib"], "name": "outside"}]})
+        targets = workspace_targets(metadata)
+        self.assertEqual(len(targets), 2 + 5 + 5 + 5 + len(IGNORED) + 1)
+        durations = weights({
+            ("apart", "test", "cases"): 0, ("uses-gate", "lib", "uses_gate"): 900, ("beside", "bench", "speed"): 450,
+            ("apart", "bin", "apart"): 3, ("qbit-prism-server", "test", "unlisted"): 0.4,
+        }, default=7)
+        gated = {("uses-gate", "cases")}
+        for count in range(1, 8):
+            with self.subTest(count=count):
+                plan = plan_shards(metadata, count, durations, gated)
+                self.assertEqual(Counter(target for shard in plan.shards for target in shard), Counter(targets))
+                shards = [shard_commands(plan, index) for index in range(count) if plan.shards[index]]
+                self.assertEqual(ran(shards), Counter(
+                    (package, kind, "" if kind == "lib" else name) for package, kind, name in targets
+                ))
+        # With more shards than targets some shard is empty, and asking for it is an error.
+        with self.assertRaisesRegex(ValueError, "no targets"):
+            shard_commands(plan_shards(metadata, len(targets) + 1, durations, gated), len(targets))
+
+    def test_the_shards_together_run_the_commands_of_every_target_and_no_other(self):
+        # Compared with every command written out from the metadata as the
+        # base script built them, so a target dropped for any reason shows.
+        kinds = lambda name: [("lib", name.replace("-", "_")), ("bin", name), ("test", "cases")]
+        metadata = workspace({
+            "qbit-prism-test-gate": {"targets": [("lib", "qbit_prism_test_gate")]},
+            "apart": {"targets": kinds("apart") + [("custom-build", "build-script-build")]},
+            "uses-gate": {"deps": [("qbit-prism-test-gate", None, None)], "targets": kinds("uses-gate")},
+            "qbit-prism-server": {"targets": [(kind, name) for _, kind, name in IGNORED] + [("test", "zz_last")]},
+        })
+        expected = base_commands(metadata)
+        self.assertEqual(len(expected), 1 + 3 + 3 + 2 * len(IGNORED) + 1)
+        for count, durations, gated in [
+            (4, weights(), set()),
+            (4, weights({("apart", "lib", "apart"): 0, ("apart", "test", "cases"): 0}), set()),
+            (3, weights({("uses-gate", "test", "cases"): 600}), {("uses-gate", "cases")}),
+            (2, weights({target: 5 for target in IGNORED}), {("qbit-prism-server", "zz_last")}),
+            (1, weights(), {("apart", "apart")}),
+        ]:
+            with self.subTest(count=count, gated=gated):
+                plan = plan_shards(metadata, count, durations, gated)
+                shards = [shard_commands(plan, index) for index in range(count)]
+                self.assertEqual(
+                    sorted(command for shard in shards for command in shard), sorted(expected),
+                )
+                for index, shard in enumerate(shards):
+                    # Name order, with an --ignored command right after its ordinary one.
+                    ordinary = [command for command in shard if "--ignored" not in command]
+                    self.assertEqual(
+                        [(command[4], command[5][2:], "" if command[5] == "--lib" else command[6]) for command in ordinary],
+                        [(package, kind, "" if kind == "lib" else name) for package, kind, name in plan.shards[index]],
+                    )
+                    self.assertEqual(plan.shards[index], sorted(plan.shards[index]))
+                    for position, command in enumerate(shard):
+                        if "--ignored" in command:
+                            prefix = [argument for argument in command[:command.index("--")] if argument != "--release"]
+                            self.assertEqual(shard[position - 1], prefix + ["--", "--nocapture"])
+
+    def test_every_target_named_in_the_gated_list_runs_in_exactly_one_shard(self):
+        listed = [f"case_{index:02}" for index in range(9)] + ["hyphen-ated"]
+        metadata = workspace({
+            "app": {"targets": [("lib", "app"), ("bin", "app")] + [("test", name) for name in listed + ["unlisted"]]},
+        })
+        # The gated list names the crate, which spells a hyphen as an
+        # underscore and is the same for a library and a binary of one name.
+        gated = {("app", name.replace("-", "_")) for name in listed} | {("app", "app")}
+        shards = [commands(metadata, i, 4, gated) for i in range(4)]
+        self.assertEqual(ran(shards), Counter(
+            [("app", "test", name) for name in listed + ["unlisted"]] + [("app", "lib", ""), ("app", "bin", "app")]
+        ))
+        # A line that names a binary no target builds is stale: an error
+        # before anything runs, in the dry run too.
+        with self.assertRaisesRegex(ValueError, "no workspace target: app::renamed, other::cases"):
+            plan_shards(metadata, 4, weights(), gated | {("app", "renamed"), ("other", "cases")})
+        # So is a list that is unsorted, repeats a line or is empty: the list
+        # is read before the first command.
+        for name, text in {
+            "a stale line": "app::renamed::a_case\n",
+            "unsorted": "app::case_01::b\napp::case_00::a\n",
+            "a repeated line": "app::case_00::a\napp::case_00::a\n",
+            "empty": "# nothing listed\n",
+        }.items():
+            with self.subTest(case=name), shard_environment(metadata, gated=text, durations=durations_document()) as shard:
+                for arguments in ([], ["--dry-run"]):
+                    with self.assertRaises(SystemExit) as stopped:
+                        main(["--shard-index", "0", "--shard-count", "1"] + arguments)
+                    self.assertEqual(stopped.exception.code, 2)
+                self.assertEqual(shard.run.call_count, 0)
+                self.assertNotIn("cargo test", shard.output.getvalue())
 
     def test_heavy_targets_spread_across_shards_and_loads_stay_balanced(self):
         # Round-robin over the sorted list put the server lib,
         # compact_runtime_scale and live_regtest on one shard (#647).
-        metadata = fixture_metadata()
-        server = metadata["packages"][0]["targets"]
-        for package, kind, name in DURATION_SECONDS:
-            if {"kind": [kind], "name": name} not in server:
-                server.append({"kind": [kind], "name": name})
-        for index in range(40):
-            server.append({"kind": ["test"], "name": f"light_{index:02}"})
-        targets = workspace_targets(metadata)
+        durations = load_durations(DURATIONS_PATH)
         count = 4
-        owners = {}
-        for index in range(count):
-            for command in shard_commands(metadata, index, count):
-                if "--ignored" in command:
-                    continue
-                package, kind = command[4], command[5][2:]
-                name = command[6] if kind != "lib" else next(
-                    target[2] for target in targets if target[:2] == (package, "lib")
-                )
-                owners[package, kind, name] = index
+        heaviest = sorted(durations.seconds, key=lambda target: (-durations.seconds[target], target))[:count]
+        packages = {}
+        for package, kind, name in list(durations.seconds) + [("qbit-prism-server", "test", f"new_{i}") for i in range(5)]:
+            packages.setdefault(package, []).append({"kind": [kind], "name": name})
+        metadata = {
+            "packages": [{"id": name, "name": name, "targets": targets} for name, targets in packages.items()],
+            "workspace_members": list(packages),
+        }
+        targets = workspace_targets(metadata)
+        plan = plan_shards(metadata, count, durations, set())
+        owners = {target: index for index, shard in enumerate(plan.shards) for target in shard}
         self.assertCountEqual(owners, targets)
-        heaviest = sorted(DURATION_SECONDS, key=typical_seconds, reverse=True)[:count]
         self.assertEqual(len({owners[target] for target in heaviest}), count)
-        loads = [sum(typical_seconds(target) for target in targets if owners[target] == index) for index in range(count)]
-        self.assertLessEqual(max(loads), max(DURATION_SECONDS.values()) + max(typical_seconds(target) for target in targets if target not in DURATION_SECONDS))
+        loads = [sum(durations.weight(target) for target in shard) for shard in plan.shards]
+        self.assertEqual(loads, plan.loads)
+        # Longest first to the lightest shard: no shard is more than one
+        # target heavier than another.
+        self.assertLessEqual(max(loads) - min(loads), max(durations.seconds.values()))
+        self.assertEqual(durations.weight(("qbit-prism-server", "test", "new_0")), durations.default)
+        # A shard runs its targets by name, the order every measured run
+        # used: live_regtest's timing-sensitive tests ran slower in the two
+        # runs that put it first in its shard.
+        for index, shard in enumerate(plan.shards):
+            self.assertEqual(shard, sorted(shard))
+            ordinary = [command for command in shard_commands(plan, index) if "--ignored" not in command]
+            self.assertEqual(
+                [(command[4], command[5][2:], command[6]) for command in ordinary],
+                [(package, kind, "--" if kind == "lib" else name) for package, kind, name in shard],
+            )
+        self.assertNotEqual(plan.shards[owners[heaviest[0]]][0], heaviest[0])
+        self.assertLessEqual(
+            max(loads) - min(loads), 0.1 * sum(loads) / count,
+            "the checked-in weights no longer balance: refresh them",
+        )
 
     def test_local_database_mode_selects_the_same_ignored_contracts(self):
         script = NATIVE_SCRIPT.read_text(encoding="utf-8").replace("\\\n", " ")
         database = script.split("\n  database)\n", 1)[1].split("\n    ;;", 1)[0]
         local = [shlex.split(line)[1:] for line in database.splitlines() if "--ignored" in line]
-        ci = [cmd for cmd in shard_commands(fixture_metadata(), 0, 1) if "--ignored" in cmd]
+        ci = [cmd for cmd in commands(fixture_metadata(), 0, 1) if "--ignored" in cmd]
         self.assertEqual(len(ci), len(IGNORED))
         self.assertCountEqual(local, ci)
 
     def test_bad_coordinates_empty_and_unknown_targets_fail_closed(self):
         for index, count in [(-1, 4), (4, 4), (0, 0), (0, -1), (12, 13)]:
             with self.subTest(index=index, count=count), self.assertRaises(ValueError):
-                shard_commands(fixture_metadata(), index, count)
+                commands(fixture_metadata(), index, count)
         with self.assertRaises(ValueError):
-            shard_commands({"packages": [], "workspace_members": []}, 0, 1)
+            commands({"packages": [], "workspace_members": []}, 0, 1)
         metadata = fixture_metadata()
         metadata["packages"][0]["targets"][0]["kind"] = ["unknown"]
         with self.assertRaises(ValueError):
             workspace_targets(metadata)
+        for arguments in (["--shard-index", "0"], ["--shard-count", "4"], [], ["--refresh-durations", "log", "--dry-run"],
+                          ["--refresh-durations", "log", "--shard-index", "0", "--shard-count", "4"]):
+            with self.subTest(arguments=arguments), shard_environment(fixture_metadata()) as shard:
+                with self.assertRaises(SystemExit) as stopped:
+                    main(arguments)
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertEqual(shard.run.call_count, 0)
 
     def test_dry_run_and_execution_use_identical_commands(self):
         metadata = fixture_metadata()
+        expected = commands(metadata, 2, 4, {("core", "test")})
         for dry_run in [True, False]:
-            with (
-                mock.patch("scripts.run_rust_test_shard.subprocess.check_output", return_value=json.dumps(metadata)),
-                mock.patch("scripts.run_rust_test_shard.subprocess.run") as run,
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
+            with shard_environment(metadata, durations=durations_document()) as shard:
                 args = ["--shard-index", "2", "--shard-count", "4"]
                 self.assertEqual(main(args + (["--dry-run"] if dry_run else [])), 0)
-                self.assertEqual(
-                    [call.args[0] for call in run.call_args_list],
-                    [] if dry_run else shard_commands(metadata, 2, 4),
-                )
-                for call in run.call_args_list:
-                    self.assertTrue(call.kwargs["check"])
+                self.assertEqual([call.args[0] for call in shard.run.call_args_list], [] if dry_run else expected)
+                printed = [line for line in shard.output.getvalue().splitlines() if line.startswith("cargo ")]
+                self.assertEqual(printed, [shlex.join(command) for command in expected])
+
+    def test_the_dry_run_says_what_is_measured_and_what_is_defaulted(self):
+        metadata = workspace({
+            "app": {"targets": [("test", "measured"), ("test", "new")]},
+            "apart": {"targets": [("lib", "apart")]},
+        })
+        document = durations_document({"app::test::measured": 300, "app::test::gone": 5}, default=40)
+        document["spread"] = {"app::test::measured": {"fastest": 200, "slowest": 610, "samples": 7}}
+        with shard_environment(metadata, gated="app::measured::a_case\n", durations=document) as shard:
+            self.assertEqual(main(["--shard-index", "0", "--shard-count", "1", "--dry-run"]), 0)
+            printed = shard.output.getvalue().splitlines()
+        self.assertEqual(printed[:2], [
+            "# shard 0 of 1: 3 of 3 targets, predicted 380 s", "# predicted seconds per shard: 380; spread 0",
+        ])
+        self.assertTrue(printed[2].startswith("# weights: ") and "2026-12-01 to 2026-12-02 in runs 1" in printed[2])
+        self.assertEqual(printed[3:], [
+            "# 2 of this shard's targets have no measurement and weigh the default 40 s",
+            "# this shard's targets and their seconds:",
+            "#   apart::lib::apart: 40 s (default, not measured)",
+            "#   app::test::measured: 300 s (measured, 200 to 610 s over 7 samples)",
+            "#   app::test::new: 40 s (default, not measured)",
+            "cargo test --locked -p apart --lib -- --nocapture",
+            "cargo test --locked -p app --test measured -- --nocapture",
+            "cargo test --locked -p app --test new -- --nocapture",
+        ])
 
     def test_job_summary_records_each_command_duration_even_on_failure(self):
         metadata = fixture_metadata()
-        commands = shard_commands(metadata, 2, 4)
-        with tempfile.TemporaryDirectory() as directory:
-            summary = Path(directory) / "summary.md"
-            with (
-                mock.patch.dict("os.environ", {"GITHUB_STEP_SUMMARY": str(summary)}),
-                mock.patch("scripts.run_rust_test_shard.subprocess.check_output", return_value=json.dumps(metadata)),
-                mock.patch("scripts.run_rust_test_shard.subprocess.run") as run,
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
-                run.side_effect = [None, subprocess.CalledProcessError(101, ["cargo"])]
-                self.assertEqual(main(["--shard-index", "2", "--shard-count", "4"]), 101)
-                self.assertEqual(main(["--shard-index", "2", "--shard-count", "4", "--dry-run"]), 0)
-            lines = summary.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(lines[:2], ["| Command | Seconds |", "| --- | ---: |"])
-        self.assertEqual(len(lines), 4)
-        for line, command in zip(lines[2:], commands):
-            self.assertRegex(line, rf"^\| `{re.escape(shlex.join(command))}` \| \d+ \|$")
+        expected = commands(metadata, 2, 4, {("core", "test")})
+        self.assertGreater(len(expected), 2)
+        results = ["passed", "failed"] + ["passed"] * (len(expected) - 2)
+        with shard_environment(metadata, durations=durations_document(), summary=True) as shard:
+            shard.run.side_effect = [mock.Mock(returncode=101 * (result == "failed")) for result in results]
+            self.assertEqual(main(["--shard-index", "2", "--shard-count", "4"]), 101)
+            first = shard.summary.read_text(encoding="utf-8")
+            self.assertEqual(main(["--shard-index", "2", "--shard-count", "4", "--dry-run"]), 0)
+            self.assertEqual(shard.summary.read_text(encoding="utf-8"), first)
+        lines = first.splitlines()
+        table = lines.index("| Command | Seconds | Result |")
+        self.assertEqual(lines[table + 1], "| --- | ---: | --- |")
+        rows = lines[table + 2:table + 2 + len(expected)]
+        for row, command, result in zip(rows, expected, results, strict=True):
+            self.assertRegex(row, rf"^\| `{re.escape(shlex.join(command))}` \| \d+ \| {result} \|$")
+        self.assertIn(f"failed with status 101: {shlex.join(expected[1])}", lines)
+        self.assertFalse(any("left to" in line for line in lines))
+        self.assertTrue(any(line.startswith("predicted seconds per shard: ") for line in lines))
 
-    def test_cargo_failure_stops_shard_and_preserves_nonzero_status(self):
-        for phase in ["metadata", "tests"]:
-            with (
-                mock.patch("scripts.run_rust_test_shard.subprocess.check_output", return_value=json.dumps(fixture_metadata())) as metadata,
-                mock.patch("scripts.run_rust_test_shard.subprocess.run") as run,
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
-                (metadata if phase == "metadata" else run).side_effect = subprocess.CalledProcessError(101, ["cargo"])
-                self.assertEqual(main(["--shard-index", "0", "--shard-count", "1"]), 101)
-                self.assertEqual(run.call_count, 0 if phase == "metadata" else 1)
+    def test_a_failing_target_does_not_stop_the_shard(self):
+        metadata = fixture_metadata()
+        expected = commands(metadata, 0, 1, {("core", "test")})
+        self.assertGreater(len(expected), 8)
+        for statuses, exit_status in [
+            ({2: 101, 5: 3}, 101), ({5: 3, 6: 101}, 3), ({len(expected) - 1: 7}, 7), ({0: 9}, 9),
+            ({1: -9, 4: 5}, 1), ({}, 0),
+        ]:
+            with self.subTest(statuses=statuses), shard_environment(metadata, durations=durations_document()) as shard:
+                shard.run.side_effect = [mock.Mock(returncode=statuses.get(index, 0)) for index in range(len(expected))]
+                self.assertEqual(main(["--shard-index", "0", "--shard-count", "1"]), exit_status)
+                self.assertEqual([call.args[0] for call in shard.run.call_args_list], expected)
+                printed = shard.output.getvalue().splitlines()
+            durations = [DURATION_LINE.fullmatch(line) for line in printed if line.startswith("rust-test-shard-duration:")]
+            self.assertEqual(
+                [matched[1] for matched in durations],
+                ["failed" if index in statuses else "passed" for index in range(len(expected))],
+            )
+            closing = printed[printed.index(next(line for line in printed if line.startswith("rust-test-shard: shard 0 took"))):]
+            self.assertTrue(closing[0].endswith(f"{len(statuses)} failed"), closing[0])
+            self.assertEqual(closing[1:], [
+                f"rust-test-shard: failed with status {status}: {shlex.join(expected[index])}"
+                for index, status in sorted(statuses.items())
+            ])
+
+    def test_a_cargo_metadata_failure_ends_the_run_at_once(self):
+        with shard_environment(fixture_metadata(), durations=durations_document()) as shard:
+            shard.check_output.side_effect = subprocess.CalledProcessError(101, ["cargo"])
+            self.assertEqual(main(["--shard-index", "0", "--shard-count", "1"]), 101)
+            self.assertEqual(shard.run.call_count, 0)
+            self.assertEqual(main(["--refresh-durations", str(shard.directory / "log")]), 101)
+            self.assertEqual(json.loads(shard.durations.read_text(encoding="utf-8")), durations_document())
+
+    def test_a_missing_or_malformed_durations_file_is_an_error(self):
+        good = durations_document({"core::test::test": 30})
+        cases = {
+            "missing": None,
+            "not JSON": "{",
+            "not UTF-8": b"\xff\xfe",
+            "a list": [],
+            "no default": {name: value for name, value in good.items() if name != "default_seconds"},
+            "no seconds": {name: value for name, value in good.items() if name != "seconds"},
+            "no measured": {name: value for name, value in good.items() if name != "measured"},
+            "no runs": good | {"measured": good["measured"] | {"runs": []}},
+            "a bad date": good | {"measured": good["measured"] | {"first": "yesterday"}},
+            "a text default": good | {"default_seconds": "20"},
+            "a true default": good | {"default_seconds": True},
+            "a zero default": good | {"default_seconds": 0},
+            "a negative weight": good | {"seconds": {"core::test::test": -1}},
+            "a null weight": good | {"seconds": {"core::test::test": None}},
+            "a bad key": good | {"seconds": {"core::test": 5}},
+            "a bad kind": good | {"seconds": {"core::unit::test": 5}},
+            "seconds as a list": good | {"seconds": [5]},
+            "an infinite weight": json.dumps(good).replace("30", "Infinity"),
+            "a weight that is not a number": json.dumps(good).replace("30", "NaN"),
+            "a spread that is a list": good | {"spread": []},
+            "a spread of an unweighed target": good | {"spread": {"core::lib::lib": {"fastest": 1, "slowest": 90, "samples": 3}}},
+            "a spread without its samples": good | {"spread": {"core::test::test": {"fastest": 1, "slowest": 90}}},
+            "a spread of one sample": good | {"spread": {"core::test::test": {"fastest": 1, "slowest": 90, "samples": 1}}},
+            "a spread with a text sample": good | {"spread": {"core::test::test": {"fastest": "1", "slowest": 90, "samples": 3}}},
+            "a weight outside its spread": good | {"spread": {"core::test::test": {"fastest": 40, "slowest": 90, "samples": 3}}},
+            "a repeated key": json.dumps(good).replace('"core::test::test": 30', '"core::test::test": 30, "core::test::test": 31'),
+        }
+        for name, document in cases.items():
+            with self.subTest(case=name), shard_environment(fixture_metadata()) as shard:
+                if isinstance(document, bytes):
+                    shard.durations.write_bytes(document)
+                elif document is not None:
+                    shard.durations.write_text(document if isinstance(document, str) else json.dumps(document), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "durations"):
+                    load_durations(shard.durations)
+                for arguments in ([], ["--dry-run"]):
+                    with self.assertRaises(SystemExit) as stopped:
+                        main(["--shard-index", "0", "--shard-count", "1"] + arguments)
+                    self.assertEqual(stopped.exception.code, 2)
+                self.assertEqual(shard.run.call_count, 0)
+                self.assertNotIn("cargo test", shard.output.getvalue())
+        with shard_environment(fixture_metadata(), durations=good | {"seconds": {"core::test::test": 0}}) as shard:
+            loaded = load_durations(shard.durations)
+        self.assertEqual(loaded.weight(("core", "test", "test")), 0)
+        self.assertEqual(loaded.weight(("core", "lib", "lib")), 20)
+        self.assertEqual((loaded.runs, loaded.first, loaded.last), (("1",), "2026-12-01", "2026-12-02"))
+        self.assertEqual(loaded.spread, {})
+        spread = {"core::test::test": {"fastest": 12, "slowest": 95, "samples": 4}}
+        with shard_environment(fixture_metadata(), durations=good | {"spread": spread}) as shard:
+            self.assertEqual(load_durations(shard.durations).spread, {("core", "test", "test"): (12, 95, 4)})
+
+    def test_the_checked_in_durations_name_their_runs(self):
+        durations = load_durations(DURATIONS_PATH)
+        document = json.loads(DURATIONS_PATH.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(durations.runs), 5)
+        self.assertEqual(list(document["seconds"]), sorted(document["seconds"]))
+        self.assertEqual(document["measured"]["runs"], sorted(document["measured"]["runs"]))
+        for target in IGNORED:
+            self.assertIn(target, durations.seconds)
+        # The refresh writes the spread; the loader accepts what it wrote.
+        self.assertEqual(
+            {key(target): {"fastest": low, "slowest": high, "samples": count}
+             for target, (low, high, count) in durations.spread.items()},
+            document["spread"],
+        )
+        self.assertIn(("qbit-prism-server", "test", "live_regtest"), durations.spread)
+
+    def refresh(self, logs: dict[str, list[str]], metadata=None):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = []
+            for name, lines in logs.items():
+                paths.append(Path(directory) / name)
+                paths[-1].write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+            target = Path(directory) / "durations.json"
+            report = refresh_durations(paths, metadata or fixture_metadata(), target)
+            text = target.read_text(encoding="utf-8")
+            reversed_report = refresh_durations(paths[::-1], metadata or fixture_metadata(), target)
+            self.assertEqual(target.read_text(encoding="utf-8"), text)
+            self.assertEqual(reversed_report, report)
+            self.assertEqual(load_durations(target).seconds, {
+                tuple(name.split("::")): seconds for name, seconds in json.loads(text)["seconds"].items()
+            })
+            return json.loads(text), report
+
+    def test_refresh_sums_both_runs_of_a_target_and_drops_unknown_targets(self):
+        scale = key(COMPACT_SCALE)
+        document, report = self.refresh({
+            "a.log": [
+                "rust-test-shard-run: run=11 shard=0/2 date=2026-12-03",
+                "cargo test --locked -p core --lib -- --nocapture",
+                "rust-test-shard-duration: passed 10.4 core::lib::lib ordinary",
+                f"rust-test-shard-duration: passed 100.0 {scale} ordinary",
+                "test output between the two",
+                f"rust-test-shard-duration: passed 40.0 {scale} ignored",
+                "rust-test-shard-duration: passed 99.0 core::test::deleted ordinary",
+                # A test that ends its output without a newline glues the line to it.
+                "test output without an endrust-test-shard-duration: passed 5.0 core::bin::bin ordinary",
+                # An --ignored run of a target that has no such selection is not part of its weight.
+                "rust-test-shard-duration: passed 500.0 core::bin::bin ignored",
+            ],
+            "b.log": [
+                "rust-test-shard-run: run=12 shard=0/1 date=2026-12-01",
+                "rust-test-shard-duration: passed 30.0 core::lib::lib ordinary",
+                f"rust-test-shard-duration: passed 120.0 {scale} ordinary",
+                f"rust-test-shard-duration: passed 60.0 {scale} ignored",
+                "rust-test-shard-duration: passed 98.0 core::test::deleted ordinary",
+            ],
+            "c.log": [
+                "rust-test-shard-run: run=11 shard=1/2 date=2026-12-03",
+                "rust-test-shard-duration: passed 20.0 core::lib::lib ordinary",
+                f"rust-test-shard-duration: passed 200.0 {scale} ordinary",
+                f"rust-test-shard-duration: passed 70.0 {scale} ignored",
+                "rust-test-shard-duration: passed 1.0 core::example::example ordinary.",
+                "rust-test-shard-duration: passed 1.0 core::example::example ordinary trailing",
+                "rust-test-shard-duration: passed fast core::example::example ordinary",
+            ],
+        })
+        # Medians of 10.4, 30 and 20; of 140, 180 and 270; and the one 5.
+        self.assertEqual(document["seconds"], {"core::bin::bin": 5, "core::lib::lib": 20, scale: 180})
+        self.assertEqual(document["default_seconds"], 20)
+        # 140, 180 and 270 s differ by more than a minute; 10.4, 30 and 20 s do not.
+        self.assertEqual(document["spread"], {scale: {"fastest": 140, "slowest": 270, "samples": 3}})
+        self.assertEqual(document["measured"], {"first": "2026-12-01", "last": "2026-12-03", "logs": 3, "runs": ["11", "12"]})
+        self.assertIn("do not edit by hand", document["about"])
+        self.assertTrue(report[0].startswith("wrote 3 of 12 workspace targets from 3 logs of 2 runs to "), report[0])
+        self.assertEqual(report[1], "dropped 1 targets that no longer exist: core::test::deleted")
+        self.assertTrue(report[2].startswith("9 workspace targets have no weight from these logs"), report[2])
+
+    def test_refresh_ignores_the_duration_of_a_failed_command(self):
+        scale = key(COMPACT_SCALE)
+        header = "rust-test-shard-run: run={} shard=0/1 date=2026-12-03"
+        document, report = self.refresh({
+            "a.log": [
+                header.format(21),
+                "rust-test-shard-duration: failed 0.3 core::lib::lib ordinary",
+                # The ordinary run passed and the --ignored run died: no sample.
+                f"rust-test-shard-duration: passed 100.0 {scale} ordinary",
+                f"rust-test-shard-duration: failed 1.0 {scale} ignored",
+                "rust-test-shard-duration: failed 2.0 core::bin::bin ordinary",
+                "rust-test-shard-duration: passed 8.0 core::test::test ordinary",
+            ],
+            "b.log": [
+                header.format(22),
+                "rust-test-shard-duration: passed 50.0 core::lib::lib ordinary",
+                # A log cut off before the --ignored run gives no sample either.
+                f"rust-test-shard-duration: passed 110.0 {scale} ordinary",
+                "rust-test-shard-duration: passed 6.0 core::test::test ordinary",
+            ],
+            "c.log": [
+                header.format(23),
+                f"rust-test-shard-duration: passed 120.0 {scale} ordinary",
+                f"rust-test-shard-duration: passed 30.0 {scale} ignored",
+            ],
+        })
+        self.assertEqual(document["seconds"], {"core::lib::lib": 50, "core::test::test": 7, scale: 150})
+        self.assertEqual(len(report), 2)
+        self.assertTrue(report[1].startswith(
+            "9 workspace targets have no weight from these logs and weigh the default: "
+        ), report[1])
+        self.assertIn(" core::bin::bin (only failed or incomplete runs)", report[1])
+        self.assertNotIn("core::lib::lib", report[1])
+
+    def test_refresh_refuses_logs_that_cannot_be_attributed_or_measure_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "durations.json"
+            target.write_text("kept", encoding="utf-8")
+            log = Path(directory) / "shard.log"
+            for lines, message in [
+                (["rust-test-shard-duration: passed 5.0 core::lib::lib ordinary"], "does not say which run"),
+                (["rust-test-shard-run: run=1 shard=0/1 date=2026-12-03"], "no passed duration"),
+                (["rust-test-shard-run: run=1 shard=0/1 date=2026-12-03",
+                  "rust-test-shard-duration: failed 5.0 core::lib::lib ordinary"], "no passed duration"),
+                (["rust-test-shard-run: run=1 shard=0/1 date=2026-12-03",
+                  "rust-test-shard-duration: passed 5.0 core::test::deleted ordinary"], "no passed duration"),
+                (["rust-test-shard-run: run=1 shard=0/1 date=2026-12-03",
+                  "rust-test-shard-run: run=2 shard=0/1 date=2026-12-03",
+                  "rust-test-shard-duration: passed 5.0 core::lib::lib ordinary"], "one shard at a time"),
+                (["rust-test-shard-run: run=1 shard=4/4 date=2026-12-03",
+                  "rust-test-shard-duration: passed 5.0 core::lib::lib ordinary"], "shard 4 of 4"),
+            ]:
+                log.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+                with self.subTest(lines=lines), self.assertRaisesRegex(ValueError, message):
+                    refresh_durations([log], fixture_metadata(), target)
+                self.assertEqual(target.read_text(encoding="utf-8"), "kept")
+            with self.assertRaisesRegex(ValueError, "cannot read the shard log"):
+                refresh_durations([Path(directory) / "absent.log"], fixture_metadata(), target)
+            self.assertEqual(target.read_text(encoding="utf-8"), "kept")
+
+    def test_refresh_refuses_logs_that_do_not_cover_every_shard_of_a_run(self):
+        # The file is rewritten whole: from the logs of two of four shards the
+        # heavy target of a third would silently weigh the default.
+        def log(run, shard, count, *targets):
+            return [f"rust-test-shard-run: run={run} shard={shard}/{count} date=2026-12-03"] + [
+                f"rust-test-shard-duration: passed 5.0 {target} ordinary" for target in targets
+            ]
+        cases = {
+            "two of four shards": (
+                {"a.log": log(7, 0, 4, "core::lib::lib"), "b.log": log(7, 2, 4, "core::bin::bin")},
+                "do not cover run 7: of its 4 shards, 1 and 3 missing",
+            ),
+            "one run whole, another in part": (
+                {"a.log": log(7, 0, 1, "core::lib::lib"), "b.log": log(8, 1, 2, "core::bin::bin")},
+                "do not cover run 8: of its 2 shards, 0 missing",
+            ),
+            "one shard twice": (
+                {"a.log": log(7, 0, 2, "core::lib::lib"), "b.log": log(7, 0, 2, "core::lib::lib"),
+                 "c.log": log(7, 1, 2, "core::bin::bin")},
+                "are both shard 0 of run 7",
+            ),
+            "logs that disagree on the number of shards": (
+                {"a.log": log(7, 0, 2, "core::lib::lib"), "b.log": log(7, 1, 3, "core::bin::bin")},
+                "disagree on its number of shards",
+            ),
+        }
+        for name, (logs, message) in cases.items():
+            with self.subTest(case=name), shard_environment(fixture_metadata(), durations=durations_document()) as shard:
+                paths = []
+                for file_name, lines in logs.items():
+                    paths.append(shard.directory / file_name)
+                    paths[-1].write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+                kept = shard.durations.read_text(encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, message):
+                    refresh_durations(paths, fixture_metadata(), shard.durations)
+                with self.assertRaises(SystemExit) as stopped:
+                    main(["--refresh-durations"] + [str(path) for path in paths])
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertEqual(shard.durations.read_text(encoding="utf-8"), kept)
+        # Every shard of every run: accepted, in any order.
+        document, report = self.refresh({
+            "a.log": log(7, 1, 2, "core::bin::bin"), "b.log": log(8, 0, 1, "core::lib::lib"),
+            "c.log": log(7, 0, 2, "core::lib::lib"),
+        })
+        self.assertEqual(document["seconds"], {"core::bin::bin": 5, "core::lib::lib": 5})
+        self.assertEqual(document["measured"]["runs"], ["7", "8"])
+
+    def test_refresh_names_every_workspace_target_it_has_no_weight_for(self):
+        # The logs cover the run, and still not every target gets a weight:
+        # one is new since the run, one failed, one line is unreadable.
+        metadata = workspace({"app": {"targets": [
+            ("lib", "app"), ("test", "measured"), ("test", "new_since_the_run"), ("test", "failed"),
+            ("test", "garbled"), ("test", "zero"),
+        ]}})
+        document, report = self.refresh({"a.log": [
+            "rust-test-shard-run: run=9 shard=0/1 date=2026-12-03",
+            "rust-test-shard-duration: passed 300.0 app::test::measured ordinary",
+            "rust-test-shard-duration: passed 0.2 app::test::zero ordinary",
+            "rust-test-shard-duration: failed 4.0 app::test::failed ordinary",
+            "rust-test-shard-duration: passed 4.0 app::test::garbled ordinary and more on the line",
+            "rust-test-shard-duration: passed 8.0 app::lib::app ordinary",
+        ]}, metadata)
+        self.assertEqual(document["seconds"], {"app::lib::app": 8, "app::test::measured": 300, "app::test::zero": 0})
+        self.assertEqual(report, [
+            report[0],
+            "3 workspace targets have no weight from these logs and weigh the default: app::test::failed (only failed"
+            " or incomplete runs) app::test::garbled (no duration line) app::test::new_since_the_run (no duration line)",
+        ])
+        self.assertTrue(report[0].startswith("wrote 3 of 6 workspace targets from 1 logs of 1 runs to "), report[0])
+        self.assertTrue(report[0].endswith("; default 8 s"), report[0])
+        # A default is never zero: nothing would weigh anything.
+        document, report = self.refresh({"a.log": [
+            "rust-test-shard-run: run=9 shard=0/1 date=2026-12-03",
+            "rust-test-shard-duration: passed 0.2 app::test::zero ordinary",
+            "rust-test-shard-duration: passed 0.4 app::lib::app ordinary",
+        ]}, metadata)
+        self.assertEqual((document["seconds"], document["default_seconds"]), ({"app::lib::app": 0, "app::test::zero": 0}, 1))
+
+    def test_a_shard_log_is_what_the_refresh_reads(self):
+        metadata = fixture_metadata()
+        expected = commands(metadata, 0, 1, {("core", "test")})
+        failing = next(index for index, command in enumerate(expected) if command[5:7] == ["--test", "new_contract"])
+        with shard_environment(metadata, durations=durations_document()) as shard:
+            shard.run.side_effect = [mock.Mock(returncode=int(index == failing)) for index in range(len(expected))]
+            self.assertEqual(main(["--shard-index", "0", "--shard-count", "1"]), 1)
+            log = shard.directory / "shard.log"
+            log.write_text(shard.output.getvalue(), encoding="utf-8")
+            header = RUN_LINE.fullmatch(shard.output.getvalue().splitlines()[0])
+            self.assertEqual((header[1], header[2], header[3]), ("77", "0", "1"))
+            self.assertEqual(main(["--refresh-durations", str(log)]), 0)
+            document = json.loads(shard.durations.read_text(encoding="utf-8"))
+            self.assertEqual(shard.run.call_count, len(expected))
+        measured = {tuple(name.split("::")) for name in document["seconds"]}
+        self.assertEqual(measured, set(workspace_targets(metadata)) - {("qbit-prism-server", "test", "new_contract")})
+        self.assertEqual(document["measured"]["runs"], ["77"])
+        self.assertEqual(document["measured"]["first"], header[4])
 
 
 if __name__ == "__main__":
