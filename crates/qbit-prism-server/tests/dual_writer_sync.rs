@@ -4900,3 +4900,298 @@ async fn recovery_stopped_partway_still_meets_a_conflict_it_committed() -> Resul
     })
     .await
 }
+
+/// The streams of the lag gauges.
+const LAG_STREAMS: [&str; 4] = ["shares", "blocks", "prepared", "roles"];
+
+/// The sample line of `series` in a scrape; a scrape without it is an error,
+/// never a zero.
+fn sample_line<'a>(scrape: &'a str, series: &str) -> Result<&'a str> {
+    scrape
+        .lines()
+        .find(|line| {
+            line.strip_prefix(series)
+                .is_some_and(|rest| rest.starts_with(' '))
+        })
+        .with_context(|| format!("no sample of {series} in {scrape}"))
+}
+
+fn sample_value(scrape: &str, series: &str) -> Result<f64> {
+    let line = sample_line(scrape, series)?;
+    line.rsplit(' ')
+        .next()
+        .and_then(|value| value.parse().ok())
+        .with_context(|| format!("no value in {line}"))
+}
+
+/// What a scrape says of the peer sync's lag: each stream's
+/// `(lag_rows, lag_seconds)` in [`LAG_STREAMS`]' order, and whether the peer
+/// was reachable. `when` labels the sample lines it prints, which a run with
+/// `--nocapture` shows.
+fn lag_reading(scrape: &str, when: &str) -> Result<(Vec<(f64, f64)>, bool)> {
+    let mut streams = Vec::new();
+    for stream in LAG_STREAMS {
+        let rows = format!("qbit_prism_peer_sync_lag_rows{{stream=\"{stream}\"}}");
+        let seconds = format!("qbit_prism_peer_sync_lag_seconds{{stream=\"{stream}\"}}");
+        println!(
+            "[peer-sync lag] {when}: {} | {}",
+            sample_line(scrape, &seconds)?,
+            sample_line(scrape, &rows)?
+        );
+        streams.push((
+            sample_value(scrape, &rows)?,
+            sample_value(scrape, &seconds)?,
+        ));
+    }
+    let reachable = "qbit_prism_peer_sync_peer_reachable";
+    println!(
+        "[peer-sync lag] {when}: {}",
+        sample_line(scrape, reachable)?
+    );
+    Ok((streams, sample_value(scrape, reachable)? == 1.0))
+}
+
+/// Close `url`'s database to new connections and end every session on it,
+/// waiting until none is left: a sync's pooled connection to it is dead by
+/// then, so no pass can still read it.
+async fn cut_database_off(admin: &PgPool, url: &str) -> Result<()> {
+    let database = database_of(url)?;
+    sqlx::query(&format!(
+        "ALTER DATABASE {database} ALLOW_CONNECTIONS false"
+    ))
+    .execute(admin)
+    .await?;
+    for _ in 0..200 {
+        let left: i64 = sqlx::query_scalar(
+            "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity \
+             WHERE datname=$1 AND pid<>pg_backend_pid()",
+        )
+        .bind(&database)
+        .fetch_one(admin)
+        .await?;
+        if left == 0 {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    anyhow::bail!("sessions on {database} outlived pg_terminate_backend")
+}
+
+/// #975: the lag of a stream that was caught up when the peer went away
+/// keeps growing for as long as the peer cannot be reached. Its `lag_rows`
+/// stays the last reading, 0, beside `peer_reachable` 0, and its
+/// `lag_seconds` is the time since the pass that last found it caught up,
+/// not zero and not the time since start; when the peer answers again and
+/// the stream is still caught up, it reads 0 again.
+#[tokio::test]
+async fn the_lag_grows_while_the_peer_is_unreachable() -> Result<()> {
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    pair(&raw, async |pair| {
+        append(&pair.a, &["lag-1", "lag-2"]).await?;
+        let (mut on_b, metrics) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+        pass_until(&mut on_b, async |_| {
+            Ok(shares_of(&pair.b.pool, 0).await?.len() == 2)
+        })
+        .await?;
+        // The sync has run for a while when its streams are last found
+        // caught up, so the time since start lies above the bounds below.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let before_last_pass = std::time::Instant::now();
+        let report = on_b.pass().await?;
+        let after_last_pass = std::time::Instant::now();
+        ensure!(
+            report.reached_peer && report.refused.is_none() && report.failed_streams.is_empty(),
+            "{report:?}"
+        );
+        let (before, reachable) = lag_reading(&metrics.render(), "before the outage")?;
+        ensure!(
+            reachable && before.iter().all(|lag| *lag == (0.0, 0.0)),
+            "{before:?}"
+        );
+
+        cut_database_off(&pair.b.pool, &pair.a_url).await?;
+        let outage = async {
+            let mut readings: Vec<Vec<(f64, f64)>> = Vec::new();
+            while readings.len() < 2 {
+                // Every stream was last caught up inside the last pass that
+                // read the peer, so its lag lies between these two.
+                let at_least = after_last_pass.elapsed().as_secs_f64();
+                if let Ok(report) = on_b.pass().await {
+                    ensure!(!report.reached_peer, "the peer answered: {report:?}");
+                }
+                let at_most = before_last_pass.elapsed().as_secs_f64();
+                let when = format!("during the outage, reading {}", readings.len() + 1);
+                let (streams, reachable) = lag_reading(&metrics.render(), &when)?;
+                ensure!(!reachable, "the peer reads reachable during the outage");
+                for (stream, (rows, seconds)) in LAG_STREAMS.iter().zip(&streams) {
+                    ensure!(
+                        *rows == 0.0,
+                        "{stream}: the last reading was 0 rows, not {rows}"
+                    );
+                    ensure!(
+                        (at_least..=at_most).contains(seconds),
+                        "{stream}: {seconds} s is not the time since it was last caught up \
+                         ({at_least} to {at_most} s)"
+                    );
+                }
+                readings.push(streams);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // The second pass published at least that 50 ms after the first.
+            for (stream, (first, second)) in
+                LAG_STREAMS.iter().zip(readings[0].iter().zip(&readings[1]))
+            {
+                ensure!(
+                    second.1 >= first.1 + 0.04,
+                    "{stream}: the lag did not grow with the outage: {} s then {} s",
+                    first.1,
+                    second.1
+                );
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        sqlx::query(&format!(
+            "ALTER DATABASE {} ALLOW_CONNECTIONS true",
+            database_of(&pair.a_url)?
+        ))
+        .execute(&pair.b.pool)
+        .await?;
+        outage?;
+        // The peer is back and nothing was written meanwhile: caught up, a
+        // real zero again.
+        let report = on_b.pass().await?;
+        ensure!(
+            report.reached_peer && report.refused.is_none() && report.failed_streams.is_empty(),
+            "{report:?}"
+        );
+        let (after, reachable) = lag_reading(&metrics.render(), "after the peer returned")?;
+        ensure!(
+            reachable && after.iter().all(|lag| *lag == (0.0, 0.0)),
+            "{after:?}"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// A zero lag is a measurement, and stays one: a stream that is behind on a
+/// pass that read the peer reports the rows left and a lag above zero, and
+/// once a pass has read it to its end with nothing left, it reports exactly
+/// 0 seconds, on that pass and on every later pass that reads the peer and
+/// finds it so, however long the sync has run.
+#[tokio::test]
+async fn a_caught_up_stream_reports_no_lag() -> Result<()> {
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    pair(&raw, async |pair| {
+        append(&pair.a, &["zero-1", "zero-2", "zero-3"]).await?;
+        // One share a pass: the first pass leaves two on the peer.
+        let (mut on_b, metrics) = sync_in_batches(&pair.b, NodeIndex::B, &pair.a_url, 1);
+        let report = on_b.pass().await?;
+        ensure!(report.reached_peer && report.more, "{report:?}");
+        let (behind, reachable) = lag_reading(&metrics.render(), "behind")?;
+        ensure!(
+            reachable && behind[0].0 == 2.0 && behind[0].1 > 0.0,
+            "{behind:?}"
+        );
+        pass_until(&mut on_b, async |report| {
+            Ok(!report.more && shares_of(&pair.b.pool, 0).await?.len() == 3)
+        })
+        .await?;
+        for pass in 1..=3 {
+            let (streams, reachable) =
+                lag_reading(&metrics.render(), &format!("caught up, pass {pass}"))?;
+            ensure!(
+                reachable && streams.iter().all(|lag| *lag == (0.0, 0.0)),
+                "pass {pass}: {streams:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let report = on_b.pass().await?;
+            ensure!(
+                report.reached_peer && report.refused.is_none() && report.failed_streams.is_empty(),
+                "{report:?}"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// A pass that reaches the peer and refuses it reads no stream, so a stream
+/// that was caught up before does not report a zero lag from it: the lag
+/// grows for as long as the refusal lasts, beside `peer_reachable` 1 and the
+/// refusal's reason, and is 0 again on the pass that syncs.
+#[tokio::test]
+async fn the_lag_grows_while_the_peer_is_refused() -> Result<()> {
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    pair(&raw, async |pair| {
+        append(&pair.a, &["refused-lag"]).await?;
+        let (mut on_b, metrics) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+        pass_until(&mut on_b, async |_| {
+            Ok(shares_of(&pair.b.pool, 0).await?.len() == 1)
+        })
+        .await?;
+        let report = on_b.pass().await?;
+        ensure!(
+            report.reached_peer && report.refused.is_none(),
+            "{report:?}"
+        );
+        let (before, _) = lag_reading(&metrics.render(), "before the refusal")?;
+        ensure!(before.iter().all(|lag| *lag == (0.0, 0.0)), "{before:?}");
+        // The peer turns up on another cluster fingerprint.
+        let fingerprint: Option<String> =
+            sqlx::query_scalar("SELECT config_fingerprint FROM qbit_prism_cluster WHERE singleton")
+                .fetch_one(&pair.a.pool)
+                .await?;
+        sqlx::query("UPDATE qbit_prism_cluster SET config_fingerprint='other' WHERE singleton")
+            .execute(&pair.a.pool)
+            .await?;
+        // Each refused pass publishes at least 50 ms after the pass before
+        // it: the lag is at least 40 ms above the last one read.
+        let mut last = 0.0;
+        for pass in 1..=2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let report = on_b.pass().await?;
+            ensure!(
+                report.reached_peer && report.refused == Some(Refusal::Fingerprint),
+                "{report:?}"
+            );
+            let scrape = metrics.render();
+            let (streams, reachable) = lag_reading(&scrape, &format!("refused, pass {pass}"))?;
+            ensure!(
+                reachable
+                    && sample_value(
+                        &scrape,
+                        "qbit_prism_peer_sync_refused{reason=\"fingerprint\"}"
+                    )? == 1.0,
+                "{scrape}"
+            );
+            for (stream, (rows, seconds)) in LAG_STREAMS.iter().zip(&streams) {
+                ensure!(
+                    *rows == 0.0 && *seconds >= last + 0.04,
+                    "{stream}: {rows} rows, {seconds} s after {last} s"
+                );
+            }
+            last = streams.iter().map(|lag| lag.1).fold(f64::MAX, f64::min);
+        }
+        sqlx::query("UPDATE qbit_prism_cluster SET config_fingerprint=$1 WHERE singleton")
+            .bind(fingerprint)
+            .execute(&pair.a.pool)
+            .await?;
+        let report = on_b.pass().await?;
+        ensure!(
+            report.reached_peer && report.refused.is_none(),
+            "{report:?}"
+        );
+        let (after, _) = lag_reading(&metrics.render(), "after the refusal")?;
+        ensure!(after.iter().all(|lag| *lag == (0.0, 0.0)), "{after:?}");
+        Ok(())
+    })
+    .await
+}
