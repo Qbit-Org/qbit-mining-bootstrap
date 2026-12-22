@@ -219,17 +219,17 @@ the shards; see that document's "What remains possible".
 ### The test binaries are built once
 
 The shards build nothing. The `prism-native-build` job runs
-`python3 scripts/run_rust_test_shard.py --build`: every test binary of every
-shard, one package at a time as the shards' commands select them, then the
-scale test's second binary, then the server that the load harness's tests
-build for themselves. It stops at the first build that fails. It writes
-`target/prism-test-binaries.json` (the tree, the checkout's path, the compiler
-and the system the binaries were built on, and each command's binary) and,
-for each shard, the list of what it does not run: the test binaries only
-other shards run, and the scale profile's directory when the scale test is
-another shard's. It uploads one `prism-native-test-binaries-<index>` artifact
-a shard, kept one day: `target/` without what is on that shard's list. Both
-jobs build with
+`python3 scripts/run_rust_test_shard.py --build --shard-count 4`: every test
+binary of every shard, one package at a time as the shards' commands select
+them, then the scale test's second binary, then the server that the load
+harness's tests build for themselves. It stops at the first build that fails.
+It writes `target/prism-test-binaries.json` (the tree, the checkout's path,
+the compiler and the system the binaries were built on, and each command's
+binary) and, for each shard, the list of what it does not run: the test
+binaries only other shards run, and the scale profile's directory when the
+scale test is another shard's. It uploads one
+`prism-native-test-binaries-<index>` artifact a shard, kept one day: `target/`
+without what is on that shard's list. Both jobs build with
 `CARGO_PROFILE_DEV_DEBUG=line-tables-only`: with full debug information the
 test binaries held 41.6 GB, and a panic or a backtrace names its file and
 line either way. Each shard downloads and unpacks its artifact and runs with
@@ -256,6 +256,15 @@ that, re-run all jobs. A test that starts a build of its own (`build_server`
 in the load harness's tests) finds it done only when `TEST_TIME_BUILDS` in the
 script lists its command: a unit test reads the commands out of the test
 sources and fails when one is not listed.
+
+Measured on 2026-12-22, from each job's start and end: in six runs before
+(51091128657 to 51115461368) the four shards took a median of 106.8 minutes
+together and the slowest of them 29.2, of which cargo's builds were 31 to 39
+minutes a run. In the first two runs as the jobs are now (51133944838 and
+51140067914) the build job and the four shards took 79.9 and 70.8 minutes
+together, the slowest job 20.1 and 17.6, and the last shard ended 26.4 and
+21.6 minutes after the build job started. Each shard's archive is 0.8 to 1.0
+GB, downloaded and unpacked in 20 to 90 seconds.
 
 ### A failed test is run once more
 
