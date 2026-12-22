@@ -2,7 +2,7 @@ use crate::{
     api::{ApiConfig, ApiState},
     config::{self, Config},
     coordinator::Coordinator,
-    ledger::{HeartbeatHealth, HeartbeatStatus},
+    ledger::{HeartbeatHealth, HeartbeatStatus, Ledger},
     listen::{bind_listener, reserve_address, ReservedAddress, HTTP_LISTEN_BACKLOG},
     metrics::{self, TaskKind},
     readiness::{
@@ -25,6 +25,17 @@ use tokio::{
 };
 
 const BLOB_PRUNE_BUDGET: Duration = Duration::from_secs(5);
+
+/// How long the frontend's tasks have to end once the shutdown is signalled,
+/// before the ones still running are aborted.
+const TASK_DRAIN: Duration = Duration::from_secs(30);
+
+/// How long a shutdown waits, once its last task has ended, for the runtime
+/// to drop the session tasks that were aborted on the way. It is the most
+/// this wait adds to a shutdown, and it adds it only when a session is still
+/// counted at the end: a task the runtime cannot drop, because it never
+/// returns from a poll, must not hold the shutdown open.
+pub const SESSION_DROP_WAIT: Duration = Duration::from_secs(5);
 
 /// Every setting beyond [`Config`] that a frontend judges at start, loaded
 /// here alone so that `run` and `check-config` cannot drift apart (#881).
@@ -517,6 +528,39 @@ pub async fn run(config: Config) -> Result<()> {
         result=tasks.join_next()=>{Some(match result {Some(Ok(Err(error)))=>error,Some(Err(error))=>error.into(),_=>anyhow::anyhow!("critical PRISM task exited")})}
     };
     shutdown.send_replace(true);
+    let ended = end_tasks_and_report_stopped(
+        tasks,
+        &coordinator.ledger,
+        coordinator.config.dual_writer.is_some(),
+        failure,
+    )
+    .await;
+    coordinator.close_health_pool().await;
+    coordinator.ledger.pool.close().await;
+    ended
+}
+
+/// The end of [`run`], from just after the shutdown signal until its pools
+/// may close: it ends `tasks`, reports this incarnation stopped and releases
+/// its session reservations. `failure` is what a task stopped the frontend
+/// with, if one did, and `dual_writer` chooses the stopped marker. Returns
+/// what `run` returns.
+///
+/// The tasks have [`TASK_DRAIN`] to end, and what is left then is aborted; a
+/// [`crate::peer_sync::FrontendStop`] aborts every task at once. Aborting a
+/// Stratum listener drops its sessions' tasks without joining them, and a
+/// listener that ends on an error does the same, so the runtime may still
+/// hold aborted session futures once the last task is joined. Each counts as
+/// a session until it is dropped, and the stopped marker refuses while one
+/// counts, so the marker waits for those drops, for at most
+/// [`SESSION_DROP_WAIT`]. Nothing drains in that wait: every task has
+/// ended, and no session is served.
+pub async fn end_tasks_and_report_stopped(
+    mut tasks: JoinSet<Result<()>>,
+    ledger: &Ledger,
+    dual_writer: bool,
+    failure: Option<anyhow::Error>,
+) -> Result<()> {
     // A database restored, promoted or re-identified under the running
     // frontend (D-8, D-9): nothing drains. Every task is cancelled at once,
     // and its open transaction rolls back, so none commits another own row
@@ -531,7 +575,7 @@ pub async fn run(config: Config) -> Result<()> {
     }
     // Connections drain before pooled DB handles close; queued block intents
     // remain durable and can be claimed immediately after their lease expires.
-    if tokio::time::timeout(Duration::from_secs(30), async {
+    if tokio::time::timeout(TASK_DRAIN, async {
         while let Some(result) = tasks.join_next().await {
             if let Ok(Err(error)) = result {
                 tracing::warn!(%error,"shutdown task failed");
@@ -544,6 +588,18 @@ pub async fn run(config: Config) -> Result<()> {
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     }
+    // Every task has ended, so a session still counted belongs to a task
+    // that was aborted and whose future the runtime has not dropped yet.
+    // One that outlasts the wait is counted as alive: the marker below
+    // refuses, and this incarnation's reservations are kept.
+    let counted = ledger.sessions_dropped_within(SESSION_DROP_WAIT).await;
+    if counted > 0 {
+        tracing::warn!(
+            sessions = counted,
+            waited_seconds = SESSION_DROP_WAIT.as_secs(),
+            "sessions are still counted after every task ended and the wait for their aborted tasks to be dropped ran out; while one is counted the stopped marker is refused and this incarnation's session reservations are kept"
+        );
+    }
     // SessionOwner::stop() verifies that no active or pending guard remains.
     // Publish stopped first; only then is it safe to release this token's
     // reservations. On failure, retain reservations and close without a
@@ -551,18 +607,16 @@ pub async fn run(config: Config) -> Result<()> {
     // frontend (3.1) writes it only over its own row: a replacement may have
     // registered while it shut down, and its own reservations are released
     // below either way.
-    let stopped = if coordinator.config.dual_writer.is_some() {
-        coordinator.ledger.stopped_unless_replaced().await.map(|written| {
+    let stopped = if dual_writer {
+        ledger.stopped_unless_replaced().await.map(|written| {
             if !written {
                 tracing::info!("stopped marker not written: the instance row is no longer this incarnation's (another with this PRISM_INSTANCE_ID, a replacement or a duplicate, wrote it)");
             }
         })
     } else {
-        coordinator.ledger.heartbeat(HeartbeatStatus::Stopped).await
+        ledger.heartbeat(HeartbeatStatus::Stopped).await
     };
     if let Err(error) = stopped {
-        coordinator.close_health_pool().await;
-        coordinator.ledger.pool.close().await;
         if let Some(failure) = failure {
             return Err(anyhow::anyhow!(
                 "shutdown marker failed: {error}; original failure: {failure}"
@@ -570,14 +624,7 @@ pub async fn run(config: Config) -> Result<()> {
         }
         return Err(error);
     }
-    let cleanup_error = coordinator
-        .ledger
-        .release_session_owner_reservations()
-        .await
-        .err();
-    coordinator.close_health_pool().await;
-    coordinator.ledger.pool.close().await;
-    if let Some(error) = cleanup_error {
+    if let Err(error) = ledger.release_session_owner_reservations().await {
         return Err(anyhow::anyhow!(
             "session reservation cleanup failed after stopped marker: {error}"
         ));
