@@ -77,7 +77,7 @@ DECLARE
     hold_declared boolean := false;
     -- Each capability startup understands (ledger::NATIVE_CAPABILITIES), to
     -- the highest value it accepts: a migration unit test compares the two.
-    understood constant jsonb := '{"candidate_storage_version": 1, "candidate_offer_lifecycle": 1, "instance_offer_startup": 1, "candidate_orphan_disposition": 1, "chain_observation_epoch": 1, "candidate_claim_observed_lease": 1, "fanout_claim_observed_lease": 1, "block_submission_hold": 1, "share_hash_backfill_pending": 2}';
+    understood constant jsonb := '{"candidate_storage_version": 1, "candidate_offer_lifecycle": 1, "instance_offer_startup": 1, "candidate_orphan_disposition": 1, "chain_observation_epoch": 1, "candidate_claim_observed_lease": 1, "fanout_claim_observed_lease": 1, "block_submission_hold": 1, "share_hash_backfill_pending": 2, "dual_writer_personalised": 1}';
     backfill_fence integer;
     backfill_cursor text;
     epoch_state record;
@@ -188,9 +188,10 @@ BEGIN
     -- understands storage version 1, offer lifecycle 1, startup fence 1 and
     -- orphan disposition 1 (015), chain observation epoch 1 (018),
     -- candidate claim observed lease 1 (021), fanout claim observed lease 1
-    -- (022), block submission hold 1 (023), and the share-hash backfill
+    -- (022), block submission hold 1 (023), the share-hash backfill
     -- fence 1 or 2 (#669), which a database declares only while 2's
-    -- backfill is pending: `understood` above.
+    -- backfill is pending, and dual-writer personalisation 1 (#981), which
+    -- nothing declares yet: `understood` above.
     -- Every format declaration is required on this native schema; a missing row is never repaired.
     FOR capability IN EXECUTE format('SELECT capability, capability_value, pg_typeof(capability)::text AS name_type, pg_typeof(capability_value)::text AS value_type FROM %s ORDER BY capability DESC', capability_table) LOOP
         IF capability.name_type <> 'text' OR capability.value_type <> 'integer'
