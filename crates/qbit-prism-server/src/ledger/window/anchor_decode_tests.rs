@@ -242,6 +242,33 @@ async fn anchor_locks_free(pool: &PgPool) -> Result<[bool; 2]> {
     Ok(free)
 }
 
+/// Waits until both of the anchor's advisory locks can be taken, in the
+/// ledger's order and for at most [`BOUND`] each. For a snapshot that failed
+/// before its COMMIT: dropping its transaction only queues the ROLLBACK,
+/// which sqlx sends from a task of its own, so `snapshot` can return while
+/// the anchor's backend still holds both locks, and one try straight after
+/// it can find them held. This releases nothing itself: it returns only if
+/// that ROLLBACK, and nothing else, has let the locks go.
+async fn anchor_locks_released(pool: &PgPool) -> Result<()> {
+    let mut probe = pool.begin().await?;
+    sqlx::query("SELECT set_config('lock_timeout',$1,true)")
+        .bind(BOUND.as_millis().to_string())
+        .execute(&mut *probe)
+        .await?;
+    for (name, lock) in [
+        ("SETTLEMENT_LOCK", SETTLEMENT_LOCK),
+        ("ORDER_LOCK", ORDER_LOCK),
+    ] {
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(lock)
+            .execute(&mut *probe)
+            .await
+            .with_context(|| format!("the failed snapshot still held {name} after {BOUND:?}"))?;
+    }
+    probe.rollback().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_anchor_releases_order_lock_before_decoding_prior_balances() -> Result<()> {
     with_anchor_ledger(gate::site!(), |ledger| {
@@ -489,6 +516,10 @@ async fn a_debt_that_does_not_parse_fails_the_snapshot_before_the_anchor_commits
             let clock = "SELECT ledger_clock_ms FROM qbit_prism_cluster WHERE singleton";
             let before: i64 = sqlx::query_scalar(clock).fetch_one(&ledger.pool).await?;
             ensure!(source.snapshot(100).await.is_err());
+            // The failed snapshot lets both locks go with no more than the
+            // ROLLBACK of the transaction it dropped, which may still be on
+            // its way here.
+            anchor_locks_released(&ledger.pool).await?;
             // Nothing of the anchor is committed: its advance of the ledger
             // clock rolled back, and the gauge was never set.
             let failed: i64 = sqlx::query_scalar(clock).fetch_one(&ledger.pool).await?;
@@ -501,7 +532,6 @@ async fn a_debt_that_does_not_parse_fails_the_snapshot_before_the_anchor_commits
                 gauge == -1.,
                 "the debt gauge read {gauge} after a debt that does not parse"
             );
-            ensure!(anchor_locks_free(&ledger.pool).await? == [true, true]);
             // With a debt that parses, the same ledger anchors and reports it.
             sqlx::query("UPDATE qbit_payout_carry_forward_current SET balance_sats=-700")
                 .execute(&ledger.pool)
