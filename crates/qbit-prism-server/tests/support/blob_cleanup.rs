@@ -540,6 +540,58 @@ async fn stricter_database_timeout_survives_failure_and_success() -> Result<()> 
 }
 
 #[tokio::test]
+async fn a_cleanup_budget_ends_with_its_transaction_on_the_session() -> Result<()> {
+    run(|db| {
+        Box::pin(async move {
+            seed(db, false).await?;
+            // Orphans, so that the pass goes on from its unlocked read to
+            // the sweep, whose transaction commits: a setting that outlived
+            // its transaction would stay on the session from there.
+            delete_dependencies(db, false).await?;
+            // Keep the other four slots checked out, so that cleanup and the
+            // reads on either side of it use one session.
+            let mut held = Vec::new();
+            for _ in 0..4 {
+                held.push(db.ledger.pool.acquire().await?);
+            }
+            let session = "SELECT pg_backend_pid(),(EXTRACT(EPOCH FROM current_setting('statement_timeout')::interval)*1000)::bigint";
+            let before: (i32, i64) = sqlx::query_as(session).fetch_one(&db.ledger.pool).await?;
+            // Cleanup's budget is the stricter of the two here, so what it
+            // sets for its statements is not what the session already has.
+            let budget = Duration::from_secs(5);
+            ensure!(
+                before.1 == 0 || u128::try_from(before.1)? > budget.as_millis(),
+                "the session's statement timeout, {} ms, is no laxer than cleanup's budget",
+                before.1
+            );
+            let mut cursor = BlobPruneCursor::default();
+            let collected = sweep_ledger(&db.ledger, &mut cursor, budget).await?;
+            ensure!(
+                collected
+                    == JobPruneResult {
+                        jobs: 0,
+                        templates: 1,
+                        balances: 1
+                    },
+                "{collected:?}"
+            );
+            let after: (i32, i64) = sqlx::query_as(session).fetch_one(&db.ledger.pool).await?;
+            ensure!(
+                after == before,
+                "cleanup left a statement timeout of {} ms on session {}, which had {} ms on session {}",
+                after.1,
+                after.0,
+                before.1,
+                before.0
+            );
+            drop(held);
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
 async fn one_deadline_covers_pool_and_both_advisory_waits() -> Result<()> {
     run(|db| {
         Box::pin(async move {
