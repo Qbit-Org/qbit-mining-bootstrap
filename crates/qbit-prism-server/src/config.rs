@@ -277,6 +277,86 @@ fn alias(primary: &str, legacy: &str, default: u64) -> Result<u64> {
         positive(legacy, default)
     }
 }
+const POOL_FEE_NEEDS_ITS_SWITCH: &str =
+    "pool fee configuration requires PRISM_POOL_FEE_ENABLED=1, which every settlement \
+     mode requires (PRISM_POOL_FEE_BPS=0 is allowed)";
+/// The settings the payout floor comes from, as the payout policy applies
+/// them: `PRISM_PAYOUT_MIN_OUTPUT_BITS` (or its `_SATS` alias) when one is
+/// set, otherwise the fee-rate settings `PayoutPolicy::min_output_sats`
+/// derives the floor from. The coordinator's configuration and the public
+/// API both read the floor here, so the minimum payout a miner is shown is
+/// the one the pool pays from. A floor that cannot be computed is refused
+/// here, so `min_output_sats()` of the returned policy does not fail.
+pub fn payout_floor_policy_from_env() -> Result<PayoutPolicy> {
+    let mut payout_policy = PayoutPolicy::day_one_default();
+    payout_policy.p2mr_spend_input_bytes = positive("PRISM_PAYOUT_P2MR_SPEND_INPUT_BYTES", 3680)?;
+    payout_policy.target_feerate_sats_per_byte = alias(
+        "PRISM_PAYOUT_TARGET_FEERATE_BITS_PER_BYTE",
+        "PRISM_PAYOUT_TARGET_FEERATE_SATS_PER_BYTE",
+        1,
+    )?;
+    payout_policy.safety_multiplier = positive("PRISM_PAYOUT_SAFETY_MULTIPLIER", 4)?;
+    if optional("PRISM_PAYOUT_MIN_OUTPUT_BITS")
+        .or_else(|| optional("PRISM_PAYOUT_MIN_OUTPUT_SATS"))
+        .is_some()
+    {
+        payout_policy.min_output_sats = Some(alias(
+            "PRISM_PAYOUT_MIN_OUTPUT_BITS",
+            "PRISM_PAYOUT_MIN_OUTPUT_SATS",
+            14720,
+        )?);
+    }
+    payout_policy.min_output_sats().context(
+        "the payout floor derived from PRISM_PAYOUT_P2MR_SPEND_INPUT_BYTES, \
+         PRISM_PAYOUT_TARGET_FEERATE_BITS_PER_BYTE and PRISM_PAYOUT_SAFETY_MULTIPLIER",
+    )?;
+    Ok(payout_policy)
+}
+/// The pool fee rate the payout policy applies: `PRISM_POOL_FEE_BPS` while
+/// `PRISM_POOL_FEE_ENABLED` is on, and `None`, no pool fee, while it is off.
+/// The coordinator's configuration and the public API both read the rate
+/// here. It opens neither the fee recipient nor any credential: the rate is
+/// all the public role needs.
+pub fn pool_fee_bps_from_env() -> Result<Option<u16>> {
+    if flag("PRISM_POOL_FEE_ENABLED", false)? {
+        let fee_bps = number("PRISM_POOL_FEE_BPS", 0u16)?;
+        ensure!(
+            fee_bps <= 10_000,
+            "PRISM_POOL_FEE_BPS: pool fee cannot exceed 10000 bps"
+        );
+        Ok(Some(fee_bps))
+    } else {
+        ensure!(
+            optional("PRISM_POOL_FEE_BPS").is_none(),
+            POOL_FEE_NEEDS_ITS_SWITCH
+        );
+        Ok(None)
+    }
+}
+/// Whether this process was given the pool fee's switch at all. The
+/// coordinator's `compose.yaml` entry always carries it, 0 by default; a
+/// standalone public API started from an earlier Compose file is not
+/// given it, and so cannot tell a pool without a fee from one whose fee it
+/// was not told.
+pub fn pool_fee_switch_given() -> bool {
+    optional("PRISM_POOL_FEE_ENABLED").is_some()
+}
+/// Whether this process was given any setting the payout floor comes from:
+/// the floor itself or a fee-rate setting it is derived from. With none of
+/// them `payout_floor_policy_from_env` yields the built-in default, which is
+/// the coordinator's floor only if the coordinator runs on the defaults too.
+pub fn payout_floor_settings_given() -> bool {
+    [
+        "PRISM_PAYOUT_MIN_OUTPUT_BITS",
+        "PRISM_PAYOUT_MIN_OUTPUT_SATS",
+        "PRISM_PAYOUT_P2MR_SPEND_INPUT_BYTES",
+        "PRISM_PAYOUT_TARGET_FEERATE_BITS_PER_BYTE",
+        "PRISM_PAYOUT_TARGET_FEERATE_SATS_PER_BYTE",
+        "PRISM_PAYOUT_SAFETY_MULTIPLIER",
+    ]
+    .into_iter()
+    .any(|name| optional(name).is_some())
+}
 pub(crate) fn seconds(name: &str, default: f64) -> Result<Duration> {
     let n = number(name, default)?;
     ensure!(
@@ -454,25 +534,7 @@ impl Config {
             check_dual_writer_coinbase_tag(&coinbase_tag)?;
         }
         let extranonce2_size = bounded_usize("PRISM_STRATUM_EXTRANONCE2_SIZE", 8, 1, 32)?;
-        let mut payout_policy = PayoutPolicy::day_one_default();
-        payout_policy.p2mr_spend_input_bytes =
-            positive("PRISM_PAYOUT_P2MR_SPEND_INPUT_BYTES", 3680)?;
-        payout_policy.target_feerate_sats_per_byte = alias(
-            "PRISM_PAYOUT_TARGET_FEERATE_BITS_PER_BYTE",
-            "PRISM_PAYOUT_TARGET_FEERATE_SATS_PER_BYTE",
-            1,
-        )?;
-        payout_policy.safety_multiplier = positive("PRISM_PAYOUT_SAFETY_MULTIPLIER", 4)?;
-        if optional("PRISM_PAYOUT_MIN_OUTPUT_BITS")
-            .or_else(|| optional("PRISM_PAYOUT_MIN_OUTPUT_SATS"))
-            .is_some()
-        {
-            payout_policy.min_output_sats = Some(alias(
-                "PRISM_PAYOUT_MIN_OUTPUT_BITS",
-                "PRISM_PAYOUT_MIN_OUTPUT_SATS",
-                14720,
-            )?);
-        }
+        let mut payout_policy = payout_floor_policy_from_env()?;
         let fee_address = optional("PRISM_POOL_FEE_ADDRESS");
         let fee_program = optional("PRISM_POOL_FEE_P2MR_PROGRAM_HEX");
         if flag("PRISM_POOL_FEE_ENABLED", false)? {
@@ -482,8 +544,8 @@ impl Config {
                  needs PRISM_POOL_FEE_ADDRESS, or PRISM_POOL_FEE_P2MR_PROGRAM_HEX with \
                  PRISM_POOL_FEE_RECIPIENT_ID, but not both"
             );
-            let fee_bps = number("PRISM_POOL_FEE_BPS", 0u16)?;
-            ensure!(fee_bps <= 10_000, "pool fee cannot exceed 10000 bps");
+        }
+        if let Some(fee_bps) = pool_fee_bps_from_env()? {
             let recipient_id = fee_address
                 .clone()
                 .or_else(|| optional("PRISM_POOL_FEE_RECIPIENT_ID"))
@@ -511,11 +573,8 @@ impl Config {
             });
         } else {
             ensure!(
-                fee_address.is_none()
-                    && fee_program.is_none()
-                    && optional("PRISM_POOL_FEE_BPS").is_none(),
-                "pool fee configuration requires PRISM_POOL_FEE_ENABLED=1, which every settlement \
-                 mode requires (PRISM_POOL_FEE_BPS=0 is allowed)"
+                fee_address.is_none() && fee_program.is_none(),
+                POOL_FEE_NEEDS_ITS_SWITCH
             );
         }
         payout_policy.coinbase_output_policy =
