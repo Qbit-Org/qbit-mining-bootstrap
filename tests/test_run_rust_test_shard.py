@@ -1247,6 +1247,52 @@ class PrebuiltTests(unittest.TestCase):
         # Twelve targets and the scale profile's second binary; four more commands select ignored tests.
         self.assertTrue(summary[-2].startswith("built 13 binaries for 16 commands in "), summary[-2])
 
+    def test_a_shard_is_sent_target_without_the_binaries_only_other_shards_run(self):
+        metadata = fixture_metadata()
+        count = 3
+        with shard_environment(metadata, durations=durations_document()) as shard:
+            shard.tool.side_effect = lambda command, **options: mock.Mock(
+                returncode=0, stdout=cargo_messages(metadata, shard.root, command))
+            self.assertEqual(main(["--build", "--shard-count", str(count)]), 0)
+            record = json.loads(runner.PREBUILT_PATH.read_text(encoding="utf-8"))["binaries"]
+            plan = plan_shards(metadata, count, load_durations(shard.durations), {("core", "test")})
+            lists = [runner.exclude_path(runner.PREBUILT_PATH, index).read_text(encoding="utf-8").splitlines()
+                     for index in range(count)]
+            self.assertEqual(sorted(path.name for path in runner.PREBUILT_PATH.parent.glob("*.exclude")),
+                             [f"prism-test-binaries.shard-{index}.exclude" for index in range(count)])
+            every = set(record.values())
+            for index, excluded in enumerate(lists):
+                own = {record[f"{key(target)} {run}"] for target, run, _ in target_commands(plan.shards[index])}
+                # Sorted paths under target/, none of them a binary this shard runs,
+                # all of them binaries: the libraries and the programs stay for every shard.
+                self.assertEqual(excluded, sorted(every - own))
+                self.assertTrue(own)
+                for path in excluded:
+                    self.assertTrue((shard.root / path).is_file(), path)
+                self.assertNotIn("target/debug/qbit-prism-server", excluded)
+            # Each binary is kept for exactly one shard. The scale test's two go to its one shard.
+            kept = [every - set(excluded) for excluded in lists]
+            self.assertEqual(sorted(path for own in kept for path in own), sorted(every))
+            scale = [own for own in kept if any("compact_runtime_scale" in path for path in own)]
+            self.assertEqual(len(scale), 1)
+            self.assertEqual(len([path for path in scale[0] if "compact_runtime_scale" in path]), 2)
+            # A shard unpacked without them runs; another shard's binaries would be missed.
+            for path in lists[1]:
+                (shard.root / path).unlink()
+            self.assertEqual(main(["--shard-index", "1", "--shard-count", str(count), "--prebuilt"]), 0)
+            self.assertEqual([call.args[0] for call in shard.run.call_args_list], shard_commands(plan, 1))
+            with self.assertRaises(SystemExit) as stopped:
+                main(["--shard-index", "0", "--shard-count", str(count), "--prebuilt"])
+            self.assertEqual(stopped.exception.code, 2)
+            # A build without a count writes no lists, and removes those an earlier build left.
+            self.assertEqual(main(["--build"]), 0)
+            self.assertEqual(list(runner.PREBUILT_PATH.parent.glob("*.exclude")), [])
+            # A count the plan refuses stops the build before it starts.
+            shard.tool.reset_mock()
+            with self.assertRaises(SystemExit) as stopped:
+                main(["--build", "--shard-count", "0"])
+            self.assertEqual((stopped.exception.code, shard.tool.call_count), (2, 0))
+
     def test_a_build_that_fails_stops_there_and_leaves_no_record(self):
         metadata = fixture_metadata()
         builds = build_commands(metadata)

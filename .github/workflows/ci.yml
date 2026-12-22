@@ -700,10 +700,11 @@ jobs:
   # Builds, once, every test binary the four prism-native-postgres shards run
   # and what their tests build themselves (scripts/run_rust_test_shard.py
   # --build). Each shard used to build the dependencies, the libraries and the
-  # servers for itself before its own test binaries. The shards unpack this
-  # job's target/ and run with --prebuilt, which compiles nothing, so a build
-  # failure is printed once, here, and each shard then fails in its first
-  # step. The binaries hold this checkout's path and link this image's C
+  # servers for itself before its own test binaries. Each shard unpacks this
+  # job's target/, less the test binaries only other shards run, and runs with
+  # --prebuilt, which compiles nothing, so a build failure is printed once,
+  # here, and each shard then fails in its first step. The binaries hold this
+  # checkout's path and link this image's C
   # library: the shards run on the same image, and --prebuilt refuses binaries
   # of another path, tree, compiler or system. A larger runner than the
   # shards', because they wait for this job. Skipped at job level under a
@@ -716,34 +717,75 @@ jobs:
     # Not yet measured on this runner: set from the first runs of this job.
     timeout-minutes: 30
     env:
-      # The same in the shards: cargo holds what it built to the settings it
-      # was built with.
+      # Both the same in the shards: cargo holds what it built to the settings
+      # it was built with. Line tables in place of full debug information:
+      # with the full information the test binaries held 41.6 GB (run
+      # 51125332652), which each shard took four to five minutes to download.
+      # A panic still names its file and line, and so does a backtrace.
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
       - name: Set up Rust
         uses: ./.github/actions/rust-toolchain
+      # --shard-count: the shards' own, so the build can list for each shard
+      # the test binaries it does not run.
       - name: Build every test binary the shards run
-        run: python3 scripts/run_rust_test_shard.py --build
-      # A tar keeps the executable bits and the hard links cargo made, which an
-      # artifact upload would drop. A long zstd window, because the test
-      # binaries share most of their code; the upload does not compress again.
-      - name: Pack target/
+        run: python3 scripts/run_rust_test_shard.py --build --shard-count 4
+      # One archive a shard: target/ without the test binaries only other
+      # shards run. A tar keeps the executable bits and the hard links cargo
+      # made, which an artifact upload would drop. A long zstd window, because
+      # the test binaries share most of their code; the uploads do not
+      # compress again.
+      - name: Pack target/ for each shard
         run: |
           set -euo pipefail
           started="$(date +%s)"
-          tar -cf - target | zstd -T0 -3 --long=30 -q -o "${RUNNER_TEMP}/prism-native-test-binaries.tar.zst"
-          echo "target/ holds $(du -sm target | cut -f1) MB; packed, $(du -m "${RUNNER_TEMP}/prism-native-test-binaries.tar.zst" | cut -f1) MB, in $(( $(date +%s) - started )) s." \
-            | tee -a "${GITHUB_STEP_SUMMARY}"
-      - name: Upload the packed target/
+          for shard in 0 1 2 3; do
+            tar --exclude-from="target/prism-test-binaries.shard-${shard}.exclude" -cf - target \
+              | zstd -T0 -3 --long=27 -q -o "${RUNNER_TEMP}/prism-native-test-binaries-${shard}.tar.zst"
+          done
+          {
+            echo "target/ holds $(du -sm target | cut -f1) MB; packed for each shard in $(( $(date +%s) - started )) s:"
+            echo
+            du -m "${RUNNER_TEMP}"/prism-native-test-binaries-*.tar.zst | sed -e 's|^\([0-9]*\)[[:space:]].*-\([0-9]\)\.tar\.zst$|- shard \2: \1 MB|'
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+      - name: Upload shard 0's target/
         uses: actions/upload-artifact@v7
         with:
-          name: prism-native-test-binaries
+          name: prism-native-test-binaries-0
           overwrite: true
           retention-days: 1
           compression-level: 0
-          path: ${{ runner.temp }}/prism-native-test-binaries.tar.zst
+          path: ${{ runner.temp }}/prism-native-test-binaries-0.tar.zst
+          if-no-files-found: error
+      - name: Upload shard 1's target/
+        uses: actions/upload-artifact@v7
+        with:
+          name: prism-native-test-binaries-1
+          overwrite: true
+          retention-days: 1
+          compression-level: 0
+          path: ${{ runner.temp }}/prism-native-test-binaries-1.tar.zst
+          if-no-files-found: error
+      - name: Upload shard 2's target/
+        uses: actions/upload-artifact@v7
+        with:
+          name: prism-native-test-binaries-2
+          overwrite: true
+          retention-days: 1
+          compression-level: 0
+          path: ${{ runner.temp }}/prism-native-test-binaries-2.tar.zst
+          if-no-files-found: error
+      - name: Upload shard 3's target/
+        uses: actions/upload-artifact@v7
+        with:
+          name: prism-native-test-binaries-3
+          overwrite: true
+          retention-days: 1
+          compression-level: 0
+          path: ${{ runner.temp }}/prism-native-test-binaries-3.tar.zst
           if-no-files-found: error
 
   # A matrix job, so a marker skip skips its steps and its service, not the
@@ -818,6 +860,7 @@ jobs:
       PRISM_TEST_REQUIRE_INTEGRATION: "1"
       # As in prism-native-build, whose binaries these shards run.
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       # This job starts whatever prism-native-build reported. When it did not
       # succeed there is nothing to run: fail at once, and leave the reason to
@@ -901,17 +944,19 @@ jobs:
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
         uses: actions/download-artifact@v8
         with:
-          name: prism-native-test-binaries
+          name: prism-native-test-binaries-${{ matrix.shard }}
           path: ${{ runner.temp }}
       # Into this checkout's target/, where they were built: the binaries hold
       # the path.
       - name: Unpack the test binaries into target/
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
         run: |
           set -euo pipefail
           started="$(date +%s)"
-          zstd -d --long=30 -q -c "${RUNNER_TEMP}/prism-native-test-binaries.tar.zst" | tar -xf -
-          rm -f "${RUNNER_TEMP}/prism-native-test-binaries.tar.zst"
+          zstd -d --long=27 -q -c "${RUNNER_TEMP}/prism-native-test-binaries-${SHARD_INDEX}.tar.zst" | tar -xf -
+          rm -f "${RUNNER_TEMP}/prism-native-test-binaries-${SHARD_INDEX}.tar.zst"
           echo "Unpacked target/, $(du -sm target | cut -f1) MB, in $(( $(date +%s) - started )) s." \
             | tee -a "${GITHUB_STEP_SUMMARY}"
       # --prebuilt: the shard compiles nothing, and stops if cargo asks to.

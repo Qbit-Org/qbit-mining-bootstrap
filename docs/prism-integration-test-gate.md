@@ -224,9 +224,14 @@ shard, one package at a time as the shards' commands select them, then the
 scale test's second binary, then the server that the load harness's tests
 build for themselves. It stops at the first build that fails. It writes
 `target/prism-test-binaries.json` (the tree, the checkout's path, the compiler
-and the system the binaries were built on, and each command's binary) and
-uploads `target/` as the `prism-native-test-binaries` artifact, kept one day.
-Each shard downloads and unpacks it and runs with `--prebuilt`, which
+and the system the binaries were built on, and each command's binary) and,
+for each shard, the list of the test binaries only other shards run. It
+uploads one `prism-native-test-binaries-<index>` artifact a shard, kept one
+day: `target/` without the binaries on that shard's list. Both jobs build with
+`CARGO_PROFILE_DEV_DEBUG=line-tables-only`: with full debug information the
+test binaries held 41.6 GB, and a panic or a backtrace names its file and
+line either way. Each shard downloads and unpacks its artifact and runs with
+`--prebuilt`, which
 
 - refuses, before anything runs, a record of another tree, path, compiler or
   system, and a record one of whose binaries is missing;

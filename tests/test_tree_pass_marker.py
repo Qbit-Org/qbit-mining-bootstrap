@@ -2232,19 +2232,27 @@ class CiWorkflowTests(unittest.TestCase):
         # Cargo holds what it built to the settings it was built with.
         settings = [re.findall(r"^      (CARGO_[A-Z_]+: .*)$", job.split("\n    steps:\n")[0], flags=re.MULTILINE)
                     for job in (build, shards)]
-        self.assertEqual(settings, [['CARGO_INCREMENTAL: "0"']] * 2)
-        # The build job builds with the shards' own script, and uploads one file.
+        self.assertEqual(settings, [['CARGO_INCREMENTAL: "0"', "CARGO_PROFILE_DEV_DEBUG: line-tables-only"]] * 2)
+        # The build job builds with the shards' own script and for their
+        # number, and packs and uploads one archive for each of them.
+        indices = re.search(r"^        shard: \[([0-9, ]+)\]$", shards, flags=re.MULTILINE).group(1).split(", ")
+        self.assertEqual(indices, [str(index) for index in range(len(indices))])
         names = [step.splitlines()[0].split("- name: ", 1)[1] for step in steps_of(build)]
         self.assertEqual(names, ["Check out repository", "Set up Rust", "Build every test binary the shards run",
-                                 "Pack target/", "Upload the packed target/"])
-        self.assertIn("        run: python3 scripts/run_rust_test_shard.py --build\n",
+                                 "Pack target/ for each shard"] + [f"Upload shard {index}'s target/" for index in indices])
+        self.assertIn(f"        run: python3 scripts/run_rust_test_shard.py --build --shard-count {len(indices)}\n",
                       step_named(build, "Build every test binary the shards run"))
-        packed = "${{ runner.temp }}/prism-native-test-binaries.tar.zst"
-        self.assertIn('-o "${RUNNER_TEMP}/prism-native-test-binaries.tar.zst"', step_named(build, "Pack target/"))
-        upload = step_named(build, "Upload the packed target/")
-        self.assertIn("        uses: actions/upload-artifact@v7\n", upload)
-        self.assertEqual(step_with(upload), ["name: prism-native-test-binaries", "overwrite: true", "retention-days: 1",
-                                             "compression-level: 0", f"path: {packed}", "if-no-files-found: error"])
+        pack = step_named(build, "Pack target/ for each shard")
+        self.assertIn(f"          for shard in {' '.join(indices)}; do\n", pack)
+        self.assertIn('tar --exclude-from="target/prism-test-binaries.shard-${shard}.exclude" -cf - target', pack)
+        self.assertIn('-o "${RUNNER_TEMP}/prism-native-test-binaries-${shard}.tar.zst"', pack)
+        for index in indices:
+            upload = step_named(build, f"Upload shard {index}'s target/")
+            self.assertIn("        uses: actions/upload-artifact@v7\n", upload)
+            self.assertEqual(step_with(upload), [
+                f"name: prism-native-test-binaries-{index}", "overwrite: true", "retention-days: 1",
+                "compression-level: 0", f"path: ${{{{ runner.temp }}}}/prism-native-test-binaries-{index}.tar.zst",
+                "if-no-files-found: error"])
         # A shard's first step fails it unless the build succeeded.
         first = steps_of(shards)[0]
         self.assertTrue(first.startswith("      - name: Require the build of the test binaries\n"), first)
@@ -2258,8 +2266,11 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertLess(names.index("Set up Rust"), fetch)
         download = steps_of(shards)[fetch]
         self.assertIn("        uses: actions/download-artifact@v8\n", download)
-        self.assertEqual(step_with(download), ["name: prism-native-test-binaries", "path: ${{ runner.temp }}"])
-        self.assertIn('"${RUNNER_TEMP}/prism-native-test-binaries.tar.zst" | tar -xf -', steps_of(shards)[unpack])
+        self.assertEqual(step_with(download), ["name: prism-native-test-binaries-${{ matrix.shard }}",
+                                               "path: ${{ runner.temp }}"])
+        self.assertEqual(step_env(steps_of(shards)[unpack]), {"SHARD_INDEX": "${{ matrix.shard }}"})
+        self.assertIn('"${RUNNER_TEMP}/prism-native-test-binaries-${SHARD_INDEX}.tar.zst" | tar -xf -',
+                      steps_of(shards)[unpack])
         command = steps_of(shards)[run]
         self.assertIn("python3 scripts/run_rust_test_shard.py \\\n", command)
         self.assertIn(" --prebuilt ", command)

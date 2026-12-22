@@ -44,7 +44,10 @@ the shard's manifest (fold_retry_manifest).
 Build once. `--build` builds every test binary the shards run, and what the
 tests build themselves, into target/, and writes target/prism-test-binaries.json:
 the tree, the checkout's path, the compiler and the host they were built on,
-and each command's binary. It stops at the first build that fails. A shard run
+and each command's binary. It stops at the first build that fails. With
+--shard-count it also writes, for each shard, the list of the test binaries
+that only other shards run (target/prism-test-binaries.shard-<n>.exclude), so
+that a shard can be sent target/ without them. A shard run
 with `--prebuilt` builds nothing: it refuses a record made of another tree,
 path, compiler or host, or one of whose binaries is missing, then runs the
 same `cargo test` commands with a compiler wrapper that refuses to compile.
@@ -863,14 +866,28 @@ def built_binaries(messages: str, package_id: str) -> dict[tuple[str, str], str]
     return {name: executable for name, (_, executable) in found.items()}
 
 
-def build_prebuilt(metadata: dict, identity: dict[str, str], path: Path, summary: str | None) -> int:
+def exclude_path(path: Path, shard: int) -> Path:
+    """Where --build lists the binaries shard `shard` does not run, beside the record."""
+    return path.with_name(f"{path.stem}.shard-{shard}.exclude")
+
+
+def build_prebuilt(
+    metadata: dict, identity: dict[str, str], path: Path, summary: str | None, plan: Plan | None = None,
+) -> int:
     """Build what the shards run and write the record of it; return the
     status of the first build that failed, and stop there.
 
     A build failure is printed once, by the compiler, in this job; no record
     is written, so no shard can run on what an earlier build left.
+
+    With a plan, also write one list a shard: the binaries that only other
+    shards' commands run, one path a line, for `tar --exclude-from`. A test
+    binary is most of what a shard downloads, and a shard runs a quarter of
+    them; everything else under target/ every shard needs, because cargo
+    checks all that a command depends on before it runs the command.
     """
-    path.unlink(missing_ok=True)
+    for stale in [path, *path.parent.glob(f"{path.stem}.shard-*.exclude")]:
+        stale.unlink(missing_ok=True)
     package_ids = {package["name"]: package["id"] for package in metadata["packages"]}
     builds = build_commands(metadata)
     # What each `cargo test` build reported, by the command without BUILD_ONLY.
@@ -941,6 +958,12 @@ def build_prebuilt(metadata: dict, identity: dict[str, str], path: Path, summary
         f"built {len(files)} binaries for {len(record)} commands in {total:.0f} s; the binaries hold"
         f" {megabytes:.0f} MB; recorded in {shown(path)}"
     )
+    for shard, targets in enumerate(plan.shards if plan is not None else []):
+        own = {record[f"{key(target)} {run}"] for target, run, _ in target_commands(targets)}
+        others = sorted(relative for relative in set(record.values()) - own if relative is not None)
+        exclude_path(path, shard).write_text("".join(f"{relative}\n" for relative in others), encoding="utf-8")
+    if plan is not None:
+        closing += f"; {len(plan.shards)} lists of what each shard does not run are beside it"
     print(f"{SHARD_PREFIX} {closing}", flush=True)
     if summary:
         with open(summary, "a", encoding="utf-8") as handle:
@@ -1147,7 +1170,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--build", action="store_true",
-        help=f"build every test binary the shards run, without running one, and record them in {shown(PREBUILT_PATH)}",
+        help=f"build every test binary the shards run, without running one, and record them in {shown(PREBUILT_PATH)};"
+             " with --shard-count, also list for each shard the binaries it does not run",
     )
     parser.add_argument(
         "--prebuilt", action="store_true",
@@ -1163,10 +1187,13 @@ def main(argv: list[str] | None = None) -> int:
     shard_only = args.prebuilt or args.time_limit_minutes is not None
     if (
         (refresh and (any(coordinates) or args.dry_run or args.build or shard_only))
-        or (args.build and (any(coordinates) or shard_only))
+        or (args.build and (coordinates[0] or shard_only))
         or (not refresh and not args.build and not all(coordinates))
     ):
-        parser.error("give --shard-index and --shard-count, or --build alone, or --refresh-durations alone")
+        parser.error(
+            "give --shard-index and --shard-count, or --build (with --shard-count for the shards' lists),"
+            " or --refresh-durations alone"
+        )
     if args.time_limit_minutes is not None and not args.time_limit_minutes > 0:
         parser.error("--time-limit-minutes must be more than zero")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -1180,11 +1207,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(line)
             return 0
         if args.build:
+            # The plan first: a bad count, list or weights file stops the build before it starts.
+            plan = None if args.shard_count is None else plan_shards(
+                metadata, args.shard_count, load_durations(DURATIONS_PATH), gated_binaries(GATED_LIST_PATH))
             if args.dry_run:
                 for command in build_commands(metadata):
                     print(shlex.join(command))
                 return 0
-            return build_prebuilt(metadata, checkout_identity(), PREBUILT_PATH, summary)
+            return build_prebuilt(metadata, checkout_identity(), PREBUILT_PATH, summary, plan)
         plan = plan_shards(metadata, args.shard_count, load_durations(DURATIONS_PATH), gated_binaries(GATED_LIST_PATH))
         commands = shard_commands(plan, args.shard_index)
         description = describe_plan(plan, args.shard_index, DURATIONS_PATH)
