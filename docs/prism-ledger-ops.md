@@ -5873,26 +5873,45 @@ database. Own-log recovery has not run, and only recovery raises the node's
 sequences above what the peer has seen of it, so the node issues keys again
 that the peer already holds for other rows.
 
-Nothing detects or repairs that afterwards. While that frontend runs,
-recovery does not run, since it runs only while the latch is unset, so the
-end of the halt changes nothing. A frontend restarted after the halt has
-ended does run recovery, and recovery completes without looking at a key
-that was issued again: it reads this node's shares back only above the
-node's own highest `share_seq`, it compares landed blocks by their hash, no
-unique index holds a `sync_seq`, and a prepared record is keyed by a random
-identifier. It raises the sequences and sets the latch, and the node serves.
-The rows under the reused keys stay different on the two nodes, and no
-conflict is recorded (#972, #1004). The only protection is the step before
-the restored node's first start: clear the verification as above, so that it
-waits for the peer whatever the peer answers, and migrate, so that the wait
-can end.
+Nothing repairs that afterwards, and only one case of it is detected. While
+that frontend runs, recovery does not run, since it runs only while the latch
+is unset, so the end of the halt changes nothing. A frontend restarted after
+the halt has ended does run recovery, and for these rows recovery never looks
+at a key that was issued again:
 
-Where recovery does meet an own row that differs here, for another reason,
-it stops with `own-log recovery met rows this node holds with other content`
-and the row is recorded in `qbit_prism_peer_sync_conflicts`. "Does not
-serve", in that message, means that frontend alone: its latch stays unset and
-it refuses shares, while its process keeps running and the node's frontends
-that were not restarted keep serving.
+- shares, which it reads back only above the node's own highest `share_seq`;
+- a landed block's own row, compared by its hash, where no unique index
+  holds a `sync_seq`, and its audit snapshot, audit bundle and fanouts, keyed
+  by hashes and not by a sequence;
+- prepared records, keyed by a random identifier, with their blobs, keyed by
+  their digests;
+- journal rows, keyed by an epoch that is at least the wall clock in
+  milliseconds, so a restored node does not reuse an epoch its lost rows had.
+
+If those are all it meets, recovery completes, raises the sequences and sets
+the latch, and the node serves. The rows under the reused keys stay different
+on the two nodes, and no conflict is recorded (#972, #1004).
+
+The one case that is detected is a landed block the restore lost. Recovery
+reads such a block back whole, and its payout and carry-forward rows carry
+`payout_entry_seq` and `carry_forward_seq`: primary keys, drawn from two more
+of the node's sequences, which the restored node issues again. If the node
+has landed another block since the restore, that block's rows may hold the
+same keys. The insert of the lost block then fails on the duplicate key, the
+block is recorded in `qbit_prism_peer_sync_conflicts`, and recovery stops with
+`own-log recovery met rows this node holds with other content`. The peer's
+pull of the new block can meet the same keys from its side: it records the
+conflict there and passes that block by. Neither repairs anything.
+
+The only protection is the step before the restored node's first start: clear
+the verification as above, so that it waits for the peer whatever the peer
+answers, and migrate, so that the wait can end.
+
+Wherever recovery meets an own row that differs here, it stops with that
+message and the row is recorded in `qbit_prism_peer_sync_conflicts`. "Does
+not serve", in the message, means that frontend alone: its latch stays unset
+and it refuses shares, while its process keeps running and the node's
+frontends that were not restarted keep serving.
 
 The wait after a new timeline and the serving after a kept one both hold for
 a column on a table carried whole. If the two databases differ only in a
@@ -6064,11 +6083,13 @@ removed. One that could not take its table locks gives up after ten minutes
 with `refusing to wait any longer for the table locks of …`, having changed
 nothing, and names what holds them. End a client transaction it names, or
 stop that node's frontends for the run. Stopping the frontends does not end
-an autovacuum worker it names. The refusal says what does:
+an autovacuum worker it names. One of these does:
 
 - grant the migrate role `SET` on `deadlock_timeout` (`GRANT SET ON
   PARAMETER`, PostgreSQL 15 or later), or migrate as a superuser, so that
-  PostgreSQL cancels the pass within an attempt;
+  PostgreSQL cancels the pass within an attempt. The refusal names this
+  remedy only when the role could not lower the setting, or when that could
+  not be checked; for a role that can, `migrate` lowers it itself;
 - or an administrator cancels the pass with `pg_cancel_backend`, which for an
   autovacuum worker takes a superuser or, from PostgreSQL 18, a member of
   `pg_signal_autovacuum_worker`;
@@ -6134,7 +6155,7 @@ Its limits:
 | Both databases migrated, old binaries on both nodes | Pulls again from the next pass. The old binaries carry every new column of the tables carried whole and none of the two fixed-list tables. |
 | One node's binaries replaced | Pulls: the two catalogs are the same, and the check compares nothing else. What else differs between the two releases is in the new release's notes; keep this state short. Each frontend runs its own sync, so a node's database is pulled into by the old rules until its last old frontend is gone. |
 | Binaries rolled back to an earlier 3.1 release | Pulls: the migration stays applied on both databases, and the earlier binary starts on it with the warning above. It carries by its own rules again: it copies a column the newer release keeps local, the rows it pulls of the two fixed-list tables take the default, for good, in a column the newer release added to the list, and it neither compares nor pulls a copied table the newer release added. |
-| One database restored from a backup taken before the migration | If the migration added a column to a table carried whole, every frontend whose binary carries that column refuses until both databases carry the same columns: the restored node's, and the peer's too unless its binary keeps the column local. Meanwhile a node restored onto a new timeline never becomes ready, and one restored on the same timeline (a filesystem or volume snapshot) serves at once without own-log recovery and issues keys the peer already holds, which nothing detects or repairs later: clear its verification and migrate the database that is behind before its first start. If the migration added only a fixed-list column that the peer's binary lists, the peer's passes fail instead of refusing ([restoring a node](#restoring-a-node-from-its-own-backup)). |
+| One database restored from a backup taken before the migration | If the migration added a column to a table carried whole, every frontend whose binary carries that column refuses until both databases carry the same columns: the restored node's, and the peer's too unless its binary keeps the column local. Meanwhile a node restored onto a new timeline never becomes ready, and one restored on the same timeline (a filesystem or volume snapshot) serves at once without own-log recovery and issues keys the peer already holds, which nothing repairs later, and only a lost landed block is detected: clear its verification and migrate the database that is behind before its first start. If the migration added only a fixed-list column that the peer's binary lists, the peer's passes fail instead of refusing ([restoring a node](#restoring-a-node-from-its-own-backup)). |
 | A 3.0.0 or 3.0.0-rc.6 binary on either database | No check written for this case refuses it. Never start one (below). |
 
 **What the halt costs while it lasts.**
@@ -6190,8 +6211,8 @@ Its limits:
   does, it never becomes ready until both databases carry the same columns.
   After one that keeps the timeline, a filesystem or volume snapshot, it
   serves at once on the restored ledger without own-log recovery, and issues
-  keys the peer already holds; nothing detects or repairs that later, not the
-  end of the halt and not a restart.
+  keys the peer already holds. Nothing repairs that later, and a restart
+  detects it only where the restore lost a landed block.
   Before a restored node's first start, migrate the database that is behind,
   and after a restore that keeps the timeline clear the restored node's
   verification first
