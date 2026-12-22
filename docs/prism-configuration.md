@@ -146,6 +146,97 @@ startup with `<NAME> must be <min>..<max>`. See
 [prism-ledger-ops.md](prism-ledger-ops.md#public-audit-artifact-admission) and
 [prism-storage-sizing.md](prism-storage-sizing.md#native-audit-body-size).
 
+## Published minimum payout and pool fee
+
+The public API tells miners two things about the payout policy:
+`minimum_payout_bits` on a miner's page, which also decides whether that page
+says a balance is due now, and `pool_fee_bps` in
+`/public/v1/mining-configuration`, which also scales a miner's estimated
+next-block reward. Both are the values the coordinator's payout policy
+applies, read from the coordinator's own settings by the API embedded in the
+coordinator and by the independent `public-api` process alike:
+
+- The minimum payout is `PRISM_PAYOUT_MIN_OUTPUT_BITS` (legacy name
+  `PRISM_PAYOUT_MIN_OUTPUT_SATS`) when one of them is set. Otherwise it is
+  derived, as the policy derives it:
+  `PRISM_PAYOUT_P2MR_SPEND_INPUT_BYTES` (default 3680) x
+  `PRISM_PAYOUT_TARGET_FEERATE_BITS_PER_BYTE` (legacy name
+  `PRISM_PAYOUT_TARGET_FEERATE_SATS_PER_BYTE`, default 1) x
+  `PRISM_PAYOUT_SAFETY_MULTIPLIER` (default 4), which is 14720 with the
+  defaults. It is never 0.
+- The pool fee is `PRISM_POOL_FEE_BPS` (0 through 10000, default 0) while
+  `PRISM_POOL_FEE_ENABLED` is on, and 0 while it is off.
+
+The `public-api` process therefore needs the same values for these settings as
+the coordinator; `compose.yaml` passes them to both services from one `.env`.
+It does not need the fee recipient (`PRISM_POOL_FEE_ADDRESS`,
+`PRISM_POOL_FEE_P2MR_PROGRAM_HEX`) and Compose does not pass it. The settings
+are validated as the coordinator validates them, so `PRISM_POOL_FEE_BPS` set
+while `PRISM_POOL_FEE_ENABLED` is off, or a floor of 0, stops either process.
+
+`PRISM_PUBLIC_MINIMUM_PAYOUT_BITS` and `PRISM_PUBLIC_POOL_FEE_BPS` choose
+nothing where the applied value is known: they are ignored in favour of it.
+Leave them unset or empty. One that is set to something else than the applied
+value does not stop start-up. The applied value is published, and the
+coordinator, the `public-api` process and `check-config` each say so once per
+differing setting, naming the public setting and its value, the applied
+setting and its value:
+
+```
+PRISM_PUBLIC_POOL_FEE_BPS=0 is ignored: the public API publishes the pool fee the pool charges, 200 (PRISM_POOL_FEE_BPS while PRISM_POOL_FEE_ENABLED is on, 0 while it is off); remove PRISM_PUBLIC_POOL_FEE_BPS or set it to 200
+```
+
+The line is a `WARN` log line when `RUST_LOG` lets warnings through, and
+otherwise a `WARNING:` line on standard error, so it is seen with no
+`RUST_LOG` set and from `check-config`, which still exits 0. An `.env` written
+for an earlier release that carries `PRISM_PUBLIC_POOL_FEE_BPS=0` beside a
+non-zero `PRISM_POOL_FEE_BPS`, or an earlier `compose.yaml`, which passed that
+0 to the coordinator by default, produces this warning: remove the line, or
+take this release's `compose.yaml`. A malformed public value (not a number, or
+a fee above 10000) is still refused.
+
+### A `public-api` process that is not given the applied settings
+
+The API embedded in the coordinator always knows the applied values: it reads
+the coordinator's environment. A standalone `public-api` process knows them
+only if its own environment carries them. An earlier `compose.yaml` passed
+`prism-public-api` the floor (`PRISM_PAYOUT_MIN_OUTPUT_BITS` and its legacy
+name) but neither the fee-rate settings nor the pool fee, and a deployment
+that upgrades the image and keeps that file starts the service that way. The
+service then cannot tell a pool without a fee from a pool whose fee it was not
+told, so for deployments that have not yet taken this release's `compose.yaml`
+it keeps the behaviour it had:
+
+- **Pool fee.** When `PRISM_POOL_FEE_ENABLED` is not set at all (absent or
+  empty) and `PRISM_PUBLIC_POOL_FEE_BPS` is set, the public value is published
+  as given, and the service says so once at start-up:
+
+  ```
+  the pool fee the pool charges is not known to this process: PRISM_POOL_FEE_ENABLED is not set here, so PRISM_PUBLIC_POOL_FEE_BPS=200 is published as given; pass the coordinator's PRISM_POOL_FEE_ENABLED and PRISM_POOL_FEE_BPS to this service, as this release's compose.yaml does, and it publishes the applied fee
+  ```
+
+  The earlier file passed `PRISM_PUBLIC_POOL_FEE_BPS=0` by default, so a
+  service on it that publishes 0 for a pool that charges a fee, as it did
+  before, now logs this line. `PRISM_POOL_FEE_ENABLED` set to anything,
+  including the `0` this release's `compose.yaml` passes by default, means the
+  applied fee is known: it is published and a differing public value is
+  ignored as above.
+- **Minimum payout.** When neither a floor nor any fee-rate setting is set
+  (`PRISM_PAYOUT_MIN_OUTPUT_BITS`, `PRISM_PAYOUT_MIN_OUTPUT_SATS`,
+  `PRISM_PAYOUT_P2MR_SPEND_INPUT_BYTES`,
+  `PRISM_PAYOUT_TARGET_FEERATE_BITS_PER_BYTE`,
+  `PRISM_PAYOUT_TARGET_FEERATE_SATS_PER_BYTE`,
+  `PRISM_PAYOUT_SAFETY_MULTIPLIER`) and `PRISM_PUBLIC_MINIMUM_PAYOUT_BITS` is
+  set above 0, the public value is published as given, with a line of the same
+  kind. A public value of 0 is never published: no pool pays from a floor of
+  0. With no public value either, the service publishes the built-in default
+  of 14720, which is the pool's floor only if the coordinator runs on the
+  default fee-rate settings.
+
+Passing the coordinator's settings to the service, as this release's
+`compose.yaml` does, ends both cases: the service then publishes what the pool
+applies.
+
 ## Share ledger partition maintenance
 
 `qbit_share_ledger` is partitioned by `share_seq` and has no DEFAULT

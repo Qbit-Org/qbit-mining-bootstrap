@@ -102,7 +102,32 @@ impl<'de> Deserialize<'de> for HeartbeatStatus {
     }
 }
 
+/// How often [`Ledger::sessions_dropped_within`] reads the count again.
+const SESSION_DROP_POLL: Duration = Duration::from_millis(10);
+
 impl Ledger {
+    /// Waits, for at most `bound`, until this incarnation counts no session,
+    /// and returns how many it still counts. The stopped marker refuses while
+    /// it counts one ([`Self::heartbeat`], [`Self::stopped_unless_replaced`]),
+    /// and a session counts from the start of its allocation until its
+    /// reservation guard is dropped. A session whose task was aborted still
+    /// counts until the runtime has dropped the task's future, which an abort
+    /// only asks for, so a shutdown that aborted its tasks waits here for
+    /// those drops before it asks for the marker. One whose sessions all
+    /// ended finds none counted and returns at once. It stops nothing: only
+    /// the marker closes the session allocator.
+    pub(crate) async fn sessions_dropped_within(&self, bound: Duration) -> usize {
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            let counted = self.session_owner.counted_sessions();
+            let now = tokio::time::Instant::now();
+            if counted == 0 || now >= deadline {
+                return counted;
+            }
+            tokio::time::sleep_until(deadline.min(now + SESSION_DROP_POLL)).await;
+        }
+    }
+
     pub async fn heartbeat(&self, status: HeartbeatStatus) -> Result<()> {
         let mut status = serde_json::to_value(status)?;
         if status["state"] == "starting" {

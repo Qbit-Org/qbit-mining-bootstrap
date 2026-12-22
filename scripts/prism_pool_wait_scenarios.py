@@ -1,6 +1,9 @@
 """Disposable PromQL regressions for #336; no database or deployment access."""
 
-from generate_prism_alerts import scrape_carry_window
+if __package__:
+    from .generate_prism_alerts import scrape_carry_window
+else:
+    from generate_prism_alerts import scrape_carry_window
 
 TITLE = "PrismDatabasePoolWaitHigh"
 HISTOGRAM = "qbit_prism_database_pool_acquire_seconds"
