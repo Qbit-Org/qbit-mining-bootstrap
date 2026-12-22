@@ -9,24 +9,28 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
+import time
+import types
 import unittest
 from unittest import mock
 
 from scripts import run_rust_test_shard as runner
 from scripts.run_rust_test_shard import (
-    COMPACT_SCALE, DURATION_LINE, DURATIONS_PATH, IGNORED, IGNORED_CARGO_ARGUMENTS, RUN_LINE, Durations, key,
-    load_durations, main, plan_shards, refresh_durations, shard_commands, workspace_targets,
+    COMPACT_SCALE, DURATION_LINE, DURATIONS_PATH, IGNORED, IGNORED_CARGO_ARGUMENTS, RETRY_LIMIT, RUN_LINE,
+    Durations, failed_tests, fold_retry_manifest, key, load_durations, main, plan_shards, refresh_durations,
+    retry_command, run_command, shard_commands, workspace_targets,
 )
 
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE_SCRIPT = ROOT / "test" / "prism-native-tests.sh"
 CARGO_MANIFEST = ROOT / "Cargo.toml"
-# The cargo arguments of the scale test's explicit run, beyond its target's.
-SCALE_PROFILE = IGNORED_CARGO_ARGUMENTS[COMPACT_SCALE]
 # A gated list for the fixture below: one line, naming a target it has.
 FIXTURE_GATED = "core::test::a_gated_case\n"
+# The cargo arguments of the scale test's explicit run, beyond its target's.
+SCALE_PROFILE = IGNORED_CARGO_ARGUMENTS[COMPACT_SCALE]
 
 
 def fixture_metadata():
@@ -110,6 +114,53 @@ def ordinary_prefix(command: list[str]) -> list[str]:
     return prefix
 
 
+def ended(status: int = 0, output: str = "", effect=None) -> types.SimpleNamespace:
+    """What a command the runner starts does: print, act on its environment, end with a status."""
+    return types.SimpleNamespace(returncode=status, output=output, effect=effect)
+
+
+def libtest_failure(*failed: str, passed: int = 3, ignored: int = 0, before: str = "") -> str:
+    """What `cargo test -- --nocapture` prints when its binary ran to its end and these tests failed."""
+    lines = [f"     Running tests/it.rs (target/debug/deps/it-0123456789abcdef)", "",
+             f"running {passed + len(failed) + ignored} tests"]
+    lines += [f"test passes_{number} ... ok" for number in range(passed)]
+    lines += [f"test {name} ... FAILED" for name in failed]
+    if before:
+        lines.append(before)
+    lines += ["", "failures:", "", "failures:"] + [f"    {name}" for name in failed] + [
+        "", f"test result: FAILED. {passed} passed; {len(failed)} failed; {ignored} ignored; 0 measured; 0 filtered out;"
+        " finished in 1.50s", "", "error: test failed, to rerun pass `-p core --test test`", ""]
+    return "\n".join(lines)
+
+
+def libtest_pass(passed: int = 1, filtered: int = 7) -> str:
+    return (f"\nrunning {passed} test{'s' * (passed != 1)}\n" + "test it ... ok\n" * passed
+            + f"\ntest result: ok. {passed} passed; 0 failed; 0 ignored; 0 measured; {filtered} filtered out;"
+            " finished in 0.25s\n\n")
+
+
+class FakeProcess:
+    """A process the runner started: it has printed into the file it was given, and it has ended."""
+
+    pid = 4242
+
+    def __init__(self, result, command: list[str], options: dict) -> None:
+        self.returncode = result.returncode
+        effect = getattr(result, "effect", None)
+        if callable(effect):
+            effect(command, options["env"])
+        output = getattr(result, "output", "")
+        if isinstance(output, str):
+            options["stdout"].write(output.encode("utf-8"))
+            options["stdout"].flush()
+
+    def wait(self, timeout=None) -> int:
+        return self.returncode
+
+    def poll(self) -> int:
+        return self.returncode
+
+
 def ran(shards) -> Counter:
     """How often each target's ordinary command runs: (package, kind, name), the name empty for a library."""
     return Counter(
@@ -127,24 +178,31 @@ def durations_document(seconds=None, default=20):
 
 
 @contextlib.contextmanager
-def shard_environment(metadata, gated=FIXTURE_GATED, durations=None, summary=False):
-    """Run `main` against a metadata fixture, with the two data files in a temporary directory."""
+def shard_environment(metadata, gated=FIXTURE_GATED, durations=None, summary=False, environment=None):
+    """Run `main` against a metadata fixture, with the two data files in a temporary directory.
+
+    `run` is called for every command of a shard, with the command and the
+    options the runner starts it with, and returns what the command does (see
+    ended()).
+    """
     with tempfile.TemporaryDirectory() as directory:
         durations_path = Path(directory) / "durations.json"
         if durations is not None:
             durations_path.write_text(durations if isinstance(durations, str) else json.dumps(durations), encoding="utf-8")
         gated_path = Path(directory) / "gated.txt"
         gated_path.write_text(gated, encoding="utf-8")
-        environment = {"GITHUB_RUN_ID": "77"}
+        environment = {"GITHUB_RUN_ID": "77"} | (environment or {})
         if summary:
             environment["GITHUB_STEP_SUMMARY"] = str(Path(directory) / "summary.md")
         output = io.StringIO()
+        run = mock.Mock(return_value=ended())
         with (
             mock.patch.dict("os.environ", environment),
             mock.patch.object(runner, "DURATIONS_PATH", durations_path),
             mock.patch.object(runner, "GATED_LIST_PATH", gated_path),
             mock.patch.object(runner.subprocess, "check_output", return_value=json.dumps(metadata)) as check_output,
-            mock.patch.object(runner.subprocess, "run", return_value=mock.Mock(returncode=0)) as run,
+            mock.patch.object(runner.subprocess, "Popen",
+                              side_effect=lambda command, **options: FakeProcess(run(command, **options), command, options)),
             contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()),
         ):
             if not summary:
@@ -443,10 +501,18 @@ class RustTestShardTests(unittest.TestCase):
             )
             closing = printed[printed.index(next(line for line in printed if line.startswith("rust-test-shard: shard 0 took"))):]
             self.assertTrue(closing[0].endswith(f"{len(statuses)} failed"), closing[0])
-            self.assertEqual(closing[1:], [
+            self.assertEqual(closing[1:1 + len(statuses)], [
                 f"rust-test-shard: failed with status {status}: {shlex.join(expected[index])}"
                 for index, status in sorted(statuses.items())
             ])
+            # These commands printed nothing: no test binary named a failed
+            # test, so each failure stands and nothing was run again.
+            rest = closing[1 + len(statuses):]
+            self.assertEqual(len(rest), len(statuses) + bool(statuses))
+            for line in rest[:-1]:
+                self.assertTrue(line.startswith("rust-test-shard: NOT RETRIED "), line)
+            if statuses:
+                self.assertEqual(rest[-1], f"rust-test-shard: the shard fails: {len(statuses)} failures stand")
 
     def test_a_cargo_metadata_failure_ends_the_run_at_once(self):
         with shard_environment(fixture_metadata(), durations=durations_document()) as shard:
@@ -743,6 +809,321 @@ class RustTestShardTests(unittest.TestCase):
         self.assertEqual(measured, set(workspace_targets(metadata)) - {("qbit-prism-server", "test", "new_contract")})
         self.assertEqual(document["measured"]["runs"], ["77"])
         self.assertEqual(document["measured"]["first"], header[4])
+
+class Shard:
+    """One run of shard 0 of 1 of the fixture workspace."""
+
+    def __init__(self, script: dict, arguments=(), environment=None, summary=True) -> None:
+        metadata = fixture_metadata()
+        self.expected = commands(metadata, 0, 1, {("core", "test")})
+        self.environments: list[dict] = []
+        with shard_environment(metadata, durations=durations_document(), summary=summary, environment=environment) as shard:
+            def run(command, **options):
+                self.environments.append(dict(options["env"]))
+                return script.get(shard.run.call_count - 1, ended())
+
+            shard.run.side_effect = run
+            try:
+                self.status = main(["--shard-index", "0", "--shard-count", "1", *arguments])
+            except SystemExit as stopped:
+                self.status = f"stopped with {stopped.code}"
+            self.calls = [call.args[0] for call in shard.run.call_args_list]
+            self.options = [call.kwargs for call in shard.run.call_args_list]
+            self.printed = shard.output.getvalue()
+            self.lines = self.printed.splitlines()
+            written = summary and shard.summary.exists()
+            self.summary = shard.summary.read_text(encoding="utf-8").splitlines() if written else []
+
+    def position(self, *arguments: str) -> int:
+        """Where the command with these arguments is among the shard's commands."""
+        found = [index for index, command in enumerate(self.expected)
+                 if all(argument in command for argument in arguments)]
+        assert len(found) == 1, (arguments, found)
+        return found[0]
+
+    def said(self, start: str) -> list[str]:
+        return [line for line in self.lines if line.startswith(f"rust-test-shard: {start}")]
+
+
+# Where the fixture's commands are among shard 0 of 1's (Shard.position), and how many there are.
+CONTRACT = Shard({}).position("--test", "new_contract")
+COUNT = len(Shard({}).expected)
+NAME = "contracts::settles_once"
+CONTRACT_KEY = "qbit-prism-server::test::new_contract"
+
+
+class RetryTests(unittest.TestCase):
+    def test_a_test_that_passes_on_retry_is_recorded_as_flaky(self):
+        shard = Shard({CONTRACT: ended(101, libtest_failure(NAME)), COUNT: ended(0, libtest_pass())})
+        retry = shard.expected[CONTRACT][:-2] + ["--", "--nocapture", "--exact", NAME]
+        # The shard's commands, all of them, then the one test again, alone.
+        self.assertEqual(shard.calls, shard.expected + [retry])
+        self.assertEqual(shard.status, 0)
+        # The record names the test, its binary and both results, and is the
+        # same line in the log and in the job summary.
+        record = shard.said("FLAKY ")
+        self.assertEqual(len(record), 1)
+        self.assertRegex(record[0], rf"^rust-test-shard: FLAKY {NAME} of {CONTRACT_KEY} \(ordinary run\): failed in the"
+                                    r" shard's run, passed when run again alone \(\d+ s\)$")
+        heading = shard.summary.index("### FLAKY: failed in the shard's run, passed when run again alone")
+        self.assertEqual(shard.summary[heading + 2], "- " + record[0].removeprefix("rust-test-shard: "))
+        self.assertNotIn("### Failures that stand", shard.summary)
+        self.assertEqual(shard.summary[-2], "the shard passes: each of the 1 tests that failed passed when run again"
+                                            " alone, and is recorded as FLAKY above")
+        self.assertEqual(shard.lines[-1], "rust-test-shard: " + shard.summary[-2])
+        # The first run's output is kept, above the retry's, and the command
+        # that failed is still a failed command with a failed duration.
+        self.assertLess(shard.printed.index(f"test {NAME} ... FAILED"), shard.printed.index(shlex.join(retry)))
+        self.assertIn(f"| `{shlex.join(shard.expected[CONTRACT])}` | 0 | failed |", shard.summary)
+        self.assertIn(f"rust-test-shard: failed with status 101: {shlex.join(shard.expected[CONTRACT])}", shard.lines)
+        durations = [DURATION_LINE.fullmatch(line) for line in shard.lines if line.startswith("rust-test-shard-duration:")]
+        self.assertEqual([matched[1] for matched in durations], ["passed"] * CONTRACT + ["failed"]
+                         + ["passed"] * (COUNT - CONTRACT - 1))
+        # Only the retry runs in a process group of its own, which its time limit can stop whole.
+        self.assertEqual([options["start_new_session"] for options in shard.options], [False] * COUNT + [True])
+        # A line a server writes after the binary's result does not undo a retry's pass.
+        late = Shard({CONTRACT: ended(101, libtest_failure(NAME)), COUNT: ended(0, libtest_pass() + "server: stopped\n")})
+        self.assertEqual((late.status, len(late.said("FLAKY "))), (0, 1))
+        # Without a job summary the log alone carries the record.
+        quiet = Shard({CONTRACT: ended(101, libtest_failure(NAME)), COUNT: ended(0, libtest_pass())}, summary=False)
+        self.assertEqual((quiet.status, len(quiet.said("FLAKY "))), (0, 1))
+
+    def test_a_test_that_fails_twice_fails_the_shard(self):
+        again = {
+            "failed again": (ended(101, libtest_failure(NAME, passed=0)), "FAILED TWICE "),
+            "matched no test": (ended(0, libtest_pass(passed=0)), "FAILED "),
+            "ran more than the one test": (ended(0, libtest_pass(passed=2)), "FAILED "),
+            "was killed": (ended(-9, "running 1 test\n"), "FAILED "),
+            "failed without a result": (ended(101, "error: could not compile `core`\n"), "FAILED "),
+            "named another test": (ended(101, libtest_failure("contracts::another", passed=0)), "FAILED "),
+            "printed a pass and failed": (ended(1, libtest_pass()), "FAILED "),
+        }
+        for name, (result, start) in again.items():
+            with self.subTest(retry=name):
+                shard = Shard({CONTRACT: ended(101, libtest_failure(NAME)), COUNT: result})
+                self.assertEqual(shard.status, 101)
+                self.assertEqual(len(shard.calls), COUNT + 1)
+                self.assertFalse(shard.said("FLAKY "))
+                self.assertEqual(len(shard.said(start)), 1, shard.lines[-4:])
+                self.assertIn(f"{NAME} of {CONTRACT_KEY} (ordinary run)", shard.said(start)[0])
+                self.assertEqual(shard.lines[-1], "rust-test-shard: the shard fails: 1 failures stand")
+                heading = shard.summary.index("### Failures that stand")
+                self.assertEqual(shard.summary[heading + 2], "- " + shard.said(start)[0].removeprefix("rust-test-shard: "))
+                self.assertFalse([line for line in shard.summary if line.startswith("### FLAKY")])
+        # One test that passes its retry does not carry one that fails it.
+        other = Shard({}).position("-p", "core", "--test")
+        shard = Shard({other: ended(101, libtest_failure("first")), CONTRACT: ended(101, libtest_failure(NAME)),
+                       COUNT: ended(0, libtest_pass()), COUNT + 1: ended(101, libtest_failure(NAME, passed=0))})
+        self.assertEqual(shard.status, 101)
+        self.assertEqual((len(shard.said("FLAKY first of core::test::test")), len(shard.said("FAILED TWICE "))), (1, 1))
+
+    def test_a_crashed_binary_is_never_retried(self):
+        rerun = "error: test failed, to rerun pass `-p core --test test`\n"
+        signal = ("\nCaused by:\n  process didn't exit successfully: `/checkout/target/debug/deps/it-0123456789abcdef"
+                  " --nocapture` (signal: 6, SIGABRT: process abort signal)\n")
+        failure = libtest_failure(NAME)
+        unknown = {
+            "a signal": "running 4 tests\ntest a ... ok\n" + rerun + signal,
+            "a signal after the summary of a process the test started": failure + signal,
+            "a build failure": 'error[E0425]: cannot find value `x`\nerror: could not compile `core` (test "test")\n',
+            "no output": "",
+            "a time-out that cut the output off": failure.split("failures:")[0],
+            "the summary of a process the test started, and none of its own":
+                "running 40 tests\ntest a ... ok\n" + libtest_failure(NAME, passed=0).split("\n", 2)[2],
+            "no line that counts the tests": failure.replace("running 4 tests\n", ""),
+            "fewer names than failures": failure.replace("1 failed", "2 failed").replace("running 4", "running 5"),
+            "a name that is no test path": libtest_failure("src/lib.rs - gate (line 3)"),
+            "a line another process wrote into the list": failure.replace(f"    {NAME}\n", f"    {NAME}\nshutting down\n"),
+            "a passing result under a failed status": libtest_pass() + rerun,
+            "text after cargo's last line": failure + "warning: something else went wrong\n",
+            "no list of failed tests": failure.replace(f"failures:\n    {NAME}\n", ""),
+        }
+        for name, output in unknown.items():
+            with self.subTest(case=name):
+                self.assertIsNone(failed_tests(output))
+                shard = Shard({CONTRACT: ended(101, output), COUNT: ended(0, libtest_pass())})
+                # Nothing was run again, and the failure stands.
+                self.assertEqual(shard.calls, shard.expected)
+                self.assertEqual(shard.status, 101)
+                self.assertEqual(len(shard.said(f"NOT RETRIED {CONTRACT_KEY} (ordinary run): ")), 1)
+                self.assertFalse(shard.said("FLAKY "))
+                self.assertIn("### Failures that stand", shard.summary)
+        # A status that is not cargo's for failed tests, whatever was
+        # printed: cargo itself was killed, or ended some other way.
+        for status, exit_status in [(-11, 1), (-9, 1), (1, 1), (2, 2), (137, 137)]:
+            with self.subTest(status=status):
+                shard = Shard({CONTRACT: ended(status, failure), COUNT: ended(0, libtest_pass())})
+                self.assertEqual((shard.calls, shard.status), (shard.expected, exit_status))
+                self.assertEqual(len(shard.said(f"NOT RETRIED {CONTRACT_KEY} (ordinary run): ")), 1)
+        # What a binary that ran to its end prints is read: one test or several,
+        # ignored tests counted, Windows line ends, and what libtest printed in
+        # the two shards that failed on 2026-12-22.
+        self.assertEqual(failed_tests(failure), [NAME])
+        self.assertEqual(failed_tests(libtest_failure("b::two", "a::one", ignored=2)), ["b::two", "a::one"])
+        self.assertEqual(failed_tests(failure.replace("\n", "\r\n")), [NAME])
+        self.assertEqual(failed_tests(libtest_failure(NAME, before="thread 'x' panicked at src/lib.rs:1:1:\nboom")), [NAME])
+        self.assertEqual(failed_tests(
+            "running 1093 tests\ntest waiting::tests::untracked_work_marks_nothing ... ok\n\nfailures:\n\nfailures:\n"
+            "    ledger::migration::table_locks::postgres_tests::a_migrate_names_the_holder\n\n"
+            "test result: FAILED. 1089 passed; 1 failed; 3 ignored; 0 measured; 0 filtered out; finished in 609.86s\n\n"
+            "error: test failed, to rerun pass `-p qbit-prism-server --lib`\n"
+        ), ["ledger::migration::table_locks::postgres_tests::a_migrate_names_the_holder"])
+
+    def test_more_failed_tests_than_the_limit_are_a_broken_change_and_none_is_retried(self):
+        other = Shard({}).position("-p", "core", "--test")
+        names = [f"case_{number}" for number in range(RETRY_LIMIT + 1)]
+        # One more than the limit, in one binary or spread over two.
+        for split in (0, 1):
+            with self.subTest(split=split):
+                script = {CONTRACT: ended(101, libtest_failure(*names[split:]))}
+                if split:
+                    script[other] = ended(101, libtest_failure(*names[:split]))
+                shard = Shard(script)
+                self.assertEqual(shard.calls, shard.expected)
+                self.assertEqual(shard.status, 101)
+                self.assertEqual(len(shard.said("NOT RETRIED ")), len(names))
+                self.assertIn(f"in which {len(names)} tests failed, more than the {RETRY_LIMIT} a shard runs again",
+                              shard.said("NOT RETRIED ")[0])
+        # At the limit each is run again, in the order they failed.
+        script = {CONTRACT: ended(101, libtest_failure(*names[:RETRY_LIMIT]))}
+        script.update({COUNT + number: ended(0, libtest_pass()) for number in range(RETRY_LIMIT)})
+        shard = Shard(script)
+        self.assertEqual(shard.status, 0)
+        self.assertEqual([command[-1] for command in shard.calls[COUNT:]], names[:RETRY_LIMIT])
+        self.assertEqual(len(shard.said("FLAKY ")), RETRY_LIMIT)
+        # A failure whose results are not known is not made good by a test that passes its retry.
+        shard = Shard({other: ended(101, ""), CONTRACT: ended(101, libtest_failure(NAME)), COUNT: ended(0, libtest_pass())})
+        self.assertEqual((shard.status, len(shard.said("FLAKY ")), len(shard.said("NOT RETRIED "))), (101, 1, 1))
+        self.assertEqual(shard.lines[-1], "rust-test-shard: the shard fails: 1 failures stand")
+
+    def test_a_retry_keeps_the_selection_and_the_profile_of_its_command(self):
+        scale = Shard({}).position("--profile")
+        command = Shard({}).expected[scale]
+        self.assertEqual(command[-3:], ["--ignored", "--nocapture", "--test-threads=1"])
+        expected = command[:command.index("--")] + ["--", "--ignored", "--nocapture", "--exact", "scale::half_a_million"]
+        self.assertEqual(retry_command(command, "scale::half_a_million"), expected)
+        self.assertEqual(expected[:9], ["cargo", "test", "--locked", "-p", "qbit-prism-server", "--test",
+                                        "compact_runtime_scale", "--profile", "scale-test"])
+        shard = Shard({scale: ended(101, libtest_failure("scale::half_a_million")), COUNT: ended(0, libtest_pass())})
+        self.assertEqual((shard.status, shard.calls[-1]), (0, expected))
+        self.assertEqual(len(shard.said("FLAKY scale::half_a_million of qbit-prism-server::test::compact_runtime_scale"
+                                        " (ignored run): ")), 1)
+        # An ordinary run's test is not looked for among the ignored ones,
+        # where the selection would match nothing.
+        admission = Shard({}).position("--exact")
+        self.assertEqual(retry_command(Shard({}).expected[admission], "a::b")[-4:], ["--ignored", "--nocapture", "--exact", "a::b"])
+        self.assertNotIn("--ignored", retry_command(Shard({}).expected[CONTRACT], "a::b"))
+
+    def test_a_retry_never_outlives_the_shards_time(self):
+        script = {CONTRACT: ended(101, libtest_failure(NAME)), COUNT: ended(0, libtest_pass())}
+        # No time left for a retry: the failure stands, and says why.
+        shard = Shard(script, arguments=["--time-limit-minutes", "0.5"])
+        self.assertEqual((shard.calls, shard.status), (shard.expected, 101))
+        self.assertEqual(len(shard.said(f"NOT RETRIED {NAME} of {CONTRACT_KEY} (ordinary run): failed in the shard's run,"
+                                        " and the shard has no time left to run it again")), 1)
+        # Time enough: it is run again.
+        shard = Shard(script, arguments=["--time-limit-minutes", "50"])
+        self.assertEqual((len(shard.calls), shard.status), (COUNT + 1, 0))
+        for arguments in (["--time-limit-minutes", "0"], ["--time-limit-minutes", "-1"]):
+            self.assertEqual(Shard(script, arguments=arguments).status, "stopped with 2")
+
+    def test_a_command_past_its_time_is_stopped_with_everything_it_started(self):
+        with tempfile.TemporaryDirectory() as directory:
+            child = Path(directory) / "child"
+            program = (
+                "import subprocess, sys, time\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
+                f"open({str(child)!r}, 'w').write(str(child.pid))\n"
+                "print('started', flush=True)\n"
+                "time.sleep(300)\n"
+            )
+            printed = io.StringIO()
+            started = time.monotonic()
+            with contextlib.redirect_stdout(printed):
+                outcome = run_command([sys.executable, "-c", program], dict(os.environ), timeout=3)
+            self.assertLess(time.monotonic() - started, 60)
+            self.assertEqual((outcome.timed_out, outcome.status), (True, -9))
+            # What it printed before it was stopped was copied to the log and kept.
+            self.assertEqual((outcome.output, printed.getvalue()), ("started\n", "started\n"))
+            # The process it started is gone too: no longer there, or dead and not yet collected.
+            status = Path(f"/proc/{int(child.read_text())}/status")
+            for _ in range(200):
+                if not status.exists() or "\nState:\tZ" in status.read_text():
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("the process the command started outlived it")
+
+    def test_a_commands_output_is_copied_in_order_and_returned(self):
+        program = ("import sys\nprint('one', flush=True)\nprint('two', file=sys.stderr, flush=True)\n"
+                   "sys.stdout.write('three without an end')\nsys.exit(7)\n")
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            outcome = run_command([sys.executable, "-c", program], dict(os.environ))
+        self.assertEqual((outcome.status, outcome.timed_out), (7, False))
+        self.assertEqual(outcome.output, "one\ntwo\nthree without an end")
+        self.assertEqual(printed.getvalue(), outcome.output)
+
+    def test_a_retried_gated_test_ends_as_one_executed_line_and_its_failed_line_is_in_the_record(self):
+        gated = Shard({}).position("-p", "core", "--test")
+        test_id = "core::test::a_gated_case"
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "manifest.txt"
+
+            def first(lines: str):
+                def effect(command, environment):
+                    self.assertEqual(environment["PRISM_TEST_GATE_MANIFEST"], str(manifest))
+                    with open(manifest, "a", encoding="utf-8") as handle:
+                        handle.write(lines)
+                return effect
+
+            def retry(lines: str):
+                def effect(command, environment):
+                    # A file of its own: the first run's lines stay until its result is known.
+                    self.assertNotEqual(environment["PRISM_TEST_GATE_MANIFEST"], str(manifest))
+                    self.assertIn("failed" if "failed" in before else "executed", manifest.read_text(encoding="utf-8"))
+                    Path(environment["PRISM_TEST_GATE_MANIFEST"]).write_text(lines, encoding="utf-8")
+                return effect
+
+            cases = [
+                # (the first run's gate lines, the retry's result and lines, the manifest after, the exit status)
+                (f"executed core::test::other\nfailed {test_id}\n", (0, libtest_pass(), f"executed {test_id}\n"),
+                 f"executed core::test::other\nexecuted {test_id}\n", 0),
+                (f"failed {test_id}\nexecuted core::test::other\n", (101, libtest_failure("a_gated_case", passed=0),
+                                                                    f"failed {test_id}\n"),
+                 f"failed {test_id}\nexecuted core::test::other\nfailed {test_id}\n", 101),
+                (f"executed {test_id}\n", (0, libtest_pass(), f"executed {test_id}\n"),
+                 f"executed {test_id}\nexecuted {test_id}\n", 0),
+                # Passed, by returning early: its skip line takes the failed line's place, for the proof to refuse.
+                (f"failed {test_id}\n", (0, libtest_pass(), f"skipped {test_id}\n"), f"skipped {test_id}\n", 0),
+            ]
+            for before, (status, output, lines), after, exit_status in cases:
+                with self.subTest(before=before, lines=lines):
+                    manifest.unlink(missing_ok=True)
+                    shard = Shard(
+                        {gated: ended(101, libtest_failure("a_gated_case"), first(before)), COUNT: ended(status, output, retry(lines))},
+                        environment={"PRISM_TEST_GATE_MANIFEST": str(manifest)},
+                    )
+                    self.assertEqual(shard.status, exit_status)
+                    self.assertEqual(manifest.read_text(encoding="utf-8"), after)
+                    self.assertEqual(sorted(path.name for path in Path(directory).iterdir()), ["manifest.txt"])
+                    kept = f"the gate manifest's `failed {test_id}` of the first run is recorded here"
+                    self.assertEqual([kept in line for line in shard.said("FLAKY ")],
+                                     [True] if status == 0 and "failed" in before else [False] * (status == 0))
+            # The proof, on the first case's manifest: one executed id, nothing failed.
+            from scripts.check_gate_manifest import check, read_manifest
+            manifest.write_text(cases[0][2], encoding="utf-8")
+            self.assertEqual(check(read_manifest(manifest), ["core::test::a_gated_case", "core::test::other"]), ([], []))
+            # The lines of other tests are not touched, and a retry that wrote nothing adds nothing.
+            manifest.write_text(f"failed {test_id}_2\nfailed {test_id}\n", encoding="utf-8")
+            removed = fold_retry_manifest(manifest, Path(directory) / "absent", test_id, True)
+            self.assertEqual((removed, manifest.read_text(encoding="utf-8")), ([f"failed {test_id}"], f"failed {test_id}_2\n"))
+            self.assertEqual(fold_retry_manifest(manifest, Path(directory) / "absent", test_id, False), [])
+        # A library's and a hyphenated binary's tests carry the crate's name, as the gate writes it.
+        self.assertEqual(runner.gate_id(("qbit-prism-server", "lib", "qbit_prism_server"), "ledger::tests::one"),
+                         "qbit-prism-server::qbit_prism_server::ledger::tests::one")
+        self.assertEqual(runner.gate_id(("qbit-prism-server", "bin", "qbit-prism-server"), "tests::one"),
+                         "qbit-prism-server::qbit_prism_server::tests::one")
 
 
 if __name__ == "__main__":

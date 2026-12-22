@@ -25,8 +25,21 @@ the first of them, so a weight can hold a build that another target pays
 after the next refresh.
 
 Failures. Every command of the shard runs. The failures are printed together
-at the end and the exit status is that of the first failing command, or 1
-when a signal killed that command.
+at the end. Unless every failed test then passes when it is run again (next
+paragraph), the exit status is that of the first failing command, or 1 when
+a signal killed that command.
+
+A failed test is run once more. When a command fails and its test binary ran
+to its end and named the tests that failed, each of them is run again, alone,
+with --exact, in a process of its own, after the shard's last command. A test
+that then passes is FLAKY: the shard passes, and the test, its binary and both
+results are printed and written to the job summary. A test that fails again
+fails the shard. Nothing is run again when the binary's own results are not
+known (a build failure, a crash, a signal, a retry that ran out of time), or
+when more tests failed in the shard than RETRY_LIMIT: those failures stand.
+The first run's output stays in the log above the retry's. A gated test's
+retry writes its gate lines to a file of its own, which is then folded into
+the shard's manifest (fold_retry_manifest).
 """
 
 from __future__ import annotations
@@ -40,8 +53,12 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
+import signal
 import statistics
 import subprocess
+import sys
+import tempfile
 import time
 
 if __package__:
@@ -76,6 +93,26 @@ IGNORED = {
 IGNORED_CARGO_ARGUMENTS = {COMPACT_SCALE: ["--profile", "scale-test"]}
 
 Target = tuple[str, str, str]
+
+# A shard runs its failed tests again only when at most this many failed in
+# it. Both shards that failed on 3.x.x on 2026-12-22 for a timing-sensitive
+# test (runs 51091128657 and 51090465751) held one failed test, and each of the
+# known timing-sensitive failures is a single test. Three leaves room for
+# several of them to meet in one shard at a busy time; more failures than
+# that are a change that broke something, and running each again would only
+# delay saying so.
+RETRY_LIMIT = 3
+# A test run again alone gets the seconds its whole command took, and this
+# much more: alone it cannot need longer than the binary that held it.
+RETRY_MARGIN_SECONDS = 60
+# The status `cargo test` ends with when a test binary it ran reported failed
+# tests. Any other failing status is not a test's failure: cargo itself was
+# killed, or could not start.
+CARGO_TEST_FAILED = 101
+SHARD_PREFIX = "rust-test-shard:"
+
+# The gate's manifest (crates/qbit-prism-test-gate); a retry gets its own.
+GATE_MANIFEST_VARIABLE = "PRISM_TEST_GATE_MANIFEST"
 
 # The two lines a shard writes for the next refresh. Their format is fixed:
 # --refresh-durations reads them back from the uploaded shard logs.
@@ -316,8 +353,235 @@ def describe_plan(plan: Plan, index: int, path: Path) -> list[str]:
     return lines
 
 
-def run_shard(plan: Plan, index: int, summary: str | None) -> int:
-    """Run every command of the shard; return the first failing command's status."""
+@dataclass
+class Outcome:
+    """How one command ended and what it printed."""
+
+    status: int
+    output: str
+    seconds: float
+    timed_out: bool = False
+
+
+def echo(data: bytes) -> None:
+    """Copy a command's output to standard output, as the bytes it wrote where standard output takes bytes."""
+    binary = getattr(sys.stdout, "buffer", None)
+    if binary is None:
+        sys.stdout.write(data.decode("utf-8", errors="replace"))
+    else:
+        sys.stdout.flush()
+        binary.write(data)
+    sys.stdout.flush()
+
+
+def run_command(command: list[str], environment: dict[str, str], timeout: float | None = None) -> Outcome:
+    """Run one command from the repository root; return its status and what it printed.
+
+    Its standard output and standard error go to one file, which is copied to
+    this process's standard output while the command runs: the log shows a
+    test's output as it is written and in the order it was written, and the
+    text is still here to read once the command has ended. A file and not a
+    pipe, because a process the command leaves behind keeps a pipe open, and
+    reading that pipe to its end would hold the shard up.
+
+    With a timeout the command runs in a process group of its own, and the
+    whole group is killed when the time is up: the servers a test started go
+    with it. The command is also stopped when this process is interrupted.
+    """
+    started = time.monotonic()
+    directory = tempfile.mkdtemp(prefix="rust-test-shard-")
+    path = os.path.join(directory, "output")
+    chunks: list[bytes] = []
+    timed_out = False
+    try:
+        # Opened for appending: every write lands at the end, whichever
+        # process makes it.
+        with open(path, "ab") as sink, open(path, "rb") as source:
+            def copy() -> None:
+                for chunk in iter(lambda: source.read(1 << 16), b""):
+                    chunks.append(chunk)
+                    echo(chunk)
+
+            process = subprocess.Popen(
+                command, cwd=ROOT, env=environment, stdout=sink, stderr=subprocess.STDOUT,
+                start_new_session=timeout is not None,
+            )
+            try:
+                while True:
+                    try:
+                        process.wait(timeout=0.1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        copy()
+                        if timeout is not None and time.monotonic() - started >= timeout:
+                            timed_out = True
+                            break
+            finally:
+                if process.poll() is None:
+                    if timeout is None:
+                        process.kill()
+                    else:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    process.wait()
+            copy()
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+    return Outcome(
+        process.returncode, b"".join(chunks).decode("utf-8", errors="replace"), time.monotonic() - started, timed_out,
+    )
+
+
+# What libtest and cargo print when a test binary ends. A test's name is its
+# module path: anything else on such a line is not a name this script runs.
+TEST_NAME = re.compile(r"[A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*")
+RUNNING_LINE = re.compile(r"running (\d+) tests?")
+RESULT_LINE = re.compile(
+    r"test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;"
+    r" finished in \d+(?:\.\d+)?s"
+)
+RERUN_LINE = re.compile(r"error: test failed, to rerun pass `[^`]*`")
+
+
+def _lines(output: str) -> list[str]:
+    """The lines of a command's output, without the empty ones at its end."""
+    lines = [line.rstrip("\r") for line in output.split("\n")]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return lines
+
+
+def failed_tests(output: str) -> list[str] | None:
+    """The tests a failed `cargo test` command's binary named as failed, or
+    None when the binary's own results are not known.
+
+    They are known when the output ends as a test binary that ran to its end
+    ends it: libtest's list of failed tests, its `test result: FAILED` line
+    with as many failures as the list names, and then cargo's `error: test
+    failed, to rerun pass` and nothing after it. Cargo prints that line alone
+    only for a binary that exited with libtest's own status; after a signal,
+    an abort or any other exit it adds the cause, and the output then does
+    not end this way. Nor does it after a build failure, which has no result
+    line. The first `running N tests` line must count the tests the result
+    line accounts for, so the result is that of the binary cargo started and
+    not of a process a test started. Anything else (a name that is no test
+    path, a line written into the list by another process) is None: the
+    failure stands and nothing is run again.
+    """
+    lines = _lines(output)
+    if not lines or not RERUN_LINE.fullmatch(lines.pop()):
+        return None
+    while lines and not lines[-1].strip():
+        lines.pop()
+    result = RESULT_LINE.fullmatch(lines.pop()) if lines else None
+    if result is None or result[1] != "FAILED" or not lines or lines.pop() != "":
+        return None
+    names = []
+    while lines and lines[-1].startswith("    "):
+        names.append(lines.pop()[4:])
+    names.reverse()
+    if not lines or lines[-1] != "failures:":
+        return None
+    passed, failed, ignored, measured = (int(result[group]) for group in (2, 3, 4, 5))
+    if failed < 1 or len(names) != failed or len(set(names)) != failed:
+        return None
+    if not all(TEST_NAME.fullmatch(name) for name in names):
+        return None
+    running = next(filter(None, map(RUNNING_LINE.fullmatch, lines)), None)
+    if running is None or int(running[1]) != passed + failed + ignored + measured:
+        return None
+    return names
+
+
+def retry_passed(outcome: Outcome) -> bool:
+    """Whether a retry ran its one test and the test passed.
+
+    The command succeeded and the last result libtest printed is for exactly
+    one passed test. A selection that matched no test also succeeds, with
+    nothing run: it is not a pass. Lines after the result (a server the test
+    started, saying it stops) do not undo it: cargo's status already says no
+    selected test failed.
+    """
+    result = next(filter(None, map(RESULT_LINE.fullmatch, reversed(_lines(outcome.output)))), None)
+    return (
+        outcome.status == 0 and not outcome.timed_out and result is not None and result[1] == "ok"
+        and (int(result[2]), int(result[3])) == (1, 0)
+    )
+
+
+def retry_command(command: list[str], test: str) -> list[str]:
+    """The command that runs one test of `command`'s binary again, alone: the
+    same cargo arguments, its profile among them, --ignored when the command
+    selected the ignored tests, and the test by its exact name."""
+    split = command.index("--")
+    selection = ["--ignored"] if "--ignored" in command[split:] else []
+    return command[:split] + ["--"] + selection + ["--nocapture", "--exact", test]
+
+
+def gate_id(target: Target, test: str) -> str:
+    """The id the gate gives a test of this target (crates/qbit-prism-test-gate, Site::test_id)."""
+    return f"{target[0]}::{crate_name(target[2])}::{test}"
+
+
+def fold_retry_manifest(manifest: Path, retry: Path, test_id: str, passed: bool) -> list[str]:
+    """Fold the gate lines one test's retry wrote into the shard's manifest;
+    return the lines of the first run that were taken out of it.
+
+    The retry's lines are appended as the gate wrote them. When the retry
+    passed, the `failed` lines the first run wrote for this test are taken out
+    first and returned for the FLAKY record: the proof reads a `failed` line
+    as a gated test that could not run, and the retry's lines now say whether
+    this one did. A retry that did not pass takes nothing out. Nothing else
+    writes the manifest meanwhile: the shard's last command has ended, and
+    the retry wrote to its own file.
+    """
+    try:
+        added = retry.read_text(encoding="utf-8", errors="surrogateescape")
+    except FileNotFoundError:
+        added = ""
+    removed: list[str] = []
+    if passed and manifest.exists():
+        kept = []
+        for line in manifest.read_text(encoding="utf-8", errors="surrogateescape").splitlines(keepends=True):
+            if line.rstrip("\n") == f"failed {test_id}":
+                removed.append(line.rstrip("\n"))
+            else:
+                kept.append(line)
+        if removed:
+            rewritten = manifest.with_name(manifest.name + ".rewritten")
+            rewritten.write_text("".join(kept), encoding="utf-8", errors="surrogateescape")
+            os.replace(rewritten, manifest)
+    if added:
+        with open(manifest, "a", encoding="utf-8", errors="surrogateescape") as handle:
+            handle.write(added)
+    retry.unlink(missing_ok=True)
+    return removed
+
+
+@dataclass
+class Failure:
+    """A command of the shard that failed."""
+
+    target: Target
+    run: str
+    command: list[str]
+    status: int
+    seconds: float
+    # The tests its binary named as failed; None when its results are not known.
+    tests: list[str] | None
+
+
+def run_shard(
+    plan: Plan, index: int, summary: str | None, environment: dict[str, str], deadline: float | None = None,
+) -> int:
+    """Run every command of the shard, then each failed test once more, alone;
+    return the shard's exit status.
+
+    `deadline` is the time.monotonic() by which the shard must have ended: no
+    retry starts with less than its margin left, and none runs past it.
+    """
     commands = target_commands(plan.shards[index])
 
     def note(text: str) -> None:
@@ -325,33 +589,116 @@ def run_shard(plan: Plan, index: int, summary: str | None) -> int:
             with open(summary, "a", encoding="utf-8") as handle:
                 handle.write(text)
 
+    def say(line: str) -> None:
+        print(f"{SHARD_PREFIX} {line}", flush=True)
+
     note("| Command | Seconds | Result |\n| --- | ---: | --- |\n")
-    failures: list[tuple[list[str], int]] = []
+    failures: list[Failure] = []
     started_shard = time.monotonic()
     for target, run, command in commands:
         print(shlex.join(command), flush=True)
-        started = time.monotonic()
-        status = subprocess.run(command, cwd=ROOT, check=False).returncode
-        seconds = time.monotonic() - started
-        result = "passed" if status == 0 else "failed"
-        if status != 0:
-            failures.append((command, status))
+        outcome = run_command(command, environment)
+        result = "passed" if outcome.status == 0 else "failed"
+        if outcome.status != 0:
+            tests = failed_tests(outcome.output) if outcome.status == CARGO_TEST_FAILED else None
+            failures.append(Failure(target, run, command, outcome.status, outcome.seconds, tests))
         # A failed command's seconds are recorded as failed: it may have died
         # early, so the refresh never takes them as a weight.
-        print(f"{DURATION_PREFIX} {result} {seconds:.1f} {key(target)} {run}", flush=True)
-        note(f"| `{shlex.join(command)}` | {seconds:.0f} | {result} |\n")
+        print(f"{DURATION_PREFIX} {result} {outcome.seconds:.1f} {key(target)} {run}", flush=True)
+        note(f"| `{shlex.join(command)}` | {outcome.seconds:.0f} | {result} |\n")
+
+    # The record: one line for each test that was run again and for each
+    # failure that was not, the same in the log and in the summary.
+    flaky: list[str] = []
+    standing: list[str] = []
+    again = [(failure, test) for failure in failures for test in failure.tests or []]
+    for failure in failures:
+        if failure.tests is None:
+            standing.append(
+                f"NOT RETRIED {key(failure.target)} ({failure.run} run): the command ended with status"
+                f" {failure.status} and its test binary did not say which tests failed (a build failure, a crash"
+                " or a signal), and running it again would not make that a pass"
+            )
+    for failure, test in again:
+        name = f"{test} of {key(failure.target)} ({failure.run} run)"
+        if len(again) > RETRY_LIMIT:
+            standing.append(
+                f"NOT RETRIED {name}: failed in the shard's run, in which {len(again)} tests failed, more than the"
+                f" {RETRY_LIMIT} a shard runs again"
+            )
+            continue
+        timeout = failure.seconds + RETRY_MARGIN_SECONDS
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left < RETRY_MARGIN_SECONDS:
+                standing.append(
+                    f"NOT RETRIED {name}: failed in the shard's run, and the shard has no time left to run it again"
+                )
+                continue
+            timeout = min(timeout, left)
+        command = retry_command(failure.command, test)
+        say(f"running {name} again, alone, for at most {timeout:.0f} s")
+        print(shlex.join(command), flush=True)
+        retry_environment = dict(environment)
+        manifest = environment.get(GATE_MANIFEST_VARIABLE, "").strip()
+        if manifest:
+            # The retry's gate lines go to a file of their own, so the first
+            # run's stay as they are until the retry's result is known.
+            retry_manifest = Path(manifest + ".retry")
+            retry_manifest.unlink(missing_ok=True)
+            retry_environment[GATE_MANIFEST_VARIABLE] = str(retry_manifest)
+        outcome = run_command(command, retry_environment, timeout=timeout)
+        passed = retry_passed(outcome)
+        removed = fold_retry_manifest(Path(manifest), retry_manifest, gate_id(failure.target, test), passed) if manifest else []
+        if passed:
+            line = f"FLAKY {name}: failed in the shard's run, passed when run again alone ({outcome.seconds:.0f} s)"
+            if removed:
+                line += (
+                    "; the gate manifest's " + ", ".join(f"`{entry}`" for entry in removed)
+                    + " of the first run is recorded here, and the manifest now holds the retry's lines in its place"
+                )
+            flaky.append(line)
+        elif outcome.timed_out:
+            standing.append(
+                f"FAILED {name}: failed in the shard's run; run again alone it did not end in {timeout:.0f} s and"
+                " was stopped"
+            )
+        elif outcome.status == CARGO_TEST_FAILED and failed_tests(outcome.output) == [test]:
+            standing.append(f"FAILED TWICE {name}: failed in the shard's run, failed again when run again alone")
+        else:
+            standing.append(
+                f"FAILED {name}: failed in the shard's run; run again alone, the command ended with status"
+                f" {outcome.status} and no result for the test"
+            )
+
     total = time.monotonic() - started_shard
     closing = [
         f"shard {index} took {total:.0f} s for {len(commands)} commands, predicted {plan.loads[index]:.0f} s;"
         f" {len(failures)} failed"
     ]
-    closing.extend(f"failed with status {status}: {shlex.join(command)}" for command, status in failures)
+    closing.extend(f"failed with status {failure.status}: {shlex.join(failure.command)}" for failure in failures)
+    closing.extend(flaky + standing)
+    failed = bool(standing)
+    if failures and not failed:
+        closing.append(
+            f"the shard passes: each of the {len(flaky)} tests that failed passed when run again alone, and is"
+            " recorded as FLAKY above"
+        )
+    elif failed:
+        closing.append(f"the shard fails: {len(standing)} failures stand")
     for line in closing:
-        print(f"rust-test-shard: {line}", flush=True)
-    note("\n" + "".join(f"{line}\n\n" for line in closing))
-    if not failures:
+        say(line)
+    note("\n" + "".join(f"{line}\n\n" for line in closing[:1 + len(failures)]))
+    if flaky:
+        note("### FLAKY: failed in the shard's run, passed when run again alone\n\n")
+        note("".join(f"- {line}\n" for line in flaky) + "\n")
+    if standing:
+        note("### Failures that stand\n\n" + "".join(f"- {line}\n" for line in standing) + "\n")
+    if failures:
+        note(f"{closing[-1]}\n\n")
+    if not failed:
         return 0
-    return failures[0][1] if failures[0][1] > 0 else 1
+    return failures[0].status if failures[0].status > 0 else 1
 
 
 def refresh_durations(logs: list[Path], metadata: dict, path: Path) -> list[str]:
@@ -469,6 +816,7 @@ def refresh_durations(logs: list[Path], metadata: dict, path: Path) -> list[str]
 
 
 def main(argv: list[str] | None = None) -> int:
+    started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--shard-index", type=int)
     parser.add_argument("--shard-count", type=int)
@@ -477,11 +825,19 @@ def main(argv: list[str] | None = None) -> int:
         "--refresh-durations", nargs="+", type=Path, metavar="LOG",
         help=f"rewrite {shown(DURATIONS_PATH)} from these shard logs instead of running a shard",
     )
+    parser.add_argument(
+        "--time-limit-minutes", type=float, metavar="MINUTES",
+        help="the minutes this run may take in all: no failed test is run again past them",
+    )
     args = parser.parse_args(argv)
     refresh = args.refresh_durations is not None
     coordinates = [args.shard_index is not None, args.shard_count is not None]
-    if (refresh and (any(coordinates) or args.dry_run)) or (not refresh and not all(coordinates)):
+    limited = args.time_limit_minutes is not None
+    if (refresh and (any(coordinates) or args.dry_run or limited)) or (not refresh and not all(coordinates)):
         parser.error("give --shard-index and --shard-count, or --refresh-durations alone")
+    if args.time_limit_minutes is not None and not args.time_limit_minutes > 0:
+        parser.error("--time-limit-minutes must be more than zero")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
     try:
         metadata = json.loads(subprocess.check_output(
             ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
@@ -506,11 +862,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{RUN_PREFIX} run={run} shard={args.shard_index}/{args.shard_count} date={today}", flush=True)
         for line in description:
             print(f"# {line}", flush=True)
-        summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary:
             with open(summary, "a", encoding="utf-8") as handle:
                 handle.write("```\n" + "\n".join(description) + "\n```\n\n")
-        return run_shard(plan, args.shard_index, summary)
+        deadline = None if args.time_limit_minutes is None else started + args.time_limit_minutes * 60
+        return run_shard(plan, args.shard_index, summary, dict(os.environ), deadline)
     except ValueError as error:
         parser.error(str(error))
     except subprocess.CalledProcessError as error:

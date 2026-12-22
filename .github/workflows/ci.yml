@@ -833,6 +833,9 @@ jobs:
         with:
           path: ~/.cache/prism-qbit
           key: prism-qbit-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-prism-qbit.sh') }}
+      # --time-limit-minutes: no failed test is run again past the job's
+      # timeout less the ten minutes its other steps may take, so a shard that
+      # is out of time still uploads its log.
       - name: Run workspace test shard in required integration mode
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
         env:
@@ -842,6 +845,7 @@ jobs:
           set -euo pipefail
           python3 scripts/run_rust_test_shard.py \
             --shard-index "$SHARD_INDEX" --shard-count "$SHARD_COUNT" \
+            --time-limit-minutes 50 \
             2>&1 | tee "${PRISM_TEST_LOG}"
       # The Python shards run the import admission gate's hermetic tests. Its SQL against a
       # schema `qbit-prism-server migrate` made needs this job's PostgreSQL and the server binary.

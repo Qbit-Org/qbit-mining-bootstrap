@@ -216,6 +216,34 @@ workflow from its merge with this pull request's base branch, so a workflow
 changed on that base branch could have uploaded the artifact without running
 the shards; see that document's "What remains possible".
 
+### A failed test is run once more
+
+When a command fails and its test binary ran to its end and listed the tests
+that failed, the shard runs each of them again after its last command: alone,
+by its exact name, in a new process, for at most the time its whole command
+took plus a minute. A test that then passes is recorded as `FLAKY` in the log
+and in the job summary, with its binary and both results, and the shard
+passes. The first run's output stays in the log, and the command still counts
+as failed in the table and in its `rust-test-shard-duration:` line. A test
+that fails again, or whose retry ends without a result, fails the shard.
+Nothing is run again when
+
+- the binary's own results are not known: a build failure, a crash, a signal,
+  or any output that does not end with libtest's list of failed tests, its
+  result line and cargo's `error: test failed` alone;
+- more than three tests failed in the shard (`RETRY_LIMIT`), which is a
+  change that broke something, not a timing-sensitive test;
+- the shard is out of time (`--time-limit-minutes`, set below the job's
+  timeout so the log is still uploaded);
+- the shard runs under `--dry-run`.
+
+Those failures stand, each with a `NOT RETRIED` line that says why. A retry
+writes its gate lines to a file of its own, which is then appended to the
+shard's manifest. When the retry passed, a `failed` line the first run wrote
+for that test is taken out of the manifest and quoted in the `FLAKY` record,
+so the proof reads the retry's lines: a test that executed twice has two
+`executed` lines, which the checker counts once and notes.
+
 ## Running locally
 
 The public-reader credential tests require PostgreSQL to reject missing or
