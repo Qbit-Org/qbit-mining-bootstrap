@@ -5836,8 +5836,9 @@ recovers through the WAL archive and starts a new timeline, which the latch
 reads as rollback evidence even with the peer down, so the node waits for the
 peer. A restore that keeps the timeline, such as a base backup started without
 recovery or a filesystem snapshot rollback, is caught only when the peer is
-reachable at start and the sync does not refuse it. If the peer is down, or
-the sync is refused, clear the verification first, so the node waits for it:
+reachable at start and its first pass neither fails nor is refused, which
+cannot be known before the start. After every such restore, clear the
+verification first, so the node waits for the peer:
 
 ```sql
 UPDATE qbit_prism_node_lineage
