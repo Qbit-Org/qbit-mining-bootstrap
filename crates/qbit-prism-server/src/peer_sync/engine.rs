@@ -1049,7 +1049,7 @@ impl PeerSync {
             // A batch held here as the peer holds it is passed over, as on
             // an ordinary start every one is: nothing is written, and the
             // verification stays.
-            if batch.row_count > 0 && !self.holds_alike(&batch).await? {
+            if batch.row_count > 0 && !self.holds_alike(&batch, true).await? {
                 self.own_rows_missing().await?;
                 *clock_ms = (*clock_ms).max(batch.highest_accepted_at_ms);
                 applied.merge(
@@ -1075,6 +1075,15 @@ impl PeerSync {
     /// holds nothing at its `share_seq`, wherever the peer's refused mark
     /// stands by now. A share that no longer differs is passed over, and
     /// its row in the table is the operator's to keep or remove.
+    ///
+    /// Both hold inside the ranges both databases keep, as the comparison
+    /// of the batches does. Either node archives and detaches a partition
+    /// on that partition's own conditions, which never look at this table:
+    /// a recorded share in a range this database has detached is not
+    /// compared, and one in a range the peer has detached is not taken for
+    /// one the peer lacks. A row kept in the table for a share that is alike
+    /// again must never stop a node from serving once that share is
+    /// archived.
     async fn remeet_recorded_share_conflicts(
         &mut self,
         connection: &mut sqlx::PgConnection,
@@ -1094,7 +1103,7 @@ impl PeerSync {
                 return Ok(());
             };
             let batch = bounded(peer::shares_with_ids(connection, node, &keys)).await?;
-            if batch.row_count > 0 && !self.holds_alike(&batch).await? {
+            if batch.row_count > 0 && !self.holds_alike(&batch, true).await? {
                 self.own_rows_missing().await?;
                 *clock_ms = (*clock_ms).max(batch.highest_accepted_at_ms);
                 applied.merge(
@@ -1115,10 +1124,26 @@ impl PeerSync {
                 if !here.is_empty() {
                     let positions: Vec<i64> =
                         here.iter().map(|(share_seq, _)| *share_seq).collect();
-                    let held = bounded(peer::shares_held(connection, node, &positions)).await?;
+                    // The positions and the ranges the peer has a partition
+                    // attached for, read as one, as a batch is: a recorded
+                    // share counts as one the peer still lacks only where
+                    // the peer would hold it. In a range the peer has
+                    // archived and detached since, nothing says it differs.
+                    self.peer_read_open = true;
+                    let (attached, held) =
+                        bounded(peer::shares_held_attached(connection, node, &positions)).await?;
+                    self.peer_read_open = false;
+                    ensure!(
+                        !attached.is_empty(),
+                        "the peer's share ledger shows no attached partition whose bounds can be \
+                         read, so own-log recovery cannot tell which of this node's shares the \
+                         peer keeps"
+                    );
                     let lacked: Vec<(i64, String)> = here
                         .into_iter()
-                        .filter(|(share_seq, _)| !held.contains(share_seq))
+                        .filter(|(share_seq, _)| {
+                            in_ranges(&attached, *share_seq) && !held.contains(share_seq)
+                        })
                         .collect();
                     if !lacked.is_empty() {
                         self.own_log_in_doubt = true;
@@ -1168,13 +1193,17 @@ impl PeerSync {
         let node = self.node;
         let (held, ..) = self.ledger.highest_held_of(node).await?;
         let Some(held) = held else {
-            return Ok((0, None));
+            // No own share is held here: lost, or archived with every
+            // partition that held one. The peer's rows are read from the
+            // floor, not from below it, where its copies of the archived
+            // ones would be read and passed over one batch after another.
+            return Ok((floor, None));
         };
         let top = bounded(peer::share_at_or_below(connection, held, node)).await?;
         let Some(mut unlike) = top.highest else {
             return Ok((held, None));
         };
-        if unlike <= floor || self.holds_alike(&top).await? {
+        if unlike <= floor || self.holds_alike(&top, true).await? {
             return Ok((held, Some(unlike)));
         }
         // From here this database is known to lack an own share the peer
@@ -1227,8 +1256,17 @@ impl PeerSync {
     /// not held alike is noted here, in memory, before the answer is
     /// returned: whatever statement a caller runs next, the latch is not
     /// set from the local evidence if it fails.
-    async fn holds_alike(&mut self, batch: &ShareBatch) -> Result<bool> {
-        let alike = self.ledger.holds_shares_alike(batch).await?;
+    ///
+    /// With `kept_here`, a row in a range this database has archived and
+    /// detached is passed over: share-archive takes its partitions one at a
+    /// time, whatever older ones stay attached, and the peer may keep its
+    /// copy far longer, so such a row is no difference. Every comparison
+    /// that may start a recovery's work passes it. Only the search for
+    /// where two copies stop agreeing, which runs once a difference is
+    /// known, counts such a row as one this database lacks, so that it goes
+    /// on below the range instead of taking it for the end of the search.
+    async fn holds_alike(&mut self, batch: &ShareBatch, kept_here: bool) -> Result<bool> {
+        let alike = self.ledger.holds_shares_alike(batch, kept_here).await?;
         if !alike {
             self.own_log_in_doubt = true;
         }
@@ -1288,7 +1326,7 @@ impl PeerSync {
         let probe = bounded(peer::share_at_or_below(connection, at, self.node)).await?;
         match probe.highest {
             Some(share_seq) if share_seq > alike => {
-                Ok((!self.holds_alike(&probe).await?).then_some(share_seq))
+                Ok((!self.holds_alike(&probe, false).await?).then_some(share_seq))
             }
             _ => Ok(None),
         }
