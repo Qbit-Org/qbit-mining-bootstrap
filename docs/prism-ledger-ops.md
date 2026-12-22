@@ -5830,9 +5830,10 @@ frontend started since, and prove nothing
 Stop every frontend of the node, then restore the node's own backup. If the
 two databases' schema migrations differ, migrate the one that is behind
 before the restored node's frontends start (the end of this section says
-how). Then start the frontends in dual mode as usual. The own-log latch keeps
-the node out of service until it has pulled back its own rows the peer holds.
-pgBackRest's normal restore
+how). Then, after a restore that keeps the timeline, clear the verification
+(below), and only then start the frontends in dual mode as usual. The own-log
+latch keeps the node out of service until it has pulled back its own rows the
+peer holds. pgBackRest's normal restore
 recovers through the WAL archive and starts a new timeline, which the latch
 reads as rollback evidence even with the peer down, so the node waits for the
 peer. A restore that keeps the timeline, such as a base backup started without
@@ -5852,6 +5853,10 @@ is not stopped by it and never reads the cleared verification: its latch is
 already set, and each of its passes compares only the system identifier and
 the timeline, which that restore keeps. It goes on serving on the restored
 ledger.
+
+The node's wait for the peer has no end of its own, after either kind of
+restore: while it lasts, `qbit_prism_peer_sync_rollback_evidence` reads 1 and
+`qbit_prism_peer_sync_own_log_caught_up` reads 0.
 
 **A restored database whose schema differs from the peer's.** Own-log
 recovery reads the peer, and while the two databases' copied columns differ
@@ -5947,7 +5952,7 @@ and a restored node on an older binary, whose list lacks the column, recovers
 its own log and serves while they fail. Migrating the restored database ends
 that too.
 
-Before the restored node's frontend starts, read the migrations each database
+Before the restored node's frontends start, read the migrations each database
 records:
 
 ```sql
