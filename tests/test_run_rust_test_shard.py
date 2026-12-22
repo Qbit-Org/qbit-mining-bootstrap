@@ -14,20 +14,17 @@ import unittest
 from unittest import mock
 
 from scripts import run_rust_test_shard as runner
-from scripts.check_deleted_test_map import rust_code
 from scripts.run_rust_test_shard import (
-    COMPACT_SCALE, DURATION_LINE, DURATIONS_PATH, GATE_PACKAGE, IGNORED, RUN_LINE, Durations, key,
-    load_durations, main, plan_shards, refresh_durations, select_targets, shard_commands, target_sources,
-    workspace_targets,
+    COMPACT_SCALE, DURATION_LINE, DURATIONS_PATH, GATE_PACKAGE, IGNORED, RUN_LINE, Durations, gate_reach, key,
+    load_durations, main, plan_shards, refresh_durations, select_targets, shard_commands, workspace_targets,
 )
-from scripts.rust_test_reachability import RustReachability, cargo_test_targets
 
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE_SCRIPT = ROOT / "test" / "prism-native-tests.sh"
 GATE = "qbit_prism_test_gate"
-# The fixture below gives no source paths, so nothing in it is proven free of
-# gated tests and every target runs in the shards.
+# The fixture below has no gate crate among its packages, so nothing in it is
+# left out and every target runs in the shards.
 FIXTURE_GATED = "core::test::a_gated_case\n"
 
 
@@ -62,35 +59,25 @@ def commands(metadata, index, count, gated=frozenset(), durations=None):
     return shard_commands(plan_shards(metadata, count, durations or weights(), set(gated)), index)
 
 
-def build_workspace(root: Path, packages: dict) -> dict:
-    """Write a workspace's sources and return its `cargo metadata`.
+def workspace(packages: dict) -> dict:
+    """The `cargo metadata` of a workspace.
 
     `packages` maps a package name to its dependencies, as (name, kind,
-    rename), and its targets: (kind, name) to the files of that target, the
-    first of which is its root.
+    rename) with kind None, "dev" or "build", and its targets, as (kind, name).
+    The gate crate is a member unless `packages` names it.
     """
-    metadata = {"packages": [], "workspace_members": []}
-    for name, spec in packages.items():
-        targets = []
-        for (kind, target), files in spec["targets"].items():
-            for relative, text in files.items():
-                path = root / name / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(text, encoding="utf-8")
-            targets.append({"kind": [kind], "name": target, "src_path": str(root / name / next(iter(files)))})
-        metadata["packages"].append({
-            "id": name, "name": name, "targets": targets,
+    packages = {GATE_PACKAGE: {"targets": [("lib", GATE)]}} | packages
+    return {
+        "packages": [{
+            "id": name, "name": name,
+            "targets": [{"kind": [kind], "name": target} for kind, target in spec["targets"]],
             "dependencies": [
                 {"name": dependency, "kind": kind, "rename": rename}
                 for dependency, kind, rename in spec.get("deps", [])
             ],
-        })
-        metadata["workspace_members"].append(name)
-    return metadata
-
-
-def gate_package():
-    return {GATE_PACKAGE: {"targets": {("lib", GATE): {"src/lib.rs": "pub fn database_url() {}\n"}}}}
+        } for name, spec in packages.items()],
+        "workspace_members": list(packages),
+    }
 
 
 def ran(shards) -> Counter:
@@ -169,22 +156,16 @@ class RustTestShardTests(unittest.TestCase):
             package["targets"].reverse()
         self.assertEqual(shards, [commands(metadata, i, 4) for i in range(4)])
 
-        # In a workspace with sources, every key of IGNORED is proven free of the gate crate and is
-        # not in the gated list; only its --ignored selection keeps it.
-        clean = "#[test]\nfn passes() {}\n"
-        with tempfile.TemporaryDirectory() as directory:
-            server = {
-                (kind, name): {f"tests/{name}.rs": clean} for _, kind, name in IGNORED
-            } | {("test", "ungated"): {"tests/ungated.rs": clean}, ("test", "listed"): {"tests/listed.rs": clean}}
-            metadata = build_workspace(Path(directory), gate_package() | {
-                "qbit-prism-server": {"deps": [(GATE_PACKAGE, "dev", None)], "targets": server},
-            })
-            gated = {("qbit-prism-server", "listed")}
-            selection = select_targets(metadata, gated)
-            self.assertEqual(selection.left_out, [("qbit-prism-server", "test", "ungated")])
-            for target in IGNORED:
-                self.assertEqual(selection.reasons[target], "it has an --ignored selection")
-            shards = [commands(metadata, i, 3, gated) for i in range(3)]
+        # Every key of IGNORED here is in a package that cannot reach the gate
+        # crate and is not in the gated list; only its --ignored selection keeps it.
+        metadata = workspace({"qbit-prism-server": {
+            "targets": [(kind, name) for _, kind, name in IGNORED] + [("test", "ungated")],
+        }})
+        selection = select_targets(metadata, set())
+        self.assertEqual(selection.left_out, [("qbit-prism-server", "test", "ungated")])
+        for target in IGNORED:
+            self.assertEqual(selection.reasons[target], "it has an --ignored selection")
+        shards = [commands(metadata, i, 3) for i in range(3)]
         for target in IGNORED:
             owners = [index for index, shard in enumerate(shards) if any(target[2] in command for command in shard)]
             self.assertEqual(len(owners), 1, target)
@@ -193,341 +174,107 @@ class RustTestShardTests(unittest.TestCase):
         self.assertFalse(any("ungated" in command for shard in shards for command in shard))
 
     def test_a_target_that_uses_the_gate_but_lists_no_test_still_runs_in_the_shards(self):
-        clean = "#[test]\nfn passes() {}\n"
-        gated = f"fn url() {{ {GATE}::database_url(); }}\n"
-        tests = {
-            "direct": {"tests/direct.rs": f"use {GATE} as gate;\n"},
-            "by_path": {
-                "tests/by_path.rs": '#[path = "support/database.rs"]\nmod database;\n',
-                "tests/support/database.rs": gated,
-            },
-            "by_raw_path": {
-                "tests/by_raw_path.rs": '#[path = r#"support/raw.rs"#]\nmod raw;\n',
-                "tests/support/raw.rs": gated,
-            },
-            "by_module": {
-                "tests/by_module/main.rs": "mod helper;\n",
-                "tests/by_module/helper.rs": "#[cfg(unix)]\nmod deeper;\n",
-                "tests/by_module/helper/deeper.rs": gated,
-            },
-            "by_inline_module": {
-                "tests/by_inline_module/main.rs": "mod outer {\n    mod inner;\n}\n",
-                "tests/by_inline_module/outer/inner.rs": gated,
-            },
-            "by_path_from_a_module": {
-                "tests/by_path_from_a_module/main.rs": "mod helper;\n",
-                "tests/by_path_from_a_module/helper.rs": '#[path = "../shared/fixture.rs"]\nmod fixture;\n',
-                # A file named by `path` finds its own modules beside itself.
-                "tests/shared/fixture.rs": "mod beside;\n",
-                "tests/shared/beside.rs": gated,
-            },
-            "by_commented_module": {
-                "tests/by_commented_module/main.rs": "mod /* shared fixture */ helper;\nmod // and this one\n    other;\n",
-                "tests/by_commented_module/helper.rs": clean,
-                "tests/by_commented_module/other.rs": gated,
-            },
-            # Block comments nest, and a comment opener inside a literal is not one.
-            "by_nested_comment": {
-                "tests/by_nested_comment.rs": 'include /* outer /* inner */ outer */ !("support/nested.rs");\n',
-                "tests/support/nested.rs": gated,
-            },
-            "by_comment_after_a_literal": {
-                "tests/by_comment_after_a_literal/main.rs":
-                    'const OPENER: &str = "/*";\nconst QUOTE: char = \'"\';\nmod /* note */ helper;\n',
-                "tests/by_comment_after_a_literal/helper.rs": gated,
-            },
-            "by_comment_after_a_url": {
-                "tests/by_comment_after_a_url/main.rs":
-                    'const URL: &str = "https://example.com"; mod /* shared fixture */ helper;\n',
-                "tests/by_comment_after_a_url/helper.rs": gated,
-            },
-            "aliased_include": {
-                "tests/aliased_include.rs": 'use std::include as shared;\nshared!("support/aliased.rs");\n',
-                "tests/support/aliased.rs": gated,
-            },
-            "unterminated_comment": {"tests/unterminated_comment.rs": "fn passes() {}\n/* never closed\n"},
-            "by_include": {
-                "tests/by_include.rs": 'include!("support/included.rs");\n',
-                "tests/support/included.rs": gated,
-            },
-            "by_carrier": {"tests/by_carrier.rs": "use carrier::fixture;\n"},
-            "by_early_relay": {"tests/by_early_relay.rs": "use early_relay::early;\n"},
-            "by_murky": {"tests/by_murky.rs": "use murky::thing;\n"},
-            # The macro decides the file; a file of the module's own name must not stand in for it.
-            "macro_path": {
-                "tests/macro_path.rs":
-                    "macro_rules! helper_at { ($p:literal) => { #[path = $p] mod macro_helper; } }\n"
-                    'helper_at!("support/macro_gated.rs");\n',
-                "tests/support/macro_gated.rs": gated,
-                "tests/macro_helper.rs": clean,
-            },
-            "by_second_carrier": {"tests/by_second_carrier.rs": "use relay::fixture;\n"},
-            "by_rename": {"tests/by_rename.rs": "use gate_alias::database_url;\n"},
-            "macro_module": {"tests/macro_module.rs": "macro_rules! declare { ($name:ident) => { mod $name; } }\n"},
-            "computed_include": {"tests/computed_include.rs": 'include!(concat!(env!("OUT_DIR"), "/made.rs"));\n'},
-            "missing_module": {"tests/missing_module.rs": "mod nowhere;\n"},
-            # Rust reads the escape as a slash; the walk does not decode it.
-            "escaped_path": {
-                "tests/escaped_path.rs": '#[path = "support\\x2fescaped.rs"]\nmod escaped;\n',
-                "tests/support/escaped.rs": gated,
-                # A file of the module's own name must not stand in for it.
-                "tests/escaped.rs": clean,
-            },
-            "path_to_nowhere": {"tests/path_to_nowhere.rs": '#[path = "support/absent.rs"]\nmod helper;\n'},
-            # One literal leads to a file; it cannot stand for both modules.
-            "one_path_two_modules": {
-                "tests/one_path_two_modules.rs": '#[path = "support/clean.rs"]\nmod first;\nmod second;\n',
-                "tests/support/clean.rs": clean,
-            },
-            "unreadable": {"tests/unreadable.rs": "mod binary;\n", "tests/binary.rs": ""},
-            # Proven free of the gate: each names only crates that cannot hand it on.
-            "plain": {
-                "tests/plain/main.rs": '#[path = "../shared_clean/fixture.rs"]\nmod fixture;\nmod clean;\n',
-                # Words in a literal, a field and a method are not declarations.
-                "tests/plain/clean.rs": clean + 'const NOTE: &str = "a mod in prose; use std::include;";\n'
-                                              + "struct Plan { include: bool }\nfn path(p: &Plan) -> bool { p.include }\n",
-                "tests/shared_clean/fixture.rs": "mod beside;\n",
-                "tests/shared_clean/beside.rs": clean,
-            },
-            "uses_a_plain_library": {"tests/uses_a_plain_library.rs": "use plain::thing;\nuse app::thing;\n"},
-            "uses_a_dev_only_library": {"tests/uses_a_dev_only_library.rs": "use dev_only::thing;\n"},
+        # Nothing is listed. Whether a target uses the gate is not asked: every
+        # target of a package that can reach the gate crate runs in the shards.
+        targets = lambda name: [("lib", name.replace("-", "_")), ("bin", name), ("test", "cases"), ("example", "demo")]
+        reaching = {
+            "direct": [(GATE_PACKAGE, None, None)],
+            "dev-only": [(GATE_PACKAGE, "dev", None)],
+            "build-only": [(GATE_PACKAGE, "build", None)],
+            # The manifest calls the gate crate by another name.
+            "renamed": [(GATE_PACKAGE, "dev", "testing-support")],
+            # `outer` links `inner`, which links the gate crate; `outer` is
+            # listed first, so one pass over the packages does not find it.
+            "through": [("outer", "dev", None)],
+            "outer": [("inner", None, None)],
+            "inner": [(GATE_PACKAGE, None, None)],
         }
-        with tempfile.TemporaryDirectory() as directory:
-            files = {("test", name): sources for name, sources in tests.items()}
-            metadata = build_workspace(Path(directory), gate_package() | {
-                # Hands on what `carrier` hands on, and comes before it: one
-                # pass over the packages does not find this.
-                "early-relay": {
-                    "deps": [("carrier", None, None)],
-                    "targets": {("lib", "early_relay"): {"src/lib.rs": "pub use carrier::fixture as early;\n"}},
-                },
-                # Links a library that hands the gate on and cannot be read
-                # through: it may hand it on without naming it.
-                "murky": {
-                    "deps": [("carrier", None, None)],
-                    "targets": {("lib", "murky"): {
-                        "src/lib.rs": "macro_rules! declare { ($name:ident) => { mod $name; } }\npub fn thing() {}\n",
-                    }},
-                },
-                # Links the gate outside its tests and names it: it hands the gate on.
-                "carrier": {
-                    "deps": [(GATE_PACKAGE, None, None)],
-                    "targets": {("lib", "carrier"): {"src/lib.rs": f"pub use {GATE} as fixture;\n"}},
-                },
-                # Hands on what `carrier` hands on.
-                "relay": {
-                    "deps": [("carrier", None, None)],
-                    "targets": {("lib", "relay"): {"src/lib.rs": "pub use carrier::fixture;\n"}},
-                },
-                # Its library is built without its dev-dependencies, so a test
-                # elsewhere cannot reach the gate through it.
-                "dev-only": {
-                    "deps": [(GATE_PACKAGE, "dev", None)],
-                    "targets": {("lib", "dev_only"): {
-                        "src/lib.rs": f"#[cfg(test)]\nmod tests {{ use {GATE} as gate; }}\n",
-                    }},
-                },
-                "plain": {"targets": {("lib", "plain"): {"src/lib.rs": "pub fn thing() {}\n"}}},
-                "app": {
-                    "deps": [
-                        (GATE_PACKAGE, "dev", None), (GATE_PACKAGE, "dev", "gate-alias"), ("carrier", "dev", None),
-                        ("early-relay", "dev", None), ("murky", "dev", None),
-                        ("relay", "dev", None), ("plain", None, None), ("dev-only", None, None),
-                    ],
-                    "targets": {
-                        ("lib", "app"): {"src/lib.rs": "pub fn thing() {}\n"},
-                        ("bin", "app-tool"): {"src/main.rs": "fn main() { app::thing(); }\n"},
-                    } | files,
-                },
-            })
-            (Path(directory) / "app" / "tests" / "binary.rs").write_bytes(b"\xff\xfe")
-            selection = select_targets(metadata, set())
-            shards = [commands(metadata, i, 4) for i in range(4)]
-        self.assertEqual(selection.left_out, [
-            ("app", "bin", "app-tool"), ("app", "lib", "app"), ("app", "test", "plain"),
-            ("app", "test", "uses_a_dev_only_library"), ("app", "test", "uses_a_plain_library"),
-            ("plain", "lib", "plain"),
-        ])
-        reasons = {name: selection.reasons[package, kind, name] for package, kind, name in selection.reasons}
-        for name in ("direct", "by_path", "by_raw_path", "by_module", "by_inline_module", "by_path_from_a_module",
-                     "by_commented_module", "by_nested_comment", "by_comment_after_a_literal", "by_comment_after_a_url",
-                     "by_include",
-                     "by_rename", "dev_only"):
-            self.assertEqual(reasons[name], "its sources name the gate crate", name)
-        self.assertEqual(reasons["by_carrier"], "its sources name carrier, which hands the gate crate on")
-        self.assertEqual(reasons["by_second_carrier"], "its sources name relay, which hands the gate crate on")
-        self.assertEqual(reasons["by_early_relay"], "its sources name early-relay, which hands the gate crate on")
-        self.assertEqual(reasons["early_relay"], "its library hands the gate crate on")
-        self.assertEqual(reasons["by_murky"], "its sources name murky, which hands the gate crate on")
-        self.assertIn("has a `mod` that is not a plain declaration", reasons["murky"])
-        self.assertEqual(reasons["carrier"], "its library hands the gate crate on")
-        self.assertEqual(reasons["relay"], "its library hands the gate crate on")
-        self.assertEqual(reasons[GATE], "it is the gate crate")
-        for name, why in [
-            ("macro_module", "has a `mod` that is not a plain declaration"),
-            ("computed_include", "includes a file that could not be found"),
-            ("missing_module", "module nowhere of"), ("unreadable", "could not be read"),
-            ("escaped_path", "has a path literal with an escape"), ("path_to_nowhere", "module helper of"),
-            ("one_path_two_modules", "module first of"),
-            ("unterminated_comment", "has a comment or a literal that does not end"),
-            ("aliased_include", "imports the include macro"),
-            ("macro_path", "has a `path` attribute that is not a literal"),
-        ]:
-            self.assertTrue(reasons[name].startswith("not proven: "), name)
-            self.assertIn(why, reasons[name])
+        apart = {
+            "apart": [],
+            # A library is built for its dependants without its
+            # dev-dependencies and its build-dependencies.
+            "beside-dev": [("dev-only", None, None)],
+            "beside-build": [("build-only", "dev", None)],
+            "beside-renamed": [("renamed", None, None), ("apart", "dev", "testing-support")],
+        }
+        metadata = workspace({name: {"deps": deps, "targets": targets(name)} for name, deps in (reaching | apart).items()})
+        self.assertEqual(gate_reach(metadata), {
+            GATE_PACKAGE: "it is in the gate crate's package",
+            "direct": "its package depends on the gate crate",
+            "dev-only": "its package depends on the gate crate",
+            "build-only": "its package depends on the gate crate",
+            "renamed": "its package depends on the gate crate",
+            "through": "its package depends on outer, which links the gate crate",
+            "outer": "its package depends on inner, which links the gate crate",
+            "inner": "its package depends on the gate crate",
+        })
+        selection = select_targets(metadata, set())
+        self.assertEqual(selection.left_out, sorted(
+            (name, kind, target) for name in apart for kind, target in targets(name)
+        ))
+        self.assertEqual(sorted(selection.reasons), sorted(
+            [(name, kind, target) for name in reaching for kind, target in targets(name)]
+            + [(GATE_PACKAGE, "lib", GATE)]
+        ))
+        for target, reason in selection.reasons.items():
+            self.assertEqual(reason, gate_reach(metadata)[target[0]])
+        shards = [commands(metadata, i, 4) for i in range(4)]
         self.assertEqual(ran(shards), Counter(
             (package, kind, "" if kind == "lib" else name) for package, kind, name in selection.reasons
         ))
-        self.assertEqual(len(selection.reasons), 32)
+        # The order the packages come in does not matter.
+        metadata["packages"].reverse()
+        self.assertEqual(select_targets(metadata, set()).left_out, selection.left_out)
 
-    def test_a_library_that_is_not_proven_keeps_whoever_names_it_in_the_shards(self):
-        # The library has the gate only as a dev-dependency, so it does not
-        # hand the gate on; what it hands on is a way to pull in a file the
-        # walk cannot see from the caller. Each form expands, or is used, in
-        # the crate that names the library.
-        clean = "#[test]\nfn passes() {}\n"
-        gated = f"fn url() {{ {GATE}::database_url(); }}\n"
-        wrappers = {
-            "a macro that wraps include!":
-                "#[macro_export]\nmacro_rules! fixture { ($f:literal) => { include!($f); } }\n",
-            "a macro that wraps a path module":
-                "#[macro_export]\nmacro_rules! fixture { ($p:literal) => { #[path = $p] mod fixture; } }\n",
-            "a re-exported include": "pub use std::include as fixture;\n",
-        }
-        for form, wrapper in wrappers.items():
-            with self.subTest(form=form), tempfile.TemporaryDirectory() as directory:
-                metadata = build_workspace(Path(directory), gate_package() | {
-                    # `far` names `mid`, which names `app`: listed first, so
-                    # one pass over the packages does not reach `far`.
-                    "far": {
-                        "deps": [("mid", None, None)],
-                        "targets": {("lib", "far"): {"src/lib.rs": "pub use mid::fixture;\n"}},
-                    },
-                    "mid": {
-                        "deps": [("app", None, None)],
-                        "targets": {("lib", "mid"): {"src/lib.rs": "pub use app::fixture;\n"}},
-                    },
-                    "app": {"deps": [(GATE_PACKAGE, "dev", None)], "targets": {
-                        # A file of the module's own name, so only the macro's `path` is unknown.
-                        ("lib", "app"): {"src/lib.rs": wrapper, "src/fixture.rs": clean},
-                        ("test", "caller"): {
-                            "tests/caller.rs": 'app::fixture!("support/gated.rs");\n',
-                            "tests/support/gated.rs": gated,
-                        },
-                        ("test", "quiet"): {"tests/quiet.rs": clean},
-                        ("bin", "tool"): {"src/main.rs": "fn main() {}\n"},
-                    }},
-                    "other": {
-                        "deps": [(GATE_PACKAGE, "dev", None), ("app", "dev", None), ("far", "dev", None),
-                                 ("bystander", None, None)],
-                        "targets": {
-                            ("test", "direct"): {"tests/direct.rs": 'use app::fixture;\nfixture!("gated.rs");\n'},
-                            ("test", "through"): {"tests/through.rs": 'far::fixture!("gated.rs");\n'},
-                            ("test", "apart"): {"tests/apart.rs": "use bystander::thing;\n"},
-                        },
-                    },
-                    "bystander": {"targets": {("lib", "bystander"): {"src/lib.rs": "pub fn thing() {}\n"}}},
-                })
-                selection = select_targets(metadata, set())
-                self.assertEqual(selection.left_out, [
-                    ("app", "bin", "tool"), ("app", "test", "quiet"), ("bystander", "lib", "bystander"),
-                    ("other", "test", "apart"),
-                ])
-                reasons = selection.reasons
-                self.assertTrue(reasons["app", "lib", "app"].startswith("not proven: "))
-                self.assertNotIn("whose library", reasons["app", "lib", "app"])
-                named = "not proven: its sources name {}, whose library is not proven"
-                self.assertEqual(reasons["app", "test", "caller"], named.format("app"))
-                self.assertEqual(reasons["other", "test", "direct"], named.format("app"))
-                self.assertEqual(reasons["mid", "lib", "mid"], named.format("app"))
-                self.assertEqual(reasons["far", "lib", "far"], named.format("mid"))
-                self.assertEqual(reasons["other", "test", "through"], named.format("far"))
-
-    def test_the_module_walk_ends_and_stays_inside_the_workspace(self):
-        gated = f"fn url() {{ {GATE}::database_url(); }}\n"
-        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as elsewhere:
-            (Path(elsewhere) / "helper.rs").write_text(gated, encoding="utf-8")
-            outside = os.path.relpath(Path(elsewhere) / "helper.rs", Path(directory) / "app" / "tests")
-            metadata = build_workspace(Path(directory), gate_package() | {
-                "app": {"deps": [(GATE_PACKAGE, "dev", None)], "targets": {
-                    # Two inline modules with directories of their own: each
-                    # literal applies to every directory found, so unresolved
-                    # paths (`one/../one`) would multiply without end.
-                    ("test", "inline_paths"): {
-                        "tests/inline_paths/main.rs":
-                            '#[path = "../one"]\nmod one { mod first; }\n#[path = "../two"]\nmod two { mod second; }\n',
-                        "tests/one/first.rs": "#[test]\nfn passes() {}\n",
-                        "tests/two/second.rs": gated,
-                    },
-                    ("test", "leaves_the_workspace"): {
-                        "tests/leaves_the_workspace.rs": f'#[path = "{outside}"]\nmod helper;\n',
-                    },
-                    ("test", "includes_from_outside"): {
-                        "tests/includes_from_outside.rs": f'include!("{outside}");\n',
-                    },
-                }},
-            })
-            metadata["workspace_root"] = directory
-            calls = []
-            is_dir = Path.is_dir
-
-            def counted(path):
-                calls.append(path)
-                self.assertLess(len(calls), 2000, "the module walk does not end")
-                return is_dir(path)
-
-            with mock.patch.object(Path, "is_dir", counted):
-                selection = select_targets(metadata, set())
-        self.assertEqual(selection.left_out, [])
-        self.assertEqual(selection.reasons["app", "test", "inline_paths"], "its sources name the gate crate")
-        self.assertIn("module helper of", selection.reasons["app", "test", "leaves_the_workspace"])
-        self.assertIn("includes a file that could not be found", selection.reasons["app", "test", "includes_from_outside"])
-
-    def test_a_workspace_without_the_gate_crate_proves_nothing(self):
-        with tempfile.TemporaryDirectory() as directory:
-            metadata = build_workspace(Path(directory), {
-                "plain": {"targets": {("lib", "plain"): {"src/lib.rs": "pub fn thing() {}\n"}}},
-            })
-            selection = select_targets(metadata, set())
+    def test_a_workspace_without_the_gate_crate_leaves_nothing_out(self):
+        metadata = workspace({"plain": {"targets": [("lib", "plain")]}})
+        metadata["workspace_members"].remove(GATE_PACKAGE)
+        self.assertIsNone(gate_reach(metadata))
+        selection = select_targets(metadata, set())
         self.assertEqual(selection.left_out, [])
         self.assertEqual(
-            selection.reasons["plain", "lib", "plain"], f"not proven: {GATE_PACKAGE} is not in the workspace",
+            selection.reasons, {("plain", "lib", "plain"): f"{GATE_PACKAGE} is not a workspace package, so nothing is left out"},
         )
 
     def test_every_target_named_in_the_gated_list_runs_in_exactly_one_shard(self):
-        clean = "#[test]\nfn passes() {}\n"
         listed = [f"case_{index:02}" for index in range(9)] + ["hyphen-ated"]
-        with tempfile.TemporaryDirectory() as directory:
-            targets = {("test", name): {f"tests/{name}.rs": clean} for name in listed + ["unlisted"]}
-            metadata = build_workspace(Path(directory), gate_package() | {
-                "app": {"targets": {("lib", "app"): {"src/lib.rs": clean}, ("bin", "app"): {"src/main.rs": clean}} | targets},
-            })
-            # The gated list names the crate, which spells a hyphen as an
-            # underscore and is the same for a library and a binary of one name.
-            gated = {("app", name.replace("-", "_")) for name in listed} | {("app", "app")}
-            shards = [commands(metadata, i, 4, gated) for i in range(4)]
-            selection = select_targets(metadata, gated)
-            with self.assertRaisesRegex(ValueError, "app::renamed"):
-                select_targets(metadata, gated | {("app", "renamed")})
-        self.assertEqual(selection.left_out, [("app", "test", "unlisted")])
-        for target in set(selection.reasons) - {(GATE_PACKAGE, "lib", GATE)}:
-            self.assertEqual(selection.reasons[target], "the gated list names it")
+        metadata = workspace({
+            "app": {
+                "deps": [(GATE_PACKAGE, "dev", None)],
+                "targets": [("lib", "app"), ("bin", "app")] + [("test", name) for name in listed + ["unlisted"]],
+            },
+            "apart": {"targets": [("lib", "apart"), ("test", "stray")]},
+        })
+        # The gated list names the crate, which spells a hyphen as an
+        # underscore and is the same for a library and a binary of one name.
+        gated = {("app", name.replace("-", "_")) for name in listed} | {("app", "app")}
+        shards = [commands(metadata, i, 4, gated) for i in range(4)]
+        selection = select_targets(metadata, gated)
+        self.assertEqual(selection.left_out, [("apart", "lib", "apart"), ("apart", "test", "stray")])
+        self.assertEqual(
+            {target: reason for target, reason in selection.reasons.items() if reason == "the gated list names it"},
+            dict.fromkeys(
+                [("app", "test", name) for name in listed] + [("app", "lib", "app"), ("app", "bin", "app")],
+                "the gated list names it",
+            ),
+        )
+        self.assertEqual(selection.reasons["app", "test", "unlisted"], "its package depends on the gate crate")
         self.assertEqual(ran(shards), Counter(
-            [("app", "test", name) for name in listed]
+            [("app", "test", name) for name in listed + ["unlisted"]]
             + [("app", "lib", ""), ("app", "bin", "app"), (GATE_PACKAGE, "lib", "")]
         ))
-
-    def test_the_module_walk_finds_every_file_the_reachability_proof_finds(self):
-        # scripts/rust_test_reachability.py accepts only what it can prove
-        # reachable; the walk here must find at least as much, on the real tree.
-        proven: dict[tuple[str, str, str], set[Path]] = {}
-        for target, path, _, _ in RustReachability(ROOT, rust_code).visited:
-            proven.setdefault(target, set()).add(path)
-        roots = dict(cargo_test_targets(ROOT))
-        self.assertGreater(len(roots), 100)
-        for target, root in roots.items():
-            texts, _ = target_sources(root)
-            self.assertEqual(proven[target] - set(texts), set(), target)
+        # A listed test that is no target, or that lives where the gate crate
+        # cannot be reached, is an error and never a silent skip.
+        with self.assertRaisesRegex(ValueError, "no workspace target: app::renamed"):
+            select_targets(metadata, gated | {("app", "renamed")})
+        with self.assertRaisesRegex(ValueError, "cannot reach the gate crate.*: apart$"):
+            select_targets(metadata, gated | {("apart", "stray")})
+        with shard_environment(metadata, gated="apart::stray::a_case\n", durations=durations_document()) as shard:
+            for arguments in ([], ["--dry-run"]):
+                with self.assertRaises(SystemExit) as stopped:
+                    main(["--shard-index", "0", "--shard-count", "1"] + arguments)
+                self.assertEqual(stopped.exception.code, 2)
+            self.assertEqual(shard.run.call_count, 0)
 
     def test_heavy_targets_spread_across_shards_and_loads_stay_balanced(self):
         # Round-robin over the sorted list put the server lib,
@@ -539,7 +286,11 @@ class RustTestShardTests(unittest.TestCase):
         for package, kind, name in list(durations.seconds) + [("qbit-prism-server", "test", f"new_{i}") for i in range(5)]:
             packages.setdefault(package, []).append({"kind": [kind], "name": name})
         metadata = {
-            "packages": [{"id": name, "name": name, "targets": targets} for name, targets in packages.items()],
+            # Every package can reach the gate crate, so the whole file is planned.
+            "packages": [{
+                "id": name, "name": name, "targets": targets,
+                "dependencies": [{"name": GATE_PACKAGE, "kind": "dev", "rename": None}],
+            } for name, targets in packages.items()],
             "workspace_members": list(packages),
         }
         targets = workspace_targets(metadata)
@@ -607,35 +358,37 @@ class RustTestShardTests(unittest.TestCase):
                 self.assertEqual(printed, [shlex.join(command) for command in expected])
 
     def test_the_dry_run_says_what_is_measured_what_is_defaulted_and_what_is_left_out(self):
-        clean = "#[test]\nfn passes() {}\n"
-        with tempfile.TemporaryDirectory() as directory:
-            metadata = build_workspace(Path(directory), gate_package() | {
-                "app": {"deps": [(GATE_PACKAGE, "dev", None)], "targets": {
-                    ("test", "measured"): {"tests/measured.rs": f"use {GATE};\n"},
-                    ("test", "new"): {"tests/new.rs": f"use {GATE};\n"},
-                    ("test", "ungated"): {"tests/ungated.rs": clean},
-                    ("lib", "app"): {"src/lib.rs": clean},
-                }},
-            })
-            document = durations_document({"app::test::measured": 300, "app::test::gone": 5}, default=40)
-            document["spread"] = {"app::test::measured": {"fastest": 200, "slowest": 610, "samples": 7}}
-            with shard_environment(metadata, gated="app::measured::a_case\n", durations=document) as shard:
-                self.assertEqual(main(["--shard-index", "0", "--shard-count", "1", "--dry-run"]), 0)
-                printed = shard.output.getvalue().splitlines()
+        metadata = workspace({
+            "app": {"deps": [(GATE_PACKAGE, "dev", None)], "targets": [("test", "measured"), ("test", "new")]},
+            "apart": {"targets": [("lib", "apart"), ("test", "ungated")]},
+            "alone": {"targets": [("bin", "alone")]},
+        })
+        document = durations_document({"app::test::measured": 300, "app::test::gone": 5}, default=40)
+        document["spread"] = {"app::test::measured": {"fastest": 200, "slowest": 610, "samples": 7}}
+        with shard_environment(metadata, gated="app::measured::a_case\n", durations=document) as shard:
+            self.assertEqual(main(["--shard-index", "0", "--shard-count", "1", "--dry-run"]), 0)
+            printed = shard.output.getvalue().splitlines()
         self.assertIn("# shard 0 of 1: 3 of 3 selected targets, predicted 380 s", printed)
         self.assertIn("# predicted seconds per shard: 380; spread 0", printed)
         self.assertIn("# 2 of this shard's targets have no measurement and weigh the default 40 s", printed)
         self.assertIn(
             "#   app::test::measured: 300 s (measured, 200 to 610 s over 7 samples); the gated list names it", printed,
         )
-        self.assertIn("#   app::test::new: 40 s (default, not measured); its sources name the gate crate", printed)
+        self.assertIn(
+            "#   app::test::new: 40 s (default, not measured); its package depends on the gate crate", printed,
+        )
+        self.assertIn(
+            f"#   {GATE_PACKAGE}::lib::{GATE}: 40 s (default, not measured); it is in the gate crate's package", printed,
+        )
         self.assertTrue(any(line.startswith("# weights: ") and "2026-12-01 to 2026-12-02 in runs 1" in line for line in printed))
         left = printed.index(
-            "# left to the Rust tests job: 2 targets that the gated list does not name, that have no"
-            " --ignored selection and whose sources cannot reach the gate crate"
+            "# left to the Rust tests job: 3 targets whose package cannot reach the gate crate through the"
+            " workspace's dependencies: alone, apart"
         )
-        self.assertEqual(printed[left + 1:left + 3], ["#   app::lib::app", "#   app::test::ungated"])
-        self.assertFalse(any("ungated" in line for line in printed if line.startswith("cargo ")))
+        self.assertEqual(
+            printed[left + 1:left + 4], ["#   alone::bin::alone", "#   apart::lib::apart", "#   apart::test::ungated"],
+        )
+        self.assertEqual(len([line for line in printed if line.startswith("cargo ")]), 3)
 
     def test_job_summary_records_each_command_duration_even_on_failure(self):
         metadata = fixture_metadata()

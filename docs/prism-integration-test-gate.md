@@ -137,24 +137,16 @@ count verified in a green run.
 
 The job has four shards, each with its own PostgreSQL service and qbitd.
 [scripts/run_rust_test_shard.py](../scripts/run_rust_test_shard.py) discovers
-the workspace targets from Cargo metadata and runs, in the shards, only those
-that can hold a gated test: a target the expected list names, a target with an
-explicit `--ignored` selection, or a target whose sources can reach the gate
-crate, directly or through a workspace library that links and names it. Every
-other target stays with the `rust-tests` job, which runs it in full. The
-script reads source text and does not compile it: from a target's root file it
-follows each `mod name;` to its file, each literal `#[path]` and each literal
-`include!`, inside the workspace, and looks in the files it reached for the
-name of the gate crate or of such a library. A target is left to `rust-tests`
-only when every one of those steps could be followed and none of the names
-was found. It is "not proven", and stays in the shards, when a step could not
-be followed (a module or path made by a macro, a computed or imported
-`include!`, a module with no file, a file outside the workspace or one that
-cannot be read) or when its sources name a library that is itself not proven;
-the dry run prints which. So a new gated test that is not yet in the list
-still executes here and fails the proof. The one thing not read is code that
-a procedural macro or a build script generates; no workspace crate is or has
-one today. The selected targets are assigned longest first, each to
+the workspace targets from Cargo metadata. A gated test must link the gate
+crate, so the shards run every target of every package that can reach the
+gate crate through the workspace's dependency graph: the package's own
+dependencies, dev-dependencies and build-dependencies, and the ordinary
+dependencies of those. A target is left to the `rust-tests` job, which runs
+it in full, only when its package cannot reach the gate crate at all. The
+script does not read Rust source, so a new gated test that is not yet in the
+list still executes here and fails the proof, wherever in such a package it
+is written. A listed test in a package that cannot reach the gate crate is an
+error. The selected targets are assigned longest first, each to
 the shard with the least estimated time so far. The estimates are the measured
 seconds in
 [test/prism-rust-shard-durations.json](../test/prism-rust-shard-durations.json),
