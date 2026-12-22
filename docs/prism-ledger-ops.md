@@ -2476,7 +2476,7 @@ fallback alone never confirms. A restore from an old backup could have
 resurrected an ownership claim the pair has since moved. A restore or a
 rebuild can also bring a carry owner back without landings its peer had not
 pulled: before it is started, see
-[which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change).
+[which node gives way](#which-node-gives-way).
 
 **After the peer's release.** Once the peer's latest row is a `release`, only a
 claim that `carry-owner transfer` made after reading that release pays: its
@@ -2501,7 +2501,7 @@ frontend of the node and clear the verification as after any restore that
 keeps the timeline ([restoring a node](#restoring-a-node-from-its-own-backup)).
 On a carry owner that may have lost landings the peer had not pulled, set
 `PRISM_CARRY_OWNER=false` on every frontend first
-([which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change)).
+([which node gives way](#which-node-gives-way)).
 Only then start them: each waits for the peer, and its own-log check at start
 (D-8) recovers the rows from it.
 
@@ -2515,7 +2515,7 @@ none, and only once:
 A node restored from a backup older than its first row therefore does not seed
 a new claim: own-log recovery brings its rows back from the peer, a carry
 owner's claim among them
-([which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change)).
+([which node gives way](#which-node-gives-way)).
 Each node's database must be reachable from the other for the first seed.
 
 **Cutover order.** Start B (the non-owner) first, then A. If A starts first, it
@@ -2533,15 +2533,15 @@ current one); `qbit_prism_carry_owner_alert` is 1 when it needs an operator.
 | --- | --- | --- | --- |
 | `paying` | pays carry | no | This node is the only carry owner. |
 | `not_owner` | carry-free | no | The configured non-owner. |
-| `peer_unconfirmed` | carry-free | no | An owner waiting for its first live read of the peer since it started. Check `PRISM_PEER_DATABASE_URL` and the link if it lasts. |
-| `setting_pending` | carry-free | after 30 min | On a carry owner restored or rebuilt without landings its peer had not pulled (as with the peer sync refused, failing or unreachable), leave `PRISM_CARRY_OWNER=false` ([which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change)). Otherwise: `carry-owner release` or `transfer` changed the journal, and `PRISM_CARRY_OWNER` was not changed to match yet. Change it and restart the frontend. |
-| `config_mismatch` | carry-free | yes | On a carry owner restored or rebuilt without landings its peer had not pulled (as with the peer sync refused, failing or unreachable), leave `PRISM_CARRY_OWNER=false` ([which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change)). Otherwise: `PRISM_CARRY_OWNER` disagrees with this node's journal, not through a transfer. Fix the setting. |
+| `peer_unconfirmed` | carry-free | no | An owner waiting for its first live read of the peer since it started. Check `PRISM_PEER_DATABASE_URL` and the link if it lasts. After a restore or a rebuild, read [which node gives way](#which-node-gives-way) first: once the peer is read, the owner pays. |
+| `setting_pending` | carry-free | after 30 min | On a carry owner restored or rebuilt, leave `PRISM_CARRY_OWNER=false` until `carry-owner transfer`, run there without `--confirm` or `--from-height` and with every earlier coinbase tag and fee program, shows `chain_scan` ok ([which node gives way](#which-node-gives-way)). Otherwise: `carry-owner release` or `transfer` changed the journal, and `PRISM_CARRY_OWNER` was not changed to match yet. Change it and restart the frontend. |
+| `config_mismatch` | carry-free | yes | On a carry owner restored or rebuilt, leave `PRISM_CARRY_OWNER=false` until `carry-owner transfer`, run there without `--confirm` or `--from-height` and with every earlier coinbase tag and fee program, shows `chain_scan` ok ([which node gives way](#which-node-gives-way)). Otherwise: `PRISM_CARRY_OWNER` disagrees with this node's journal, not through a transfer. Fix the setting. |
 | `node_unidentified` | carry-free | yes | The database has no node identity, or another node's. See D1's `node-identity`. |
 | `no_journal_row` | carry-free | after start-up | Not seeded: the own-log check has not passed, the peer could not be read, or the peer holds rows of this node that own-log recovery has not restored yet. Read the frontend log. |
-| `own_journal_behind_peer` | carry-free | yes | The peer holds a newer row of this node's than this node does: a rolled-back database. Own-log recovery restores it. A carry owner rolled back this way may also lack landings its peer had not pulled: [which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change). |
-| `own_journal_rolled_back` | carry-free | yes | This node's latest journal row is older than one this frontend already read: its database was rolled back under it. Find out why, then stop every frontend of the node, clear the own-log verification ([restoring a node](#restoring-a-node-from-its-own-backup)), on a carry owner that may have lost landings the peer had not pulled set `PRISM_CARRY_OWNER=false` on every frontend ([which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change)), and start them: the own-log check at start then waits for the peer and pulls the lost rows back from it. A restart without that recovers them only if the peer is reachable at that start and its first pass neither fails nor is refused. |
-| `claim_not_vetted` | carry-free | yes | The peer released ownership, but this node's claim is not the `acquire` that `carry-owner transfer` wrote after that release. Run `carry-owner release` and then `carry-owner transfer` on this node. After a restore or a rebuild of this node, read [which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change) first. |
-| `peer_claims_ownership` | carry-free | yes | Both nodes claim ownership, so both build carry-free work. Run `carry-owner release` on both, then `carry-owner transfer` on the one that should own. After a restore or a rebuild of either node, read [which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change) first. |
+| `own_journal_behind_peer` | carry-free | yes | The peer holds a newer row of this node's than this node does: a rolled-back database. Own-log recovery restores it. A carry owner rolled back this way may also lack landings its peer had not pulled: [which node gives way](#which-node-gives-way). |
+| `own_journal_rolled_back` | carry-free | yes | This node's latest journal row is older than one this frontend already read: its database was rolled back under it. Find out why, then stop every frontend of the node, clear the own-log verification ([restoring a node](#restoring-a-node-from-its-own-backup)), on a carry owner that may have lost landings the peer had not pulled set `PRISM_CARRY_OWNER=false` on every frontend ([which node gives way](#which-node-gives-way)), and start them: the own-log check at start then waits for the peer and pulls the lost rows back from it. A restart without that recovers them only if the peer is reachable at that start and its first pass neither fails nor is refused. |
+| `claim_not_vetted` | carry-free | yes | The peer released ownership, but this node's claim is not the `acquire` that `carry-owner transfer` wrote after that release. Run `carry-owner release` and then `carry-owner transfer` on this node. After a restore or a rebuild of this node, read [which node gives way](#which-node-gives-way) first. |
+| `peer_claims_ownership` | carry-free | yes | Both nodes claim ownership, so both build carry-free work. Run `carry-owner release` on both, then `carry-owner transfer` on the one that should own. After a restore or a rebuild of either node, read [which node gives way](#which-node-gives-way) first. |
 | `peer_journal_behind` | carry-free | yes | The peer's live journal claims ownership behind, or against, a newer row of the peer's this node holds: the peer's database was rolled back, or a lagging path answered. Do not release this node. If the peer's database was rolled back, stop every frontend of the peer, clear its own-log verification ([restoring a node](#restoring-a-node-from-its-own-backup)) and start them, so that its own-log check waits for this node and recovers its rows: a restart alone recovers them only if this node is reachable at that start and the peer's first pass neither fails nor is refused. This node pays again once the peer's journal is back. |
 | `peer_not_seeded` | carry-free | after start-up | The peer answers but has no journal row, so it may be running without the dual-writer rules. Start its frontend in dual-writer mode. |
 | `layout_mismatch` | carry-free | yes | The peer's newest prepared record held here was issued with another `PRISM_COINBASE_TAG` or `PRISM_STRATUM_EXTRANONCE2_SIZE` than this node's (`carry-owner status` prints both). No zero-fee fanout is sponsored as its finder or taken over, and no block is adopted, until they match. Set the same values on both nodes and restart their frontends; the state clears once the peer's new work is synced here. |
@@ -2691,7 +2691,7 @@ restored from a backup therefore adopts nothing until its own-log recovery has
 pulled back the landings it lost that the peer holds and raised its sequences,
 and if it waits for a peer that is down, until the peer returns (a restored
 carry owner:
-[which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change)). If the peer cannot be read at
+[which node gives way](#which-node-gives-way)). If the peer cannot be read at
 start, a plain restart still sets the latch, so a survivor that restarts goes
 on adopting. Until the latch is set, adoption reports nothing either. The last
 ALERT below comes only from a running loop: a block that leaves the 1,440-block
@@ -2733,7 +2733,7 @@ prints one JSON report (`qbit.prism.carry-owner.v1`). `release` and `transfer`
 fail after printing if a check refuses, or without `--confirm`. On a carry
 owner that came back from a restore or a rebuild without landings its peer
 had not pulled, read
-[which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change)
+[which node gives way](#which-node-gives-way)
 first: there a `release` leaves only the chain scan before a second payment.
 
 **Procedure:**
@@ -2809,12 +2809,12 @@ first: there a `release` leaves only the chain scan before a second payment.
 [rebuild it from the peer](#rebuilding-a-node-from-its-peer) (S7, D-16). Its
 journal comes back from the peer's copy, and it is the owner again. No
 transfer is needed or possible while the owner cannot be read. If the peer
-sync was refused, failing or unreachable when the disk was lost, as it is
-refused during a peer-sync halt, start the rebuilt node's frontends with
-`PRISM_CARRY_OWNER=false`: the peer pulled none of the owner's landings
-meanwhile, so its copy still shows as owed the carried balances those blocks
-paid, and as the owner the node would pay them a second time
-([which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change)).
+sync was refused, failing or unreachable when the disk was lost, or, with the
+sync healthy, a block was found shortly before, start the rebuilt node's
+frontends with `PRISM_CARRY_OWNER=false`: the peer's copy lacks the owner's
+landings it had not pulled, so it still shows as owed the carried balances
+those blocks paid, and as the owner the node would pay them a second time
+([which node gives way](#which-node-gives-way)).
 
 **No single-writer restarts.** A database that has run in dual-writer mode
 refuses a single-writer start (`PRISM_DUAL_WRITER=0`) unless
@@ -2822,7 +2822,7 @@ refuses a single-writer start (`PRISM_DUAL_WRITER=0`) unless
 single writer would pay carry from its own balances while the owner pays too.
 If a carry owner came back without landings its peer had not pulled, start
 neither node as a single writer: it pays those balances again
-([which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change)).
+([which node gives way](#which-node-gives-way)).
 
 ## Audit storage and retention
 
@@ -5619,7 +5619,7 @@ startup read: a single-writer frontend refuses a database whose carry-owner
 journal holds rows, unless `PRISM_DUAL_WRITER_DOWNGRADE=1` marks the deliberate
 rollback to one writer. Never start one after a carry owner came back without
 landings its peer had not pulled
-([which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change)).
+([which node gives way](#which-node-gives-way)).
 
 ### Personalising a database
 
@@ -5774,7 +5774,7 @@ exited. Its process manager restarts it, and the restart serves nothing until
 own-log recovery completes. A carry owner restored under its frontends can
 lack landings its peer had not pulled, and pays them again once that recovery
 completes: stop its frontends before any restore
-([which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change)).
+([which node gives way](#which-node-gives-way)).
 
 **Found blocks.** A dual-writer node has no failover standby, so
 `PRISM_OFFER_STANDBY_APPLICATION_NAME` and `PRISM_OFFER_STANDBY_FLUSH_WAIT_MS`
@@ -5818,7 +5818,7 @@ Clear it (`SET peer_tail_lost_at = NULL`) once the rebuilt peer syncs.
 plan` reads the database, which stays personalised: after a downgrade to a
 single writer (`PRISM_DUAL_WRITER_DOWNGRADE`; never where a carry owner came
 back without landings its peer had not pulled,
-[which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change)),
+[which node gives way](#which-node-gives-way)),
 declare the peer's tail lost too, or the archive waits for a peer that no
 longer syncs. Never declare it
 for a peer that will come back with its own database: its unpulled shares
@@ -5875,9 +5875,10 @@ two databases' schema migrations differ, migrate the one that is behind
 before the restored node's frontends start (the end of this section says
 how). Then, after a restore that keeps the timeline, clear the verification
 (below). If the node is the carry owner and may have lost landings the peer
-had not pulled, as during a peer-sync halt, first set
-`PRISM_CARRY_OWNER=false` on every frontend
-([which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change)).
+had not pulled, as during a peer-sync halt or, with the sync healthy, when a
+block was found shortly before, first set `PRISM_CARRY_OWNER=false` on every
+frontend
+([which node gives way](#which-node-gives-way)).
 Only then start the frontends in dual mode as usual. The own-log latch keeps
 the node out of service until it has pulled back its own rows the peer holds.
 pgBackRest's normal restore
@@ -6026,16 +6027,21 @@ before the rebuilt node's frontend first starts,
 If the node is the carry owner and the peer sync was refused, failing or
 unreachable when its disk was lost, set `PRISM_CARRY_OWNER=false` on every
 frontend before the first start
-([which node gives way](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change)).
+([which node gives way](#which-node-gives-way)).
 With the sync healthy, a block the owner found shortly before the loss can
 still be landed nowhere: the peer adopts it only at its 60th confirmation,
 about an hour. An owner rebuilt and paying before that block is landed and
 confirmed in its own ledger pays again what the block paid, so start it with
-`false` until then. `carry-owner transfer` without `--confirm` writes nothing,
-and its `chain_scan` line lists a pool block that is not landed there.
-Run it with `PRISM_DATABASE_URL` naming the rebuilt node's database, once it is
-promoted, with every PRISM process that uses that database stopped. It
-refuses, changing nothing:
+`false` then too. `carry-owner transfer --reason <text>` without `--confirm`
+writes nothing and always refuses on an owner. Run it there without
+`--from-height` and with every earlier coinbase tag and fee program
+(`--also-tag`, `--also-fee-program`), since a scan without them can miss a
+block. Once its `chain_scan` check shows `"ok": true`, set `true` and restart
+every frontend.
+
+Run `node-identity repersonalise` with `PRISM_DATABASE_URL` naming the rebuilt
+node's database, once it is promoted, with every PRISM process that uses that
+database stopped. It refuses, changing nothing:
 
 - unless the database's identity names the other node;
 - while an instance row that is neither `drained` nor `stopped` has a
@@ -6212,13 +6218,34 @@ bounds `--from-height`, and a scan started above the block passes. So decide
 early how long to keep trying the second `migrate`, and which node gives way
 if it does not succeed.
 
-**Let the node that is not the carry owner give way**:
+<a id="which-node-gives-way"></a>
+**Which node gives way.** Let the node that is not the carry owner give way:
 [restore it](#restoring-a-node-from-its-own-backup) if its database was
-migrated first, [rebuild it](#rebuilding-a-node-from-its-peer) if second.
-Whichever node gives way, stop its frontends and keep a copy of its database
-first: no other database holds its lost landings or their fanouts. The blocks
-of the node that is not the owner are carry-free, so the landings it loses
-paid no carried balance.
+migrated first, [rebuild it](#rebuilding-a-node-from-its-peer) if second. For
+a carry owner that gives way all the same, or that any restore or rebuild
+brings back without landings its peer had not pulled:
+
+1. Stop the node's frontends and keep a copy of its database.
+2. Before its first start, set `PRISM_CARRY_OWNER=false` on every frontend.
+3. Expect the guard's alert, and leave the setting `false`.
+4. Start neither node as a single writer.
+5. `carry-owner release` ends the alert. After it, run no `carry-owner
+   transfer` with `--confirm` on either node until the ledger is reconciled.
+6. If a frontend already started as the owner: set `false`, restart every
+   frontend, and record every block the node found since.
+7. Set `true` again, and restart every frontend, only once `carry-owner
+   transfer --reason <text>` on that node shows `"ok": true` for its
+   `chain_scan` check. Run it without `--confirm` and without
+   `--from-height`, and pass every earlier coinbase tag and fee program
+   (`--also-tag`, `--also-fee-program`): it writes nothing, and a scan
+   without them can miss a block. After a halt that check stays false until
+   the ledger is reconciled; an owner rebuilt with the sync healthy passes it
+   once its last blocks are adopted and confirmed in its own ledger.
+
+The reasons follow. Whichever node gives way, stop its frontends and keep a
+copy of its database first: no other database holds its lost landings or
+their fanouts. The blocks of the node that is not the owner are carry-free,
+so the landings it loses paid no carried balance.
 The carry owner's did: during the halt the owner goes on paying carried
 balances down, and its peer pulls none of those landings. If the owner gives
 way, the ledger it comes back with (its backup, with what own-log recovery
@@ -6277,8 +6304,8 @@ payment. A scan can miss a lost block: one found under an earlier coinbase
 tag or pool-fee program that is not passed to it, or, on the returned owner
 taking ownership back from a peer that never claimed it, any block below the
 `--from-height` it is given. After a release, run no `carry-owner transfer`
-on either node until the ledger is reconciled. Until then no node pays
-carried balances, and after a release nothing alerts on it.
+with `--confirm` on either node until the ledger is reconciled. Until then no
+node pays carried balances, and after a release nothing alerts on it.
 
 A frontend that already started there as the owner pays carried balances once
 its guard has read the peer. Set `false` and restart every frontend of the
@@ -6415,8 +6442,8 @@ Its limits:
   the timeline clear the restored node's verification first
   ([restoring a node](#restoring-a-node-from-its-own-backup)). If the node is
   the carry owner and may have lost landings the peer had not pulled, also
-  set `PRISM_CARRY_OWNER=false` on every frontend before that start (which
-  node gives way, above).
+  set `PRISM_CARRY_OWNER=false` on every frontend before that start
+  ([which node gives way](#which-node-gives-way)).
 - **Carry ownership stands.** The owner guard reads the peer's journal live,
   on its own connection and not through the sync, so the owner keeps paying
   and a restarted owner confirms the peer as usual. The carry owner does not
@@ -6454,7 +6481,8 @@ stopped before the restore, and its verification is cleared and its database
 migrated before its first start
 ([restoring a node](#restoring-a-node-from-its-own-backup)). On a carry owner
 that may have lost landings the peer had not pulled, `PRISM_CARRY_OWNER=false`
-is set on every frontend before that start too (which node gives way, above).
+is set on every frontend before that start too
+([which node gives way](#which-node-gives-way)).
 
 **Never start a 3.0.0 or 3.0.0-rc.6 binary on a personalised database,**
 whether or not the database has run as a dual writer. No check written for
@@ -6492,7 +6520,7 @@ that must return to one writer stays on 3.1
 ([rolling back](../doc/release-notes-3.1.0-rc.1.md#rolling-back) in the
 3.1.0-rc.1 notes). If a carry owner came back without landings its peer had
 not pulled, start neither node as a single writer: it pays those balances
-again (which node gives way, above).
+again ([which node gives way](#which-node-gives-way)).
 
 #### Two tables carried by a fixed list
 
