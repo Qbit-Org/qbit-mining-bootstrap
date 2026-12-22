@@ -174,7 +174,9 @@ parts:
   `all`. One of them judges nothing:
   `tip-delivery-2000-miners-400k-2fe-retarget-template-churn` (#980) is #275's
   tip delivery with the fake node's template changing on an unchanged tip 12
-  times a minute. Every budget of its gate is `null`, and each phase's
+  times a minute. Every budget of its gate that can be `null` is `null`.
+  `max_shortfall` cannot be: it is 1,000,000, more than fourteen times the
+  68,850 offers the whole run makes, so no phase can reach it. Each phase's
   `template_churn` block in its side report (the node's changes, the
   frontends' republications and job deliveries, the job table's growth) is
   read beside the nightly `tip-delivery-2000-miners-400k-2fe-retarget` run's.

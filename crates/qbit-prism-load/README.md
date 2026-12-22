@@ -692,18 +692,31 @@ longer than the phase's `duration_seconds`).
   counted: `null`, with the reason.
 - `server_republications`: the increase of
   `qbit_prism_refresh_seconds_count{trigger="template"}`, summed over
-  `acquisition`, per frontend and in total, as a count and per minute. The
-  server names a new tip, a payout revision, changed balances, a reanchor,
-  new shares and a fee change ahead of `template` when several inputs changed
-  on one poll, so `refreshes_by_trigger` gives the same family's increase
-  under every trigger beside it.
+  `acquisition`, per frontend and in total, as a count and per minute. That
+  is the count the server labels `template`, which is not exactly the
+  republications the node's changes caused, in either direction. It can miss
+  some: the server names a new tip, a payout revision, changed balances, a
+  reanchor, new shares and a fee change ahead of `template` when several
+  inputs changed on one poll, so a changed template that coincided with one
+  of them is counted under that trigger, and `refreshes_by_trigger` gives the
+  same family's increase under every trigger beside it. It can hold others:
+  the server gives the same label to a refresh for a template that aged past
+  its maximum age and to one whose cached window no longer matched the
+  published reference, which happen without any change by the node. The same
+  run at `--template-changes-per-minute 0` is the control to subtract, which
+  is what the preset pair below is for.
 - `job_deliveries`: the increase of
   `qbit_prism_job_delivery_successes_total`, per frontend and in total. These
   are deliveries for any reason (a first job, a new tip, a difficulty change,
   a republication).
 - `job_table`: `count(*)` of `qbit_prism_jobs` and
   `pg_total_relation_size('qbit_prism_jobs')` at each end of the window, with
-  the database's `clock_timestamp()`, and the growth between them.
+  the database's `clock_timestamp()`, and the growth between them. Each read
+  scans the table, which can prune expired rows and write WAL, so it runs
+  before the phase's `database_counters` are first read and after they are
+  last read, and publishes its own statistics before it returns
+  (`pg_stat_force_next_flush()`, PostgreSQL 15 and later): no phase's WAL,
+  checkpoint or statement figure includes it, with or without churn.
 - `tip_to_notify`: the tips minted in the phase, each with the
   `all_sessions_milliseconds` that `time_to_usable_work` already reports for
   it, unchanged.

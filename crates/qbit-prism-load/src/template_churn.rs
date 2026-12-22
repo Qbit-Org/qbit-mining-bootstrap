@@ -181,8 +181,8 @@ pub struct PhaseChurn {
 const WINDOW_CLOCK: &str =
     "the harness's monotonic clock, from just before the job table was read and the frontends' \
      /metrics were scraped ahead of the phase to just after they were scraped and the table was \
-     read at its end; the window holds the phase and is a little longer than its \
-     duration_seconds, and every count and rate in this block is over it";
+     read at its end; the window holds the phase and its own database counter reads, is a \
+     little longer than its duration_seconds, and every count and rate in this block is over it";
 
 fn counter_json(delta: &CounterDelta, window_seconds: f64) -> Value {
     json!({
@@ -299,11 +299,18 @@ impl PhaseChurn {
                           window's ends",
                 "note": "a frontend sees at most one changed template per poll \
                          (--blockpoll-seconds), so this is at most the polls in the window \
-                         however fast the node changes. The server names a new tip, a payout \
-                         revision, changed balances, a reanchor, new shares and a fee change \
-                         ahead of template when several inputs changed on one poll, so a \
-                         changed template that coincided with one of them is counted under \
-                         that trigger: refreshes_by_trigger has them all",
+                         however fast the node changes. It is the count the server labels \
+                         template, which is not exactly the republications the node's \
+                         changes caused, in either direction. It can miss some: the server \
+                         names a new tip, a payout revision, changed balances, a reanchor, \
+                         new shares and a fee change ahead of template when several inputs \
+                         changed on one poll, so a changed template that coincided with one \
+                         of them is counted under that trigger (refreshes_by_trigger has \
+                         them all). It can hold others: the server gives the same label to \
+                         a refresh for a template that aged past its maximum age and to one \
+                         whose cached window no longer matched the published reference, \
+                         which happen without any change by the node. The same run at \
+                         --template-changes-per-minute 0 is the control: subtract its count",
                 "total": counter_json(&self.template_republications(), seconds),
                 "frontends": frontends(|frontend| &frontend.template_republications, true),
             },
@@ -325,7 +332,11 @@ impl PhaseChurn {
                 "unit": "rows, and bytes of heap, indexes and TOAST",
                 "note": "the table at two instants. Growth is rows inserted less rows expired \
                          between them, and deleting rows need not shrink the relation, so \
-                         neither is rows written",
+                         neither is rows written. Each read is a scan of the table; it runs \
+                         before the phase's database_counters are first read and after they \
+                         are last read, and on PostgreSQL 15 or later publishes its own \
+                         statistics before it returns, so it is in no phase's WAL or \
+                         checkpoint figures",
                 "start": self.job_table_start.as_ref().ok(),
                 "end": self.job_table_end.as_ref().ok(),
                 "growth": growth,
