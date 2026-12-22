@@ -5639,7 +5639,11 @@ Each pass first checks that this database is personalised as this node, that
 the peer's is personalised as the other node, that the peer runs this
 cluster's fingerprint, and that both carry the same columns of every copied
 table. If any check fails it syncs nothing, says why in an `ALERT` log line,
-and sets `qbit_prism_peer_sync_refused{reason}`. Then it pulls, in this order:
+and sets `qbit_prism_peer_sync_refused{reason}`. What a refusal for differing
+columns costs while it lasts, and the upgrade order that keeps it short, are
+under
+[upgrading, rolling back and restoring a pair](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change).
+After the checks it pulls, in this order:
 
 1. **Shares** and their header mappings, in `share_seq` order. The pull scans
    the peer's whole ledger from its cursor. Each node commits its own shares
@@ -5815,12 +5819,17 @@ connects.
 `qbit_prism_peer_sync_lag_seconds{stream}` measure how far each stream is
 behind. `qbit_prism_peer_sync_peer_reachable`, `qbit_prism_peer_sync_path{path}`
 and `qbit_prism_peer_sync_failures_total{path}` show the peer and its paths.
-`qbit_prism_peer_sync_rows_total{table}` counts the rows inserted.
+`qbit_prism_peer_sync_rows_total{table}` counts the rows inserted. While a
+`qbit_prism_peer_sync_refused` reason is 1 the lag gauges keep the values the
+last pull left and prove nothing
+([the signal](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change)).
 
 ### Restoring a node from its own backup
 
-Restore the node's own backup and start its frontend in dual mode as usual;
-nothing else is needed. The own-log latch keeps the node out of service until
+Restore the node's own backup. If the peer's database carries a schema
+migration the backup lacks, migrate the restored database before its frontend
+starts (the end of this section says how). Then start the frontend in dual
+mode as usual. The own-log latch keeps the node out of service until
 it has pulled back its own rows the peer holds. pgBackRest's normal restore
 recovers through the WAL archive and starts a new timeline, which the latch
 reads as rollback evidence even with the peer down, so the node waits for the
@@ -5833,6 +5842,42 @@ the node waits for it:
 UPDATE qbit_prism_node_lineage
 SET verified_system_identifier = NULL, verified_timeline = NULL, verified_at = NULL;
 ```
+
+**A backup from before a migration the peer has.** Own-log recovery reads the
+peer, and while the two databases' copied columns differ the peer sync refuses
+the peer before recovery runs
+([the peer-sync halt](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change)).
+A restore's new timeline is rollback evidence, so the latch is not set without
+the peer either. A node restored while the sync is refused for differing
+columns, or restored to a backup from before a migration that gave its peer's
+copied tables a column, therefore never becomes ready by waiting. It logs
+`ALERT: rollback evidence: …; this node does not serve until the peer confirms
+its own log` once and `ALERT: the peer sync refuses this peer` every pass;
+`qbit_prism_peer_sync_own_log_caught_up` stays 0,
+`qbit_prism_peer_sync_rollback_evidence` reads 1, and
+`qbit_prism_peer_sync_refused{reason="schema"}` reads 1 on both nodes. The
+container healthcheck passes while the own log is behind, so it does not show
+this
+([the container healthcheck](prism-dual-writer-readiness.md#the-container-healthcheck-dual-mode)).
+
+Before the restored node's frontend starts, read the migrations each database
+records:
+
+```sql
+SELECT version FROM qbit_prism_schema_migrations ORDER BY version;
+```
+
+If the peer's list holds a version the restored database lacks, run
+`qbit-prism-server migrate` on the restored database, with the newest release
+whose `migrate` has run on the peer's. A binary of that release refuses the
+restored database until then (`database schema is missing migration(s) …`).
+An older binary, the kind that serves the peer's migrated database with only
+a warning, starts on the restored one and waits. Once both databases carry
+the same columns, the next pass recovers the own log and sets the latch.
+
+A restore that keeps the timeline is not caught while the sync is refused,
+because the latch treats a refused peer as an unreachable one. Clear the
+verification first, as above.
 
 ### Rebuilding a node from its peer
 
@@ -5905,6 +5950,210 @@ A node restored from its own backup is not a copy of its peer: its identity is
 its own, so the command refuses it, and its own-log recovery completes it. A
 new, empty database followed by a full pull is not supported: rows from before
 3.1 are never pulled.
+
+### Upgrading, rolling back and restoring a pair across a schema change
+
+Every pass of [the peer sync](#the-peer-sync) reads both nodes' catalogs and
+compares the columns it carries of every copied table, before it pulls
+anything. When they differ it pulls nothing, so that no cursor passes rows
+whose new column this node would drop. Eleven of the thirteen copied tables
+are carried whole: every column except the ones the binary names as this
+node's own (`maturity_state` of the payout entries and of the carry rows,
+`canonical_audit_bytes` of the audit bundles). `qbit_pool_blocks` and
+`qbit_ctv_fanout_artifacts` are carried by a fixed list of columns
+([below](#two-tables-carried-by-a-fixed-list)).
+
+A release whose migration adds a column to a table carried whole therefore
+stops the sync, in both directions, from the moment one node's database has
+the column until the other's has it too: a **peer-sync halt**. It is not the
+cluster halt of a fatal state, and both nodes keep serving their own miners.
+Each frontend compares for itself, so with the old binaries on both nodes
+every frontend of both refuses. The first pass after the second database is
+migrated pulls again: nothing is restarted and nothing is reset.
+
+No upgrade from 3.1.0 to 3.1.3 halts the sync. Their only migration is 032,
+which adds no table or column.
+
+**The signal.** While the halt lasts, every frontend of both nodes logs on
+every pass `ALERT: the peer sync refuses this peer`, with `the peer's copied
+tables carry other columns: <table> (only here: […]; only on the peer: […])`,
+and sets `qbit_prism_peer_sync_refused{reason="schema"}` to 1. The same reason
+is set while either database lacks a valid `qbit_share_ledger_origin_seq_idx`
+(migration 031); the log line says which. Watch that gauge, not the lag. A
+refused pass has reached the peer, so `qbit_prism_peer_sync_peer_reachable`
+stays 1, and it publishes each stream's lag as the last pull left it: a stream
+that was caught up reads 0 rows and 0 seconds for the whole halt, one that was
+behind keeps its rows while its seconds grow, and a frontend restarted during
+the halt reads 0 rows on every stream with seconds counted from its start. A
+lag of 0 proves nothing while a refusal reason is 1.
+
+**The order that keeps the halt short.** Migrate both databases first, and
+only then replace binaries:
+
+1. Run the new release's `qbit-prism-server migrate` on node A's database and
+   then on node B's, back to back, each as a one-off command with that node's
+   database settings, while the old frontends of both nodes keep serving. The
+   halt lasts from the moment the first database has the new column until the
+   second has it.
+2. On every frontend of both nodes, check that no
+   `qbit_prism_peer_sync_refused` reason is 1, that
+   `qbit_prism_peer_sync_failures_total` does not rise, and that
+   `qbit_prism_peer_sync_rows_total{table="qbit_share_ledger"}` rises again
+   while the peer's miners submit shares.
+3. Replace the binaries node by node, as the release's notes describe.
+
+It works because an older binary starts and serves on a database that carries
+migrations it does not know. It only logs `database has schema migrations this
+server does not know; a later release applied them`, which is how 3.1.0's and
+3.1.1's `migrate` run while the previous release serves. The column check
+reads catalogs and never versions: with both databases migrated, the old
+binaries read the same new columns on both sides, pull again and carry them.
+A binary rolled back later does not reopen the halt, since the migration stays
+applied on both databases.
+
+Its limits:
+
+- **A release that declares a capability** needs every frontend of a database
+  stopped before its `migrate`, whatever the order: an older binary refuses a
+  database that declares a capability it does not know
+  ([bring up native instances](prism-rust-migration.md#bring-up-native-instances)).
+  No capability has changed from 3.0.0-rc.6 to 3.1.3.
+- **A column the new release keeps local.** To an old binary, a column a new
+  release adds to a table carried whole is a copied column, even if the new
+  binary names it as the node's own. With one database migrated it halts the
+  sync like any other. With both migrated, each old frontend copies the
+  peer's values of it into the rows it pulls, until that node's last old
+  frontend is replaced.
+- **The two tables carried by a fixed list**: their new columns are neither
+  compared nor carried ([below](#two-tables-carried-by-a-fixed-list)).
+
+**What each state of the pair does.**
+
+| State | The peer sync |
+| --- | --- |
+| Neither database migrated, old binaries | Pulls. |
+| One database migrated, old binaries on both nodes | Every frontend of both nodes refuses with `schema`, if the migration added a column to a table carried whole: the halt. Otherwise it pulls. |
+| Both databases migrated, old binaries on both nodes | Pulls again from the next pass. The old binaries carry every new column of the tables carried whole and none of the two fixed-list tables. |
+| One node's binaries replaced | Pulls: the two catalogs are the same, and the check compares nothing else. What else differs between the two releases is in the new release's notes; keep this state short. Each frontend runs its own sync, so a node's database is pulled into by the old rules until its last old frontend is gone. |
+| Binaries rolled back to an earlier 3.1 release | Pulls: the migration stays applied on both databases, and the earlier binary starts on it with the warning above. |
+| One database restored from a backup taken before the migration | Every frontend of both nodes refuses, and the restored node never becomes ready, until the restored database is migrated ([restoring a node](#restoring-a-node-from-its-own-backup)). |
+| A 3.0.0 or 3.0.0-rc.6 binary on either database | Nothing refuses it. Never start one (below). |
+
+**What the halt costs while it lasts.**
+
+- **Found blocks are offered unconfirmed.** Before a found block's
+  `submitblock`, the node waits for the peer's cursors to cover the block's
+  window and its prepared record. The cursors do not move during a halt, so
+  the wait of every block found on work the peer had not pulled before it
+  runs to its bound, `PRISM_PEER_INGEST_WAIT_MS` (250 ms by default), and
+  counts in `qbit_prism_peer_sync_offer_waits_total{outcome="timed_out"}`. The
+  block is
+  offered all the same. Each such block is exposed to an orphan race for up to
+  that bound longer, and its wait no longer shows that the peer could adopt
+  it.
+- **A finder that dies cannot be adopted.** Adoption rebuilds a block from the
+  finder's prepared record and its window's shares as held here
+  ([blocks found by a dying node](#blocks-found-by-a-dying-node-s8)). During a
+  halt those rows are not pulled. If a node dies with its disk, the blocks it
+  found on work the survivor had not pulled have landing rows nowhere, and
+  their accruals are not landed. Once such a block is 60 deep the survivor logs
+  `ALERT: a pool block on the active chain has no landing rows here and no
+  adoptable prepared record; its payout data exists only on the node that
+  found it`, again every 10 minutes, and when the block leaves the 1,440-block
+  lookback, `ALERT: giving up adopting a pool block that left the adoption
+  lookback with no landing rows here; its payout data exists only where it was
+  found`.
+- **After about an hour, the same ALERT names a living peer's blocks.**
+  Adoption does not ask whether the finder is alive. It tries every pool block
+  60 deep that has no landing rows here, and a sync lag holds it back only
+  while pulls succeed. So each node reports, with the first ALERT above and
+  every 10 minutes, each block of its peer's whose landing it has not pulled,
+  from the block's 60th confirmation until the sync pulls the landing. A
+  block found on work this node pulled before the halt began can be adopted
+  instead; when the sync resumes, each node skips the block it already holds
+  and compares its facts.
+- **Payouts leave out the other node's work.** A window's cut admits the
+  peer's shares only up to the safe peer mark, which stops rising
+  ([window cuts](#dual-writer-window-cuts-028)). A block one node finds during
+  the halt pays nothing for the work the other node's miners did during the
+  halt. Those shares join only windows taken after the halt ends; a window
+  already taken keeps its cut.
+- **The share archive waits.** `share-archive plan` holds back every partition
+  the safe peer mark has not passed, so partitions stop leaving, as while the
+  peer is down. Do not declare the peer's tail lost for a halt: the peer comes
+  back with its own database.
+- **A running node stays ready.** A refusal never clears a set own-log latch.
+  A frontend restarted during the halt sets it from its own database, as with
+  the peer down, when the system identifier and timeline are the ones it last
+  verified on. Neither node is withdrawn.
+- **A restored node never becomes ready** until its database is migrated
+  ([restoring a node](#restoring-a-node-from-its-own-backup)).
+- **Carry ownership stands.** The owner guard reads the peer's journal live,
+  on its own connection and not through the sync, so the owner keeps paying
+  and a restarted owner confirms the peer as usual. The carry owner does not
+  receive the peer's blocks landed during the halt, so it pays less carry than
+  it could and never more ([peer blocks](#peer-blocks)). `carry-owner
+  transfer` during a halt is untested, and its procedure waits for the old
+  owner's last blocks to sync, which a refused sync never does: do not
+  [move the carry owner](#moving-the-carry-owner) while a refusal reason is 1.
+
+**Rolling back.** Roll back binaries, never the schema. Between 3.1 releases,
+replace the binaries with the earlier release's and leave the migration
+applied on both databases: the earlier binary starts on the newer schema with
+the warning, the two catalogs still match, and the sync goes on. The release's
+notes say what else returns with the earlier binary. There are no
+down-migrations, so a migration leaves one database only through a restore to
+a backup taken before it. That halts the sync and leaves the restored node not
+ready until it is migrated again
+([restoring a node](#restoring-a-node-from-its-own-backup)).
+
+**Never start a 3.0.0 or 3.0.0-rc.6 binary on a personalised database,**
+whether or not the database has run as a dual writer. Nothing refuses it
+today. A 3.0 binary accepts the database: it logs that a later release applied
+migrations it does not know, and of a newer schema it refuses only a
+capability it does not know, which neither migration 027 nor `node-identity
+set` declares. Its `run` does refuse a `PRISM_*` setting it does not know in
+production mode, so it stops at the dual-writer settings, and starts once they
+are removed. Once it runs:
+
+- it has no code for the node identity, the carry-owner journal or
+  `origin_node`. It runs as a single writer with no owner guard, the case a
+  3.1 single-writer start refuses because it "would pay carried balances
+  beside the carry owner";
+- personalising changed defaults and sequences and no statement, so the rows
+  it writes still carry this node's `origin_node` and key parity, and the
+  peer, still on 3.1, keeps pulling them. The 3.0 node pulls nothing back;
+- its windows carry no cut. They hold the peer's shares pulled before the
+  rollback and none appended after it;
+- its `share-archive` archives the peer's rows without their `origin_node`,
+  and a restore by it labels every restored row as this node's.
+
+A rollback to 3.0 is supported only from a database that was never
+personalised (`node-identity show` prints no identity). A personalised pair
+that must return to one writer stays on 3.1
+([rolling back](../doc/release-notes-3.1.0-rc.1.md#rolling-back) in the
+3.1.0-rc.1 notes).
+
+#### Two tables carried by a fixed list
+
+`qbit_pool_blocks` and `qbit_ctv_fanout_artifacts` are copied by a list of
+columns fixed in the binary, the immutable facts of a landing, and the column
+check reads both catalogs through that list. A column a migration adds to
+either table is therefore neither compared nor carried. No `schema` refusal
+announces it, and nothing logs or counts it. Every row of the two tables that
+a binary whose list lacks the column pulls takes the column's default here,
+for good: the cursor passes the block, and a block already held is skipped
+whole.
+
+A release that needs such a column copied adds it to the list. Its binary then
+requires the column in both catalogs. Beside a peer database that lacks it,
+each pass fails with `<table> has no column <name>`: it is logged as `peer sync
+pass failed` and counted in `qbit_prism_peer_sync_failures_total`,
+`qbit_prism_peer_sync_peer_reachable` reads 0, and no refusal reason is set.
+Migrating both databases first avoids that failure. It does not avoid the
+default in the rows a node's old frontends pull before they are replaced, such
+as the blocks the upgraded node lands meanwhile: no later pull fills those
+rows in.
 
 ## Dual-writer window cuts (028)
 
