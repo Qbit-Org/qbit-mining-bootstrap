@@ -55,8 +55,16 @@ compiler wrapper that refuses to compile. Cargo starts each binary itself, so
 it has the directory and the variables `cargo test` gives it. A command that
 makes cargo ask for a compile stops the shard there: the commands after it
 are reported as not run. Both refuse a checkout with uncommitted changes to
-tracked files: the record names the tree of the commit checked out, and
---prebuilt makes cargo take target/ as built from the files that are there.
+tracked files: the record names the tree of the commit checked out.
+
+`--prebuilt` alone changes nothing under target/: cargo still judges what is
+stale, and what it finds stale it is refused. A checkout made after the build
+has newer files than an unpacked target/ for that reason alone, and there
+cargo would find everything stale. `--unpacked` says that this is such a
+checkout: after checking that every file in the build's profile directories
+is as --build recorded it, the shard gives those directories, and no other
+part of target/, one modification time. It is for --build's archive, unpacked
+once into a new checkout; CI's shards pass it.
 """
 
 from __future__ import annotations
@@ -73,6 +81,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import statistics
 import subprocess
 import sys
@@ -810,10 +819,11 @@ def checkout_identity() -> dict[str, str]:
     The tree is that of the commit checked out, so a checkout with
     uncommitted changes to tracked files is refused: its files are not that
     tree's. --build would record binaries as built from a tree they were not
-    built from; --prebuilt would run binaries that lack the changes and, by
-    giving target/ one new modification time (freshen), leave cargo taking
-    the changed files as built, in later runs too. Untracked files are not
-    looked at: one that adds a target is a target the record does not hold.
+    built from; --prebuilt with --unpacked would run binaries that lack the
+    changes and, by giving them a new modification time (freshen), leave
+    cargo taking the changed files as built, in later runs too. Untracked
+    files are not looked at: one that adds a target is a target the record
+    does not hold.
     The binaries hold the checkout's path (env!("CARGO_MANIFEST_DIR"),
     env!("CARGO_BIN_EXE_...")) and link the system's C library, so neither
     may differ.
@@ -898,6 +908,31 @@ def built_binaries(messages: str, package_id: str) -> dict[tuple[str, str], str]
         if name not in found or (harness and not found[name][0]):
             found[name] = (harness, message["executable"])
     return {name: executable for name, (_, executable) in found.items()}
+
+
+def profile_directory(relative: str) -> str:
+    """target/<profile>, where cargo keeps everything it built with one profile."""
+    return "/".join(Path(relative).parts[:2])
+
+
+def profile_directories(binaries: dict) -> list[str]:
+    """The profile directories that hold a record's binaries: all --build builds into."""
+    return sorted({profile_directory(relative) for relative in binaries.values() if isinstance(relative, str)})
+
+
+def snapshot(directories: list[str]) -> dict[str, list[int]]:
+    """The size and the modification time, in whole seconds, of every file
+    under these directories of the checkout. Whole seconds: an archive keeps
+    no finer time."""
+    files = {}
+    for directory in directories:
+        for parent, _, names in os.walk(ROOT / directory):
+            for name in names:
+                state = os.lstat(os.path.join(parent, name))
+                if stat.S_ISREG(state.st_mode):
+                    files[os.path.relpath(os.path.join(parent, name), ROOT)] = [
+                        state.st_size, state.st_mtime_ns // 10**9]
+    return dict(sorted(files.items()))
 
 
 def exclude_path(path: Path, shard: int) -> Path:
@@ -986,6 +1021,8 @@ def build_prebuilt(
         ),
         **identity,
         "binaries": dict(sorted(record.items())),
+        # What --unpacked holds an unpacked target/ to: see changed_since_build().
+        "files": snapshot(profile_directories(record)),
     }, indent=2) + "\n", encoding="utf-8")
     files = {ROOT / relative for relative in record.values() if relative is not None}
     megabytes = sum(file.stat().st_size for file in files if file.is_file()) / 1e6
@@ -994,10 +1031,6 @@ def build_prebuilt(
         f"built {len(files)} binaries for {len(record)} commands in {total:.0f} s; the binaries hold"
         f" {megabytes:.0f} MB; recorded in {shown(path)}"
     )
-    def profile_directory(relative: str) -> str:
-        """target/<profile>, where cargo keeps everything it built with one profile."""
-        return "/".join(Path(relative).parts[:2])
-
     built = {relative for relative in record.values() if relative is not None}
     for shard, targets in enumerate(plan.shards if plan is not None else []):
         own = {record[f"{key(target)} {run}"] for target, run, _ in target_commands(targets)} - {None}
@@ -1013,15 +1046,15 @@ def build_prebuilt(
     return 0
 
 
-def read_prebuilt(path: Path, identity: dict[str, str], commands: list[tuple[Target, str, list[str]]]) -> None:
-    """Refuse a record of prebuilt binaries that is not this checkout's or
-    does not hold every binary these commands run.
+def read_prebuilt(path: Path, identity: dict[str, str], commands: list[tuple[Target, str, list[str]]]) -> dict:
+    """Return the record of prebuilt binaries; refuse one that is not this
+    checkout's or does not hold every binary these commands run.
 
     Each difference is an error, never a reason to build or to leave a
-    command out. Cargo itself would not notice a tree that differs: the
-    shard gives everything under target/ one modification time (freshen),
-    after which cargo's own comparison of sources with what it built says
-    nothing.
+    command out. Under --unpacked cargo itself would not notice a tree that
+    differs: the shard gives the build's files one modification time
+    (freshen), after which cargo's own comparison of sources with what it
+    built says nothing.
     """
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
@@ -1052,25 +1085,54 @@ def read_prebuilt(path: Path, identity: dict[str, str], commands: list[tuple[Tar
             "prebuilt test binaries are missing: " + ", ".join(missing)
             + "; a shard run with --prebuilt builds nothing"
         )
+    return record
 
 
-def freshen(directory: Path) -> int:
-    """Give everything under `directory` one modification time, now; return how many entries that was.
+def changed_since_build(record: dict) -> list[str]:
+    """What in the record's profile directories is not as --build left it:
+    a file --build did not record, or one of another size or time.
+
+    A file --build rebuilt, cargo rebuilt after it, or anything else wrote
+    there since is what --unpacked must not give a new time: cargo would then
+    take it as built from this checkout. A file that is absent is not named:
+    a shard is sent target/ without what only other shards run, and
+    read_prebuilt() has already required the binaries this shard runs.
+    """
+    recorded = record.get("files")
+    if not isinstance(recorded, dict):
+        raise ValueError(
+            f"the record of the prebuilt test binaries, {shown(PREBUILT_PATH)}, does not list the files --build"
+            " left, which --unpacked checks: run --build again"
+        )
+    return [
+        f"{name} ({'changed since' if name in recorded else 'not there when'} --build ended)"
+        for name, state in snapshot(profile_directories(record["binaries"])).items() if recorded.get(name) != state
+    ]
+
+
+def freshen(directories: list[Path]) -> int:
+    """Give everything under these directories one modification time, now; return how many entries that was.
 
     Cargo rebuilds what looks older than its sources. A checkout made after
     the build has newer sources than an unpacked target/, and cargo would
-    build everything again; with one time on all of target/, not before any
-    source, nothing in it is older than a source or than another part of it.
-    The compiler wrapper turns anything cargo still wants to build into an
-    error. The registry sources must be in place first (cargo fetch): they
-    are unpacked with the time of the unpacking.
+    build everything again; with one time on all that --build built, not
+    before any source, nothing of it is older than a source or than another
+    part of it. The compiler wrapper turns anything cargo still wants to
+    build into an error. The registry sources must be in place first (cargo
+    fetch): they are unpacked with the time of the unpacking.
+
+    Only the build's own profile directories, and only after
+    changed_since_build() found them as built: anything else under target/
+    (a release build of some earlier commit) would be made to look built from
+    this checkout, to every later cargo run.
     """
     stamp = time.time()
     count = 0
-    for parent, _, files in os.walk(directory):
-        for name in [parent] + [os.path.join(parent, file) for file in files]:
-            os.utime(name, (stamp, stamp), follow_symlinks=False)
-            count += 1
+    for directory in directories:
+        for parent, _, files in os.walk(directory):
+            for name in [parent] + [os.path.join(parent, file) for file in files]:
+                os.utime(name, (stamp, stamp), follow_symlinks=False)
+                count += 1
     return count
 
 
@@ -1236,13 +1298,19 @@ def main(argv: list[str] | None = None) -> int:
              " checkout with uncommitted changes to tracked files",
     )
     parser.add_argument(
+        "--unpacked", action="store_true",
+        help="with --prebuilt: target/ is --build's archive, unpacked into a checkout made after the build. The"
+             " shard checks that the build's files are as recorded and gives them one modification time, without"
+             " which cargo finds them older than the checkout. Once, and not for a target/ used since the build",
+    )
+    parser.add_argument(
         "--time-limit-minutes", type=float, metavar="MINUTES",
         help="the minutes this run may take in all: no failed test is run again past them",
     )
     args = parser.parse_args(argv)
     refresh = args.refresh_durations is not None
     coordinates = [args.shard_index is not None, args.shard_count is not None]
-    shard_only = args.prebuilt or args.time_limit_minutes is not None
+    shard_only = args.prebuilt or args.unpacked or args.time_limit_minutes is not None
     if (
         (refresh and (any(coordinates) or args.dry_run or args.build or shard_only))
         or (args.build and (coordinates[0] or shard_only))
@@ -1254,6 +1322,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.time_limit_minutes is not None and not args.time_limit_minutes > 0:
         parser.error("--time-limit-minutes must be more than zero")
+    if args.unpacked and not args.prebuilt:
+        parser.error("--unpacked says where --prebuilt's target/ came from: give both")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     try:
         metadata = json.loads(subprocess.check_output(
@@ -1279,7 +1349,17 @@ def main(argv: list[str] | None = None) -> int:
         identity = None
         if args.prebuilt:
             identity = checkout_identity()
-            read_prebuilt(PREBUILT_PATH, identity, target_commands(plan.shards[args.shard_index]))
+            record = read_prebuilt(PREBUILT_PATH, identity, target_commands(plan.shards[args.shard_index]))
+            built = [ROOT / directory for directory in profile_directories(record["binaries"])]
+            changed = changed_since_build(record) if args.unpacked else []
+            if changed:
+                raise ValueError(
+                    f"{shown(PREBUILT_PATH.parent)} is not as --build left it: " + ", ".join(changed[:5])
+                    + (f" and {len(changed) - 5} more" if len(changed) > 5 else "")
+                    + ". --unpacked is for --build's archive unpacked into a new checkout, once: a new modification"
+                    " time on these files would make cargo take them as built from this checkout. Unpack the archive"
+                    " again or run --build again; without --unpacked cargo judges for itself what is stale"
+                )
         if args.dry_run:
             for line in description:
                 print(f"# {line}")
@@ -1298,24 +1378,29 @@ def main(argv: list[str] | None = None) -> int:
         deadline = None if args.time_limit_minutes is None else started + args.time_limit_minutes * 60
         if identity is None:
             return run_shard(plan, args.shard_index, summary, dict(os.environ), deadline=deadline)
-        # The registry's sources first, then one time on all of target/, then
-        # the commands: see freshen(). The fetch is the download every
-        # `cargo test` makes on a new runner, for this host's target only.
-        host = next(line.split(": ", 1)[1] for line in identity["compiler"].splitlines() if line.startswith("host: "))
-        fetch = ["cargo", "fetch", "--locked", "--target", host]
-        print(shlex.join(fetch), flush=True)
-        status = subprocess.run(fetch, cwd=ROOT, check=False).returncode
-        if status != 0:
-            print(f"{SHARD_PREFIX} cannot fetch the dependencies' sources (status {status}); nothing was run", flush=True)
-            return status if status > 0 else 1
+        stamped = "no file under it was given a new time"
+        if args.unpacked:
+            # The registry's sources first, then one time on what --build
+            # built, then the commands: see freshen(). The fetch is the
+            # download every `cargo test` makes on a new runner, for this
+            # host's target only.
+            host = next(line.split(": ", 1)[1] for line in identity["compiler"].splitlines() if line.startswith("host: "))
+            fetch = ["cargo", "fetch", "--locked", "--target", host]
+            print(shlex.join(fetch), flush=True)
+            status = subprocess.run(fetch, cwd=ROOT, check=False).returncode
+            if status != 0:
+                print(f"{SHARD_PREFIX} cannot fetch the dependencies' sources (status {status}); nothing was run", flush=True)
+                return status if status > 0 else 1
+            stamped = (
+                f"{freshen(built)} entries of {' and '.join(shown(directory) for directory in built)} share one"
+                " modification time"
+            )
         scratch = tempfile.mkdtemp(prefix="rust-test-shard-prebuilt-")
         try:
-            entries = freshen(PREBUILT_PATH.parent)
             environment, refused = prebuilt_environment(Path(scratch), dict(os.environ))
             print(
-                f"{PREBUILT_NOTICE} {shown(PREBUILT_PATH)}, built from tree"
-                f" {identity['tree']}; {entries} entries of {shown(PREBUILT_PATH.parent)} share one modification"
-                " time, and nothing is compiled in this shard", flush=True,
+                f"{PREBUILT_NOTICE} {shown(PREBUILT_PATH)}, built from tree {identity['tree']}; {stamped}, and nothing"
+                " is compiled in this shard", flush=True,
             )
             return run_shard(plan, args.shard_index, summary, environment, refused, deadline)
         finally:

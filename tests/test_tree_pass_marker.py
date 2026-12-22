@@ -2295,7 +2295,8 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn('zstd -d --long=27 -q -c "${archive}" | tar -xf -', steps_of(shards)[unpack])
         command = steps_of(shards)[run]
         self.assertIn("python3 scripts/run_rust_test_shard.py \\\n", command)
-        self.assertIn(" --prebuilt ", command)
+        # --unpacked with it: this checkout is newer than the files, which are checked and then given one time.
+        self.assertIn(" --prebuilt --unpacked ", command)
         # Retries end before the job's own limit, with time left for the uploads.
         limit = int(re.search(r" --time-limit-minutes (\d+) ", command).group(1))
         self.assertLessEqual(limit, int(field(shards, "timeout-minutes")) - 10)

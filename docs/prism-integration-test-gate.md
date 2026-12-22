@@ -235,14 +235,18 @@ below): `target/` without what is on that shard's list. Both jobs build with
 `CARGO_PROFILE_DEV_DEBUG=line-tables-only`: with full debug information the
 test binaries held 41.6 GB, and a panic or a backtrace names its file and
 line either way. Each shard downloads and unpacks its artifact and runs with
-`--prebuilt`, which
+`--prebuilt --unpacked`, which
 
 - refuses, before anything runs, a record of another tree, path, compiler or
   system, and a record one of whose binaries is missing;
-- fetches the dependencies' sources, then gives everything under `target/`
-  one modification time, so that cargo finds nothing in it older than a
-  source (a checkout made after the build has newer files than an unpacked
-  `target/`, and cargo would otherwise build everything again);
+- because of `--unpacked`, checks that every file in the build's profile
+  directories (`target/debug`, `target/scale-test`) has the size and the
+  time, to the second, that `--build` recorded, and refuses a `target/` that
+  anything has written to since; then fetches the dependencies' sources and
+  gives those directories, and nothing else under `target/`, one modification
+  time, so that cargo finds nothing in them older than a source (a checkout
+  made after the build has newer files than an unpacked `target/`, and cargo
+  would otherwise build everything again);
 - runs the same `cargo test` commands as a shard that builds, so cargo still
   starts each test binary in its package directory, with its own variables
   and the job's;
@@ -259,11 +263,21 @@ reads the commands out of the test sources and fails when one is not listed.
 
 `--build` and `--prebuilt` both refuse a checkout with uncommitted changes to
 tracked files. The record names the tree of the commit checked out, so a
-build of edited files would be recorded under a tree it was not built from;
-and a `--prebuilt` shard would run binaries without the edit and, having given
-`target/` a time later than the edit, leave cargo taking the edited file as
-built in later runs too. CI's checkouts are clean; locally, commit the changes
-or put them aside first.
+build of edited files would be recorded under a tree it was not built from,
+and a `--prebuilt` shard would run binaries without the edit. CI's checkouts
+are clean; locally, commit the changes or put them aside first.
+
+`--prebuilt` without `--unpacked` gives no file a new time. In the checkout
+that ran `--build`, cargo's own comparison of the sources with what it built
+stays in force, and what cargo finds stale the wrapper refuses to build: a
+source edited and built since, then put back, stops the shard instead of
+running the edit's binary. `--unpacked` is for the build's archive, unpacked
+once into a new checkout, as CI does. On a `target/` used since the build it
+would make whatever was rebuilt there look built from the checkout, to that
+run and to every later `cargo` run, which is why it first holds every file to
+what `--build` recorded; and it leaves every other directory under `target/`
+alone, so a release build of an earlier commit in `target/release` keeps its
+age.
 
 Re-running a failed shard alone (`gh run rerun <run> --failed`) does not run
 the build job again: the shard downloads the archive the run's first attempt

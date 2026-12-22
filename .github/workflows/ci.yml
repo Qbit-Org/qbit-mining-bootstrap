@@ -987,6 +987,10 @@ jobs:
           echo "Unpacked target/, $(du -sm target | cut -f1) MB, in $(( $(date +%s) - started )) s." \
             | tee -a "${GITHUB_STEP_SUMMARY}"
       # --prebuilt: the shard compiles nothing, and stops if cargo asks to.
+      # --unpacked: target/ is the build job's, unpacked into this newer
+      # checkout; the shard checks that its files are as built, then gives
+      # them one modification time, without which cargo would find them all
+      # older than the checkout.
       # --time-limit-minutes: no failed test is run again past the job's
       # timeout less the ten minutes its other steps may take, so a shard that
       # is out of time still uploads its log.
@@ -999,7 +1003,7 @@ jobs:
           set -euo pipefail
           python3 scripts/run_rust_test_shard.py \
             --shard-index "$SHARD_INDEX" --shard-count "$SHARD_COUNT" \
-            --prebuilt --time-limit-minutes 50 \
+            --prebuilt --unpacked --time-limit-minutes 50 \
             2>&1 | tee "${PRISM_TEST_LOG}"
       # The Python shards run the import admission gate's hermetic tests. Its SQL against a
       # schema `qbit-prism-server migrate` made needs this job's PostgreSQL and the server binary:
