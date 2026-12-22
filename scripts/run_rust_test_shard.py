@@ -77,6 +77,7 @@ Target = tuple[str, str, str]
 
 # The two lines a shard writes for the next refresh. Their format is fixed:
 # --refresh-durations reads them back from the uploaded shard logs.
+SPREAD_SECONDS = 60
 RUN_PREFIX = "rust-test-shard-run:"
 DURATION_PREFIX = "rust-test-shard-duration:"
 RUN_LINE = re.compile(
@@ -529,6 +530,9 @@ def refresh_durations(logs: list[Path], metadata: dict, path: Path) -> list[str]
     A target's sample in one log is its ordinary command plus, for a key of
     IGNORED, its --ignored command. A sample with a failed or missing command
     is dropped. The weight is the median of the samples across the logs.
+    A target whose slowest sample is a minute or more over its fastest is
+    also listed under "spread", so the file says where a median hides two
+    behaviours.
     """
     samples: dict[Target, list[float]] = {}
     runs: set[str] = set()
@@ -567,7 +571,8 @@ def refresh_durations(logs: list[Path], metadata: dict, path: Path) -> list[str]
         "about": (
             "Seconds per target in the prism-native-postgres shards of ci.yml: the ordinary and the"
             " --ignored command together, builds included, as the median over the shard logs of the"
-            " runs below. True of those runs only. Rewritten by"
+            " runs below; \"spread\" lists the targets whose samples differ by a minute or more."
+            " True of those runs only. Rewritten by"
             " `python3 scripts/run_rust_test_shard.py --refresh-durations <shard logs>`;"
             " do not edit by hand."
         ),
@@ -579,6 +584,11 @@ def refresh_durations(logs: list[Path], metadata: dict, path: Path) -> list[str]
             "runs": sorted(runs),
         },
         "seconds": dict(sorted(seconds.items())),
+        "spread": {
+            key(target): {"fastest": round(min(values)), "slowest": round(max(values)), "samples": len(values)}
+            for target, values in sorted(samples.items())
+            if target in existing and max(values) - min(values) >= SPREAD_SECONDS
+        },
     }
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     gone = sorted(key(target) for target in samples if target not in existing)

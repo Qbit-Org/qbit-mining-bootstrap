@@ -633,6 +633,8 @@ class RustTestShardTests(unittest.TestCase):
         # Medians of 10.4, 30 and 20; of 140, 180 and 270; and the one 5.
         self.assertEqual(document["seconds"], {"core::bin::bin": 5, "core::lib::lib": 20, scale: 180})
         self.assertEqual(document["default_seconds"], 20)
+        # 140, 180 and 270 s differ by more than a minute; 10.4, 30 and 20 s do not.
+        self.assertEqual(document["spread"], {scale: {"fastest": 140, "slowest": 270, "samples": 3}})
         self.assertEqual(document["measured"], {"first": "2026-12-01", "last": "2026-12-03", "logs": 3, "runs": ["11", "12"]})
         self.assertIn("do not edit by hand", document["about"])
         self.assertEqual(report[1], "dropped 1 targets that no longer exist: core::test::deleted")
