@@ -41,6 +41,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions, PgPool};
 use std::collections::BTreeMap;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -238,6 +239,10 @@ struct Latch {
 struct Path {
     url: String,
     pool: Option<PgPool>,
+    /// How many connections this path's pools have opened. A pool replaces
+    /// a connection that idled out or died without a word to the pass that
+    /// acquires the new one, which may have reached another server.
+    opened: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -299,7 +304,13 @@ pub struct PeerSync {
     /// the transaction may be open on the peer connection, which is then
     /// closed, never handed back for another pass to read through.
     peer_read_open: bool,
+    /// The peer's `sync_seq` position at its sync barrier, as the
+    /// connection now in use last read it: the `sync_seq` streams are read
+    /// up to it. One server's answer, so it is dropped with the path and
+    /// whenever the path's pool has opened another connection.
     safe_sync_mark: Option<i64>,
+    /// The active path's `opened` when a pass last acquired a connection.
+    connections_opened: u64,
     streams: BTreeMap<&'static str, StreamState>,
     started: Instant,
 }
@@ -328,6 +339,7 @@ impl PeerSync {
                 .map(|url| Path {
                     url: url.to_owned(),
                     pool: None,
+                    opened: Arc::default(),
                 })
                 .collect(),
             active: 0,
@@ -341,6 +353,7 @@ impl PeerSync {
             own_log_in_doubt: false,
             peer_read_open: false,
             safe_sync_mark: None,
+            connections_opened: 0,
             streams: BTreeMap::new(),
             started: Instant::now(),
         };
@@ -451,28 +464,43 @@ impl PeerSync {
         }
         let path = &mut self.paths[self.active];
         if path.pool.is_none() {
-            // A new connection may reach a peer that was restored or failed
-            // over meanwhile: a mark read from the old one proves nothing.
             self.safe_sync_mark = None;
             let options = PgConnectOptions::from_str(&path.url)
                 .map_err(|_| anyhow::anyhow!("invalid peer database URL"))?
                 .application_name("qbit-prism-peer-sync")
                 .options(PEER_SESSION_OPTIONS)
                 .disable_statement_logging();
+            let opened = path.opened.clone();
             path.pool = Some(
                 PgPoolOptions::new()
                     .max_connections(2)
                     .min_connections(0)
                     .acquire_timeout(PEER_CONNECT_TIMEOUT)
                     .idle_timeout(Some(Duration::from_secs(60)))
+                    .after_connect(move |_, _| {
+                        opened.fetch_add(1, Ordering::Relaxed);
+                        Box::pin(async { Ok(()) })
+                    })
                     .connect_lazy_with(options),
             );
         }
         let pool = path.pool.as_ref().expect("connected above");
-        tokio::time::timeout(PEER_CONNECT_TIMEOUT, pool.acquire())
+        let connection = tokio::time::timeout(PEER_CONNECT_TIMEOUT, pool.acquire())
             .await
             .context("connecting to the peer's database timed out")?
-            .context("connecting to the peer's database")
+            .context("connecting to the peer's database")?;
+        // A new connection may reach a peer that was restored or failed over
+        // meanwhile, whose sync_seq can stand below a mark the old one
+        // read: that mark proves nothing there. The pool opens one on its
+        // own, with no error for the pass to see, when the last one idled
+        // out or died, so the mark goes whenever the pool has opened any
+        // since the last pass.
+        let opened = path.opened.load(Ordering::Relaxed);
+        if opened != self.connections_opened {
+            self.connections_opened = opened;
+            self.safe_sync_mark = None;
+        }
+        Ok(connection)
     }
 
     /// The database changed under the running frontend: refuse every share
