@@ -43,4 +43,5 @@ pub mod run;
 pub mod settlement;
 pub mod soak;
 pub mod soak_driver;
+pub mod template_churn;
 pub mod window;

@@ -123,6 +123,29 @@ pub struct TipChange {
     pub wall: DateTime<Utc>,
 }
 
+/// A template change on an unchanged tip (`--template-changes-per-minute`):
+/// the node's template took another `coinbasevalue`, and nothing else moved.
+/// The node's record of its own schedule, stamped on both clocks like a
+/// [`TipChange`].
+#[derive(Clone, Debug)]
+pub struct TemplateChange {
+    /// The tip the template builds on, before and after the change.
+    pub tip: String,
+    /// That tip's height; the template's is one more.
+    pub tip_height: u64,
+    /// Which change on this tip this is, from 1.
+    pub on_tip: u64,
+    /// Which change of the node's life this is, from 1.
+    pub count: u64,
+    /// The `coinbasevalue` served from this change until the next.
+    pub coinbasevalue: u64,
+    /// The tip's own monotonic stamp plus `on_tip` change periods.
+    pub monotonic: Instant,
+    /// The tip's own wall stamp plus the same offset: the monotonic schedule
+    /// placed on the wall clock, not a second reading of it.
+    pub wall: DateTime<Utc>,
+}
+
 /// One `submitblock` call.
 #[derive(Clone, Debug, Serialize)]
 pub struct SubmissionRecord {
@@ -154,6 +177,8 @@ pub struct NodeState {
     bits: String,
     /// Serve [`retarget_bits`] instead of `bits` for every template.
     retarget: bool,
+    /// Same-tip template changes; see [`TemplateChurn`].
+    churn: TemplateChurn,
     address_prefix: String,
     rpc_calls: std::sync::Mutex<HashMap<String, u64>>,
 }
@@ -187,6 +212,96 @@ pub fn retarget_bits(base: &str, height: u64) -> Result<String> {
     Ok(format!("{:08x}", (exponent << 24) | lowered))
 }
 
+/// The `coinbasevalue` of every template the node serves without churn, and
+/// of the first template on a tip with it.
+pub const BASE_COINBASE_VALUE: u64 = 5_000_000_000;
+/// What one same-tip template change adds to `coinbasevalue`, in sats: fees
+/// arriving in the node's mempool. Small beside the subsidy, so a payout
+/// moves by a few sats and no recipient crosses a floor because of it.
+pub const TEMPLATE_CHANGE_FEE_SATS: u64 = 1_000;
+/// The highest `--template-changes-per-minute`: ten changes a second. A
+/// frontend sees at most one changed template per poll, so a rate above its
+/// poll frequency (30 a minute at the default `--blockpoll-seconds 2`)
+/// already changes the template on every poll; the bound leaves room for
+/// polls down to 100 ms and keeps the node's record of a long run small.
+pub const MAX_TEMPLATE_CHANGES_PER_MINUTE: f64 = 600.0;
+
+/// How the fake node's template changes while its tip does not
+/// (`--template-changes-per-minute`), as a node with a busy mempool's does.
+///
+/// The schedule is a function of the node's monotonic clock and the instant
+/// the current tip was set, and of nothing else: the `n`-th change on a tip
+/// happens `n` periods after the tip's own stamp, whoever polls and however
+/// often. Each change adds [`TEMPLATE_CHANGE_FEE_SATS`] to `coinbasevalue`,
+/// which the server's template fingerprint covers; `previousblockhash`,
+/// `height` and `bits` are the tip's and never move with it, and a new tip
+/// starts again from [`BASE_COINBASE_VALUE`], its fees collected.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TemplateChurn {
+    changes_per_minute: f64,
+    /// Nanoseconds between two changes; `None` without churn.
+    period_nanos: Option<u128>,
+}
+
+impl TemplateChurn {
+    /// No churn: one template per tip, as before the flag.
+    pub const OFF: Self = Self {
+        changes_per_minute: 0.0,
+        period_nanos: None,
+    };
+
+    /// `changes_per_minute` changes a minute on an unchanged tip; 0 is
+    /// [`TemplateChurn::OFF`]. The rate is finite, not negative and at most
+    /// [`MAX_TEMPLATE_CHANGES_PER_MINUTE`] (EP-VALIDATION): this is the one
+    /// check, and `cli::Args::validate` calls it.
+    pub fn new(changes_per_minute: f64) -> Result<Self> {
+        anyhow::ensure!(
+            changes_per_minute.is_finite()
+                && (0.0..=MAX_TEMPLATE_CHANGES_PER_MINUTE).contains(&changes_per_minute),
+            "--template-changes-per-minute must be finite and 0..{MAX_TEMPLATE_CHANGES_PER_MINUTE}, \
+             not {changes_per_minute}"
+        );
+        if changes_per_minute == 0.0 {
+            return Ok(Self::OFF);
+        }
+        // At least 100 ms at the bound. A rate so small that its period
+        // leaves the integer range saturates, and never changes anything.
+        let period_nanos = (60.0e9 / changes_per_minute).round() as u128;
+        Ok(Self {
+            changes_per_minute,
+            period_nanos: Some(period_nanos.max(1)),
+        })
+    }
+
+    /// The rate the node runs, as it was asked for.
+    pub fn changes_per_minute(&self) -> f64 {
+        self.changes_per_minute
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.period_nanos.is_some()
+    }
+
+    /// Changes made on a tip that has been the tip for `on_tip`.
+    pub fn changes_after(&self, on_tip: Duration) -> u64 {
+        match self.period_nanos {
+            Some(period) => u64::try_from(on_tip.as_nanos() / period).unwrap_or(u64::MAX),
+            None => 0,
+        }
+    }
+
+    /// How long after its tip's stamp the `n`-th change on a tip happens.
+    fn offset_of(&self, n: u64) -> Option<Duration> {
+        let nanos = self.period_nanos?.checked_mul(u128::from(n))?;
+        u64::try_from(nanos).ok().map(Duration::from_nanos)
+    }
+
+    /// The `coinbasevalue` a template carries after `changes` on its tip.
+    pub fn coinbase_value(changes: u64) -> u64 {
+        BASE_COINBASE_VALUE.saturating_add(changes.saturating_mul(TEMPLATE_CHANGE_FEE_SATS))
+    }
+}
+
 fn synthetic_hash(seed: &str) -> String {
     hex::encode(Sha256::digest(seed.as_bytes()))
 }
@@ -197,6 +312,16 @@ impl NodeState {
     }
 
     pub fn with_retarget(bits: &str, address_prefix: &str, retarget: bool) -> Self {
+        Self::with_churn(bits, address_prefix, retarget, TemplateChurn::OFF)
+    }
+
+    /// [`NodeState::with_retarget`], with same-tip template changes.
+    pub fn with_churn(
+        bits: &str,
+        address_prefix: &str,
+        retarget: bool,
+        churn: TemplateChurn,
+    ) -> Self {
         let mut heights = vec![GENESIS.to_owned()];
         let mut parents = HashMap::new();
         let mut previous = GENESIS.to_owned();
@@ -230,6 +355,7 @@ impl NodeState {
             tip_notify: Notify::new(),
             bits: bits.to_owned(),
             retarget,
+            churn,
             address_prefix: address_prefix.to_owned(),
             rpc_calls: std::sync::Mutex::new(HashMap::new()),
         }
@@ -251,6 +377,95 @@ impl NodeState {
     pub fn tip(&self) -> (String, u64) {
         let chain = self.chain.lock().expect("node chain lock");
         (chain.tip.clone(), chain.height)
+    }
+
+    /// The tip, its height and the monotonic instant it was set, read
+    /// together: a template's change count is counted from that instant, so
+    /// it has to be the stamp of the tip the template names.
+    fn tip_and_stamp(&self) -> (String, u64, Instant) {
+        let chain = self.chain.lock().expect("node chain lock");
+        let since = chain
+            .changes
+            .last()
+            .expect("the bootstrap tip is a recorded change")
+            .monotonic;
+        (chain.tip.clone(), chain.height, since)
+    }
+
+    /// The same-tip template changes this node was opened with.
+    pub fn template_churn(&self) -> TemplateChurn {
+        self.churn
+    }
+
+    /// Every same-tip template change the node has made by now, in order:
+    /// for each tip it has had, one change per period from that tip's stamp
+    /// until the next tip replaced it, and until now on the current tip.
+    /// Empty without churn. A tip change is never among them, and they add
+    /// nothing to [`NodeState::tip_changes`].
+    pub fn template_changes(&self) -> Vec<TemplateChange> {
+        self.template_changes_until(Instant::now())
+    }
+
+    /// How many of those changes fall after `from` and at or before `to`,
+    /// whatever the node has done since `to`: a tip set later adds nothing
+    /// to an interval that ended before it.
+    pub fn template_changes_between(&self, from: Instant, to: Instant) -> u64 {
+        self.template_changes_until(to)
+            .iter()
+            .filter(|change| change.monotonic > from && change.monotonic <= to)
+            .count() as u64
+    }
+
+    /// [`NodeState::template_changes`] as of `now` on the monotonic clock:
+    /// the changes made at or before `now`, also when `now` is in the past
+    /// and the node has had later tips.
+    pub fn template_changes_until(&self, now: Instant) -> Vec<TemplateChange> {
+        let mut made = Vec::new();
+        if !self.churn.is_on() {
+            return made;
+        }
+        let tips = self.tip_changes();
+        for (index, tip) in tips.iter().enumerate() {
+            // A tip set after `now` had made no change by then, and neither
+            // had any tip after it.
+            if tip.monotonic > now {
+                break;
+            }
+            // A tip's changes stop where the next tip begins, or at `now`
+            // when that comes first. The change whose instant is the next
+            // tip's own stamp never served.
+            let replaced = tips
+                .get(index + 1)
+                .map(|next| next.monotonic)
+                .filter(|next| *next <= now);
+            let lived = replaced
+                .unwrap_or(now)
+                .saturating_duration_since(tip.monotonic);
+            let mut on_tip = self.churn.changes_after(lived);
+            if replaced.is_some() && on_tip > 0 && self.churn.offset_of(on_tip) == Some(lived) {
+                on_tip -= 1;
+            }
+            for n in 1..=on_tip {
+                let Some(offset) = self.churn.offset_of(n) else {
+                    break;
+                };
+                made.push(TemplateChange {
+                    tip: tip.hash.clone(),
+                    tip_height: tip.height,
+                    on_tip: n,
+                    count: made.len() as u64 + 1,
+                    coinbasevalue: TemplateChurn::coinbase_value(n),
+                    monotonic: tip.monotonic + offset,
+                    // An offset is at most the tip's own lifetime, so both
+                    // conversions hold; neither is allowed to panic.
+                    wall: chrono::Duration::from_std(offset)
+                        .ok()
+                        .and_then(|offset| tip.wall.checked_add_signed(offset))
+                        .unwrap_or(tip.wall),
+                });
+            }
+        }
+        made
     }
 
     pub fn chainwork_hex(&self) -> String {
@@ -382,7 +597,7 @@ impl NodeState {
         // `curtime` is generated per call so a long phase cannot age the
         // template past `PRISM_TEMPLATE_MAX_AGE_SECONDS`.
         let now = Utc::now().timestamp();
-        let (tip, height) = self.tip();
+        let (tip, height, tip_since) = self.tip_and_stamp();
         let result = match method.as_str() {
             "getblockchaininfo" => json!({
                 "chain": "test",
@@ -396,7 +611,11 @@ impl NodeState {
             "getbestblockhash" => json!(tip),
             "getblocktemplate" => json!({
                 "height": height + 1,
-                "coinbasevalue": 5_000_000_000u64,
+                // The tip's own value without churn; with it, one fee step
+                // per change period since this tip was set.
+                "coinbasevalue": TemplateChurn::coinbase_value(
+                    self.churn.changes_after(tip_since.elapsed()),
+                ),
                 "previousblockhash": tip,
                 "version": 0x2000_0000u32,
                 "bits": self.template_bits(height + 1),
@@ -484,12 +703,22 @@ impl FakeNode {
         address_prefix: &str,
         retarget: bool,
     ) -> Result<Self> {
+        Self::open_with_churn(bits, address_prefix, retarget, TemplateChurn::OFF).await
+    }
+
+    /// [`FakeNode::open_with_retarget`], with same-tip template changes.
+    pub async fn open_with_churn(
+        bits: &str,
+        address_prefix: &str,
+        retarget: bool,
+        churn: TemplateChurn,
+    ) -> Result<Self> {
         if retarget {
             for height in 0..2 * u64::from(RETARGET_STEPS) {
                 retarget_bits(bits, height)?;
             }
         }
-        let state = Arc::new(NodeState::with_retarget(bits, address_prefix, retarget));
+        let state = Arc::new(NodeState::with_churn(bits, address_prefix, retarget, churn));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .context("bind fake node listener")?;

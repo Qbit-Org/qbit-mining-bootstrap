@@ -141,6 +141,7 @@ The D1 plan is `--plan d1`. Every phase length and rate is overridable.
 | `--cadence-gaps` | `9,19,9,18,20` | Seconds between own-block landings, repeated cyclically. Every gap must be finite and at least 5 s, and the pattern must place at least 10 landings in the phase, or the run is refused at entry |
 | `--external-tips` | 3 | Tips minted during warm-up, for time to usable work. They need a warm-up phase: with `--warmup-seconds 0` none is minted and the time-to-usable-work section is empty rather than zero |
 | `--retarget-bits` | off | Serve different template bits on every tip, as a per-block retarget does: a deterministic walk of about 0.8 percent per block around the stock `1e7fffff`, up for eight blocks and down for eight, so no two consecutive tips share a network difficulty and every tip's refresh has to re-derive its payout window for a changed target. The side report records `node.retarget_bits` and each tip change's `next_template_bits`. A retargeting run also seeds a tenth more history below the window (`window.seeded_history_rows_below_window`), so a harder target has older rows to reach into as it always has in production; the window at the stock bits is still `--window-shares` long. Off, every tip serves the same bits over exactly one window of history, which is what every comparison before this flag measured |
+| `--template-changes-per-minute` | 0 | Template changes per minute on an unchanged tip, as a node with a busy mempool makes them: the fake node adds 1,000 sats of fees to `coinbasevalue` at this rate, on its own monotonic clock from the instant the tip was set, and changes nothing else in the template. The server fingerprints the template, so each change a frontend's poll sees makes it republish on the same tip; a frontend sees at most one change per `--blockpoll-seconds`. A new tip starts again from 5,000,000,000. Finite and 0 to 600 (ten a second); `--node qbitd` refuses it above 0. 0 serves one template per tip, byte for byte what every earlier run served. Each phase's `template_churn` block reports what the changes cost: [Template churn](#template-churn-980) |
 | `--background-shares-per-second` | the steady-state rate | Offered shares per second during warm-up, the phase the external tips are minted in, so each tip's refresh runs over a ledger still receiving shares and its window has a delta to acquire. About 133 shares per second is the production rate the #275 refresh study uses. Only warm-up changes; the artifact phases keep `--rate` |
 | `--work-timeout` | 120 | Seconds to wait for frontends to serve work |
 | `--forecast-peak-shares-per-second` | 2000 | D1's forecast; the validator's gate is twice this |
@@ -656,6 +657,145 @@ concurrent sessions per second with their extremes, and:
 
 The run-wide `time_to_usable_work` stays over the run's own `--sessions`.
 
+## Template churn (#980)
+
+A node with a busy mempool changes its block template between polls without
+a new tip: fees arrive, so `coinbasevalue` and the transaction list move. The
+server fingerprints the whole `getblocktemplate` reply apart from `curtime`,
+`mintime`, `longpollid`, `noncerange` and `mutable`, and work whose
+fingerprint changed is published again: the generation advances, every
+session of that frontend is sent a new job, and each job is saved. The fake
+node used to serve one template for the whole life of a tip, so no run showed
+what that costs.
+
+`--template-changes-per-minute <rate>` makes the fake node change its
+template at that rate on an unchanged tip. Each change adds 1,000 sats to
+`coinbasevalue` and touches nothing else: `previousblockhash`, `height` and
+`bits` stay the tip's, no tip change is recorded, the node still accepts a
+block on its tip, and a new tip starts again from 5,000,000,000. The field is
+`coinbasevalue` because it is what arriving fees change in every template, it
+is inside the fingerprint, and the server builds a job from any value; the
+template still carries no transactions, so a run does not measure the cost of
+serialising them (#861). The schedule is the node's own: the `n`-th change on
+a tip happens `n` periods after the instant the tip was set, on the node's
+monotonic clock, whoever polls. 0, the default, is off.
+
+Every phase of the side report carries a `template_churn` block, with or
+without churn. Its counts and rates are over one window, on the harness's
+monotonic clock: from just before the frontends' `/metrics` are scraped ahead
+of the phase to just after they are scraped at its end (`window.seconds`, a
+little longer than the phase's `duration_seconds`). The frontends' counters
+rise between those scrapes and nowhere else, so the node's changes are
+counted over the same interval and every `per_minute` is divided by it. The
+job table is read outside the window, before it opens and after it closes;
+`job_table.between_reads.seconds` is that wider interval, and only the
+table's growth is over it. A scan that takes long makes the second interval
+longer and changes no count and no rate.
+
+- `node`: `configured_changes_per_minute`, the rate the node was opened with;
+  `template_changes`, the changes its schedule placed in the window, and the
+  same per minute. A real node's changes are its mempool's and are not
+  counted: `null`, with the reason.
+- `server_republications`: the increase of
+  `qbit_prism_refresh_seconds_count{trigger="template"}`, summed over
+  `acquisition`, per frontend and in total, as a count and per minute. That
+  is the count the server labels `template`, which is not exactly the
+  republications the node's changes caused, in either direction. It can miss
+  some: the server names a writer timeline change, a new tip, a payout
+  revision, changed balances, a reanchor, new shares and a fee change ahead
+  of `template` when several
+  inputs changed on one poll, so a changed template that coincided with one
+  of them is counted under that trigger, and `refreshes_by_trigger` gives the
+  same family's increase under every trigger beside it. It can hold others:
+  the server gives the same label to a refresh for a template that aged past
+  its maximum age and to one whose cached window no longer matched the
+  published reference, which happen without any change by the node. The same
+  run at `--template-changes-per-minute 0` is the control to subtract, which
+  is what the preset pair below is for.
+- `job_deliveries`: the increase of
+  `qbit_prism_job_delivery_successes_total`, per frontend and in total. These
+  are deliveries for any reason (a first job, a new tip, a difficulty change,
+  a republication).
+- `job_table`: `count(*)` of `qbit_prism_jobs` and
+  `pg_total_relation_size('qbit_prism_jobs')` before the window opens and
+  after it closes, with the database's `clock_timestamp()`, the growth
+  between them, and `between_reads.seconds`, the interval that growth is
+  over. See below
+  for what these two reads do to a phase's `database_counters`.
+- `tip_to_notify`: every tip minted in the phase, each with the figure the
+  run already reports for it, unchanged, and `reported_in` saying where. A
+  warm-up tip carries the `all_sessions_milliseconds` of
+  `time_to_usable_work.tips`, over the run's own sessions. A churn phase's
+  own tip carries the `last_served_milliseconds`, `connected_at_tip`,
+  `served`, `left_before_served` and `unserved` of that phase's
+  `tip_delivery.tips`, over the sessions connected at the tip. The two are
+  over different sessions and are not one series.
+
+Each read of the job table is a scan, and a scan can prune expired rows and
+write WAL, also when it fails half way. It is in every phase of every
+preset, so it is placed and bounded so that it does not change what the
+presets already measure:
+
+- The read runs before a phase's `database_counters` are first read and
+  after they are last read. The run can reach it only through the two
+  functions that fix that order (`measure::phase_database_start` and
+  `phase_database_end`).
+- Whatever the scan did, the read ends its own transaction and then
+  publishes its backend's statistics before it returns
+  (`pg_stat_force_next_flush()`, PostgreSQL 15 and later). PostgreSQL would
+  otherwise publish them up to ten seconds later, inside the phase that
+  follows. Its connection goes back to the pool only after that; on every
+  other exit, the 15 s limit included, the connection is closed, so no later
+  statement of the pool runs inside the read's transaction.
+- So a phase's `database_counters.wal.records`, `.bytes` and
+  `.full_page_images` hold none of the scans' WAL.
+- **Not kept clean:** `wal.writes`, `wal.syncs` and their times, because the
+  WAL writer or a committing backend can write and sync a scan's WAL after
+  the phase began; and the checkpoints' write and sync times, because a
+  checkpoint during the phase writes the pages a scan dirtied.
+- **A read that fails is not silent.** A scan the server cancelled (its
+  `statement_timeout` is 10 s) or a read that could not publish its
+  statistics (a server before PostgreSQL 15, a lost connection, or the
+  harness's own 15 s limit for the whole read, after which the server may
+  still be running the statement for what is left of its 10 s) is logged,
+  and the block says so: `job_table.reads.start` and `.end` carry `read`,
+  `statistics_published` and the reasons, and
+  `job_table.phase_database_counters.clean_of_job_table_reads` is `false`,
+  with the reason, for the phase whose WAL records, bytes and full-page
+  images may then include a scan: the phase that follows the read.
+
+**Comparing against an older baseline.** Between phases the scan prunes
+expired job rows that, without it, the server or autovacuum would prune
+inside the next phase. A later phase can therefore show fewer WAL records
+and full-page images than the same phase did on a harness from before these
+reads, for the same server. The size of this has not been measured:
+`pr-smoke` expires few rows and writes no full-page images, so it cannot show
+it. Read a difference in those two figures against a baseline older than
+this block with that in mind.
+
+How the numbers relate: a frontend fetches one template per poll, so it
+republishes at most once per `--blockpoll-seconds` however fast the node
+changes, and at most once per change when the node changes more slowly than
+that. A refresh that outlasts the poll interval skips the polls it overlaps.
+
+The server exports no count of job rows inserted, so nothing here is "rows
+written": deliveries are deliveries, and the table's growth is rows inserted
+less rows expired between two instants. A frontend whose scrape failed, a
+restart no scrape bracketed, or a server without the series reads `null`
+with `unavailable_reason`, and so does a total that would need it; a run
+without churn reads a real 0. No gate reads the block.
+
+`tip-delivery-2000-miners-400k-2fe-retarget-template-churn` is
+`tip-delivery-2000-miners-400k-2fe-retarget` at 12 changes a minute with no
+other flag changed. 12 a minute is an assumed operating point, as the real
+mempool's rate on this chain is not known: it is one new template every 5 s,
+the interval Bitcoin Core's `getblocktemplate` keeps a template for on an
+unchanged tip; that qbitd keeps that interval is assumed, not measured. The
+preset runs on dispatch only and judges nothing. The
+comparison tool treats the rate as part of the workload
+(`phases[0].template_churn.node.configured_changes_per_minute`), so a
+churning run is never compared with one that did not churn.
+
 ## CTV settlement (#548)
 
 `--ctv-settlement` turns CTV fanout settlement on in every frontend, so a
@@ -727,8 +867,10 @@ was seen: a pool block carries its job's template time. A mint that would
 still land past the gap is timestamped 120 s after its parent. The 1,439
 blocks before the next retarget are headroom, and a run whose tips, own
 blocks and keepalives could exceed it is refused at entry. `--template-bits`
-must be the default, and `--retarget-bits` and `--recipients` are refused
-(recipients need node-issued addresses and a share filter over them, #553).
+must be the default, and `--retarget-bits`, `--template-changes-per-minute`
+above 0 and `--recipients` are refused (the walk and the template changes are
+the fake node's; recipients need node-issued addresses and a share filter
+over them, #553).
 The run pays derived regtest P2MR addresses that nobody holds a key for,
 checked with the node's `validateaddress` before anything runs.
 
@@ -922,6 +1064,7 @@ gate:
 | `throughput-20k-window-1fe`, `throughput-20k-window-1fe-500-addresses` | nightly | 8 vCPU | #271's D1 20k fixture (`w11-20k-fe1-async`, its pre-#497 admission 2,016), and the same with 500 addresses under Zipf(1.1) |
 | `tip-delivery-2000-miners-400k-2fe-retarget` | nightly | 8 vCPU | #275's tip-delivery benchmark in realistic mode (2 frontends, 2,000 sessions, 400k window, 8 retargeting tips 45 s apart over 133 shares/s) |
 | `tip-delivery-2000-miners-400k-2fe-retarget-500-addresses` | manual | 8 vCPU | the same with 500 Zipf(1.1) addresses |
+| `tip-delivery-2000-miners-400k-2fe-retarget-template-churn` | manual | 8 vCPU | `tip-delivery-2000-miners-400k-2fe-retarget` with `--template-changes-per-minute 12` and no other flag changed, so the pair's difference is what same-tip republication costs. Report only: every budget is `null` and `max_shortfall` is above every offer the run makes; read each phase's `template_churn` block beside the base preset's ([Template churn](#template-churn-980)) |
 | `throughput-400k-window-1fe-async` | nightly | 8 vCPU | PR #473's production-window D1 baseline cell, exactly as it ran it on `a1937054` (admission `sessions_per_frontend + 16`, from before #497) |
 | `throughput-400k-window-{2,4}fe-async`, `throughput-400k-window-2fe-sync`, `throughput-200k-window-1fe-async`, `throughput-500k-window-{1,2,4}fe-async` | manual | 16 vCPU | #473's other cells, likewise |
 | `session-point-{5000,10000}-sessions-400k-2fe-async` | manual | 32 vCPU | #555's capacity-envelope session points: `throughput-400k-window-2fe-async` at 5,000 and 10,000 sessions (admission sessions per frontend + 16). The 10,000 point's D1-plan burst (2,000 shares/s for 60 s) is #555's burst variant; the 5,000 point's is reported beside it; gated on reconciliation and on `steady_state` placing every offer, with no D1 verdict (decision 5) |
@@ -1434,6 +1577,12 @@ pattern, the landing list, the bump list on both clocks, the per-landing and
 per-frontend window tables, the run summaries and a `definitions` block stating
 exactly how each window and time is measured and on which clock. It is
 additive: every other key keeps its shape, and the artifact is untouched.
+
+Each phase's `template_churn` block says what a template that changed on an
+unchanged tip cost over the phase: the fake node's changes, each frontend's
+`template` refreshes and job deliveries, and the job table at both ends. It
+is there with `--template-changes-per-minute 0` too, reading zero changes
+([Template churn](#template-churn-980)).
 
 Each phase's `server_share_ack_seconds` is the frontend's own
 `qbit_prism_share_ack_seconds` histogram over the phase, one entry per
@@ -2131,6 +2280,11 @@ their sums. `tests/compare.rs` covers the A/B summarizer: the D1 rule over
 repeats, runs kept out of the medians, a report of another build refused,
 unreported figures failing, and the flush-class line. `tests/legacy_flags.rs`
 holds `legacy-flags.json` to the harness's own defaults.
+`tests/template_churn.rs` covers `--template-changes-per-minute`: the fake
+node's template changing at the configured rate with the tip, height and bits
+untouched, one template per tip without it, the rate's refusals at entry and
+for a real node, an unreadable republication count reading unknown rather
+than 0, and a churning and a non-churning run being different workloads.
 
 The gated tests start the managed cluster against real PostgreSQL 16 server
 binaries through the shared integration gate (`PRISM_TEST_PG_BIN_DIR`), and
@@ -2138,7 +2292,9 @@ skip without them: the quorum-standby detection in `tests/quorum_replication.rs`
 in `tests/harness.rs` a cluster that fails to start, whose error has to
 carry PostgreSQL's own reason, the per-PR smoke run in
 `tests/load_smoke.rs`, the CTV settlement run in `tests/ctv_settlement.rs`
-(#548), external-target mode against two in-repo frontends behind a balancer,
+(#548), two 15 s runs of one debug frontend and 20 sessions in
+`tests/template_churn.rs`, which republish on the same tip only when the node
+churns (#980), external-target mode against two in-repo frontends behind a balancer,
 one killed and relaunched mid-run, reconciled against the ledger, in
 `tests/external_frontend.rs` (#291), and, also needing `QBITD_BIN`, the per-PR real-node
 smoke run in `tests/real_node.rs`, and the per-PR fault smoke run in
