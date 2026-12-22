@@ -132,9 +132,10 @@ async fn surviving_orphan_repair_and_gc_fence_both_orders_before_reference_scan(
                     sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(TEST_GATE)
                         .execute(&mut *gate).await?;
                 } else {
-                    // Stop the real collector AFTER its exclusive cluster fence,
-                    // BEFORE its first blob-key/reference scan.
-                    sqlx::query("LOCK TABLE qbit_prism_templates IN ACCESS EXCLUSIVE MODE")
+                    // The collector reads its page once without locks before
+                    // it takes any. Hold SETTLEMENT, so that read is over
+                    // when the collector first waits.
+                    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(SETTLEMENT_LOCK)
                         .execute(&mut *gate).await?;
                 }
                 let start_gc = || {
@@ -144,19 +145,32 @@ async fn surviving_orphan_repair_and_gc_fence_both_orders_before_reference_scan(
                             Instant::now() + Duration::from_secs(10)).await
                     }))
                 };
-                let (mut writer, mut gc) = if writer_first {
+                let (mut writer, mut gc, gate) = if writer_first {
                     let writer = spawn_save(db.ledger.clone(), repair, original.expires);
                     // BEFORE INSERT is after both put/check byte comparisons.
                     let writer_pid = blocked_query(db, gate_pid, "INSERT INTO qbit_prism_jobs").await?;
                     let gc = start_gc();
                     blocked_query(db, writer_pid, "SELECT singleton FROM qbit_prism_cluster").await?;
-                    (writer, gc)
+                    (writer, gc, gate)
                 } else {
                     let gc = start_gc();
-                    let gc_pid = blocked_query(db, gate_pid, "SELECT template_sha256").await?;
+                    let gc_pid = blocked_query(db, gate_pid, "SELECT pg_advisory_xact_lock").await?;
+                    // Stop the real collector AFTER its exclusive cluster fence,
+                    // BEFORE its first blob-key/reference scan under it. Its
+                    // unlocked read has ended and left no table lock behind,
+                    // so this lock is granted at once and the next statement
+                    // it stops is the fenced page read.
+                    let mut scan = db.ledger.pool.begin().await?;
+                    timeout(Duration::from_secs(5), sqlx::query("LOCK TABLE qbit_prism_templates IN ACCESS EXCLUSIVE MODE").execute(&mut *scan)).await
+                        .context("the collector kept a table lock from its unlocked read into its lock wait")??;
+                    let scan_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                        .fetch_one(&mut *scan).await?;
+                    gate.rollback().await?;
+                    let reader = blocked_query(db, scan_pid, "%FROM qbit_prism_templates WHERE template_sha256 >").await?;
+                    ensure!(reader == gc_pid, "another backend read the blob page");
                     let writer = spawn_save(db.ledger.clone(), repair, original.expires);
                     blocked_query(db, gc_pid, "SELECT config_fingerprint").await?;
-                    (writer, gc)
+                    (writer, gc, scan)
                 };
                 ensure!(db.ledger.job("child").await?.is_none());
                 gate.rollback().await?;
@@ -278,6 +292,10 @@ async fn collector_waits_for_repair_and_candidate_writers_in_lock_order() -> Res
     run(|db| Box::pin(async move {
         let original = seed(db, true).await?;
         delete_dependencies(db, true).await?;
+        // The repair's blobs are invisible until it commits. A page with no
+        // orphan takes no lock at all, so give the collector one to sweep for.
+        sqlx::query("INSERT INTO qbit_prism_templates VALUES(repeat('0',64),'x')")
+            .execute(&db.ledger.pool).await?;
         gate_insert(db, true).await?;
         let mut gate = db.ledger.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(TEST_GATE).execute(&mut *gate).await?;
@@ -296,7 +314,10 @@ async fn collector_waits_for_repair_and_candidate_writers_in_lock_order() -> Res
         blocked_query(db, writer_pid, "SELECT singleton FROM qbit_prism_cluster").await?;
         gate.rollback().await?;
         ensure!((&mut writer.0).await?? == IssuedJobSave::Saved);
-        ensure!((&mut gc.0).await?? == JobPruneResult::default());
+        // The orphan goes; the blobs the repair committed while the collector
+        // waited at the fence stay.
+        ensure!((&mut gc.0).await?? == JobPruneResult { jobs: 0, templates: 1, balances: 0 });
+        ensure!(db.ledger.compact_prepared("prepared").await?.is_some(), "collector took the repair's blobs");
 
         // Candidate writer holds ORDER alone. GC must hold SETTLEMENT while
         // waiting for ORDER, and see a reference committed during that wait.
@@ -523,7 +544,8 @@ async fn one_deadline_covers_pool_and_both_advisory_waits() -> Result<()> {
     run(|db| {
         Box::pin(async move {
             seed(db, false).await?;
-            expire(db).await?;
+            // Orphans: only a page that holds one reaches the advisory locks.
+            delete_dependencies(db, false).await?;
             let before = snapshot(db).await?;
             let mut held = Vec::new();
             for _ in 0..5 {
@@ -620,6 +642,178 @@ async fn cluster_fence_wait_uses_remaining_gc_deadline_and_preserves_cursor() ->
             .await??;
             ensure!(snapshot(db).await? == before);
             hold.rollback().await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// The page's keys as the fixture stored them.
+fn blob_keys(original: &Original) -> (String, String) {
+    (
+        original.record.template_sha256.clone(),
+        hex::encode(original.record.window.prior_balances_digest),
+    )
+}
+
+#[tokio::test]
+async fn a_page_with_no_orphan_skips_the_locked_sweep() -> Result<()> {
+    run(|db| {
+        Box::pin(async move {
+            let original = seed(db, true).await?;
+            let before = snapshot(db).await?;
+            // Everything the sweep locks, held for as long as cleanup runs.
+            let mut held = db.ledger.pool.begin().await?;
+            for lock in [SETTLEMENT_LOCK, ORDER_LOCK] {
+                sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                    .bind(lock)
+                    .execute(&mut *held)
+                    .await?;
+            }
+            sqlx::query("SELECT singleton FROM qbit_prism_cluster WHERE singleton FOR UPDATE")
+                .execute(&mut *held)
+                .await?;
+            let mut cursor = BlobPruneCursor::default();
+            let collected = db
+                .ledger
+                .prune_unreferenced_blobs(&mut cursor, Instant::now() + Duration::from_secs(2))
+                .await
+                .context(
+                    "cleanup waited for the locks of its sweep although its page holds no orphan",
+                )?;
+            ensure!(
+                collected.templates == 0 && collected.balances == 0,
+                "{collected:?}"
+            );
+            // Advanced as a sweep that deleted nothing advances: to the
+            // page's last key in each table.
+            let (template, balance) = blob_keys(&original);
+            ensure!(
+                format!("{cursor:?}")
+                    == format!(
+                        "BlobPruneCursor {{ template: {template:?}, balance: {balance:?} }}"
+                    ),
+                "{cursor:?}"
+            );
+            ensure!(snapshot(db).await? == before);
+            held.rollback().await?;
+            // The next pass reads past those keys, finds the end and wraps.
+            ensure!(sweep(db, &mut cursor).await? == JobPruneResult::default());
+            ensure!(cursor == BlobPruneCursor::default());
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_reference_committed_after_the_pre_scan_keeps_its_blob() -> Result<()> {
+    run(|db| {
+        Box::pin(async move {
+            let original = seed(db, true).await?;
+            // Both blobs survive with no row naming them: the unlocked read
+            // finds two orphans and sends the page to the sweep.
+            delete_dependencies(db, false).await?;
+            let (template, balance) = blob_keys(&original);
+            let mut settlement = db.ledger.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(SETTLEMENT_LOCK)
+                .execute(&mut *settlement)
+                .await?;
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *settlement)
+                .await?;
+            let ledger = db.ledger.clone();
+            let mut gc = Running(tokio::spawn(async move {
+                ledger
+                    .prune_unreferenced_blobs(
+                        &mut BlobPruneCursor::default(),
+                        Instant::now() + Duration::from_secs(5),
+                    )
+                    .await
+            }));
+            // Its first lock wait: the unlocked read is behind it.
+            blocked_query(db, pid, "SELECT pg_advisory_xact_lock").await?;
+            sqlx::query("INSERT INTO qbit_prism_jobs(job_id,instance_id,parent_hash,payout_revision,payload,expires_at,template_sha256,window_anchor_ms,window_prior_balances_sha256) VALUES('late','test','parent',0,'{}',clock_timestamp()+interval '1 hour',$1,1,$2)")
+                .bind(&template)
+                .bind(&balance)
+                .execute(&db.ledger.pool)
+                .await?;
+            let before = snapshot(db).await?;
+            settlement.rollback().await?;
+            let collected = timeout(Duration::from_secs(5), &mut gc.0).await???;
+            ensure!(
+                collected.templates == 0 && collected.balances == 0,
+                "the collector deleted on what it read before its fence: {collected:?}"
+            );
+            ensure!(snapshot(db).await? == before);
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_delete_blocked_under_the_fence_is_cancelled_by_the_server() -> Result<()> {
+    run(|db| {
+        Box::pin(async move {
+            let original = seed(db, true).await?;
+            delete_dependencies(db, false).await?;
+            let before = snapshot(db).await?;
+            let (template, _) = blob_keys(&original);
+            // A row lock the collector's DELETE waits for, kept past its deadline.
+            let mut row = db.ledger.pool.begin().await?;
+            sqlx::query("SELECT 1 FROM qbit_prism_templates WHERE template_sha256=$1 FOR UPDATE")
+                .bind(&template)
+                .execute(&mut *row)
+                .await?;
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *row)
+                .await?;
+            let deadline = Instant::now() + Duration::from_millis(700);
+            let ledger = db.ledger.clone();
+            let mut gc = Running(tokio::spawn(async move {
+                let mut cursor = BlobPruneCursor::default();
+                let result = ledger.prune_unreferenced_blobs(&mut cursor, deadline).await;
+                (result, cursor)
+            }));
+            blocked_query(db, pid, "DELETE FROM qbit_prism_templates").await?;
+            let (result, cursor) = timeout(Duration::from_secs(2), &mut gc.0).await??;
+            ensure!(deadline_error(&result.unwrap_err()) && cursor == BlobPruneCursor::default());
+            // The DELETE's budget was read one loopback round trip before it
+            // was sent, so the server ends it that much after the deadline at
+            // the latest and frees both advisory locks with it. One second is
+            // far above that, and no client is left to release anything.
+            tokio::time::timeout_at(deadline + Duration::from_secs(1), async {
+                let mut probe = db.ledger.pool.begin().await?;
+                for lock in [SETTLEMENT_LOCK, ORDER_LOCK] {
+                    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                        .bind(lock)
+                        .execute(&mut *probe)
+                        .await?;
+                }
+                probe.rollback().await?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .context("the server did not end the blocked DELETE with the cleanup deadline")??;
+            let waits = sqlx::query(
+                "SELECT 1 FROM qbit_prism_templates WHERE template_sha256=$1 FOR UPDATE NOWAIT",
+            )
+            .bind(&template)
+            .execute(&db.ledger.pool)
+            .await
+            .unwrap_err();
+            ensure!(
+                waits
+                    .as_database_error()
+                    .and_then(|error| error.code())
+                    .as_deref()
+                    == Some("55P03"),
+                "the row lock that blocked the DELETE was gone: {waits}"
+            );
+            ensure!(snapshot(db).await? == before);
+            row.rollback().await?;
             Ok(())
         })
     })
