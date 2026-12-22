@@ -572,6 +572,30 @@ impl Ledger {
         let mut tx = self.begin().await?;
         self.lock(&mut tx, SETTLEMENT_LOCK).await?;
         writable(&mut tx).await?;
+        {
+            // The accepted tip observed again, which is every poll between
+            // tips, writes nothing, so it takes no row lock: `FOR UPDATE`
+            // here would wait for each issued-job cohort's `FOR KEY SHARE`,
+            // and stop a fenced share append, which holds ORDER_LOCK, at its
+            // `FOR SHARE`. Every writer of these columns and of the revision
+            // holds SETTLEMENT_LOCK, as this transaction does, so the row
+            // read here is the one a locked read would return. Anything but
+            // the same work, tip and height goes on to the locked read
+            // below, and nothing read here reaches a check there.
+            let seen = sqlx::query("SELECT payout_revision,best_chainwork=$1::text::numeric AS same_work,best_tip_hash,best_tip_height FROM qbit_prism_cluster WHERE singleton")
+                .bind(&work).fetch_one(&mut *tx).await?;
+            if seen.try_get::<bool, _>("same_work")?
+                && seen
+                    .try_get::<Option<String>, _>("best_tip_hash")?
+                    .as_deref()
+                    == Some(&tip)
+                && seen.try_get::<Option<i64>, _>("best_tip_height")? == Some(height)
+            {
+                let revision: i64 = seen.try_get("payout_revision")?;
+                tx.commit().await?;
+                return Ok(revision);
+            }
+        }
         let row=sqlx::query("SELECT payout_revision,chain_epoch,best_chainwork=$1::text::numeric AS same_work,best_chainwork<$1::text::numeric AS more_work,best_tip_hash,best_tip_height FROM qbit_prism_cluster WHERE singleton FOR UPDATE")
             .bind(&work).fetch_one(&mut *tx).await?;
         let same: bool = row.try_get("same_work")?;
