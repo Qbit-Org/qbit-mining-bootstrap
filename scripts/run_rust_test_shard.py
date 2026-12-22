@@ -231,7 +231,7 @@ def crate_name(name: str) -> str:
     return name.replace("-", "_")
 
 
-def target_sources(root_file: Path) -> tuple[dict[Path, str], list[str]]:
+def target_sources(root_file: Path, workspace: Path | None = None) -> tuple[dict[Path, str], list[str]]:
     """The text of every file a target can compile, and what could not be followed.
 
     A superset of the real module tree: every `mod name;` is looked up beside
@@ -242,7 +242,8 @@ def target_sources(root_file: Path) -> tuple[dict[Path, str], list[str]]:
     computed `include!`, a `use` of the include macro, a `path` literal with an escape, a
     file it could not read, a declared module with neither a file of its name
     nor a `path` literal that led to one. A target with any such entry is not
-    proven free of gated tests.
+    proven free of gated tests. Nothing outside `workspace` is followed: a
+    module kept there then counts as one without a file.
     """
     texts: dict[Path, str] = {}
     unproven: list[str] = []
@@ -290,14 +291,20 @@ def target_sources(root_file: Path) -> tuple[dict[Path, str], list[str]]:
             else:
                 literals.append(plain or raw)
         followed = set()
+        # Resolved before they are compared: `one/../one` is `one`, and the
+        # list must end.
         for directory in directories:
             for name in sorted(inline):
-                if (directory / name).is_dir() and directory / name not in directories:
-                    directories.append(directory / name)
-            for literal in literals:
-                candidate = directory / literal
+                candidate = (directory / name).resolve()
                 if candidate.is_dir() and candidate not in directories:
                     directories.append(candidate)
+            for literal in literals:
+                candidate = (directory / literal).resolve()
+                if workspace is not None and not candidate.is_relative_to(workspace):
+                    continue
+                if candidate.is_dir():
+                    if candidate not in directories:
+                        directories.append(candidate)
                 elif candidate.is_file():
                     # A file named by `path` resolves its own modules like a mod.rs.
                     followed.add(literal)
@@ -317,8 +324,9 @@ def target_sources(root_file: Path) -> tuple[dict[Path, str], list[str]]:
         absent = missing.get(path, declared) - found
         missing[path] = set() if len(absent) <= len(followed) else absent
         for literal in INCLUDE.findall(text):
-            candidate = path.parent / literal
-            if not literal or not candidate.is_file():
+            candidate = (path.parent / literal).resolve()
+            outside = workspace is not None and not candidate.is_relative_to(workspace)
+            if not literal or outside or not candidate.is_file():
                 unproven.append(f"{shown(path)} includes a file that could not be found")
                 continue
             for directory in (module_dir, candidate.parent, candidate.with_suffix("")):
@@ -418,6 +426,7 @@ def select_targets(metadata: dict, gated: set[tuple[str, str]]) -> Selection:
             + ", ".join("::".join(pair) for pair in unknown)
         )
 
+    workspace = Path(metadata["workspace_root"]).resolve() if metadata.get("workspace_root") else None
     sources: dict[Target, tuple[dict[Path, str], list[str]]] = {}
     libraries: dict[str, Target] = {}
     for package in packages.values():
@@ -428,7 +437,7 @@ def select_targets(metadata: dict, gated: set[tuple[str, str]]) -> Selection:
             if target["kind"] == ["lib"]:
                 libraries[package["name"]] = identity
             if target.get("src_path"):
-                sources[identity] = target_sources(Path(target["src_path"]))
+                sources[identity] = target_sources(Path(target["src_path"]), workspace)
             else:
                 sources[identity] = ({}, ["cargo metadata gives no source path"])
 

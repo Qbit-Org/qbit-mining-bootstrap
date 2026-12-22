@@ -350,6 +350,46 @@ class RustTestShardTests(unittest.TestCase):
         ))
         self.assertEqual(len(selection.reasons), 27)
 
+    def test_the_module_walk_ends_and_stays_inside_the_workspace(self):
+        gated = f"fn url() {{ {GATE}::database_url(); }}\n"
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as elsewhere:
+            (Path(elsewhere) / "helper.rs").write_text(gated, encoding="utf-8")
+            outside = os.path.relpath(Path(elsewhere) / "helper.rs", Path(directory) / "app" / "tests")
+            metadata = build_workspace(Path(directory), gate_package() | {
+                "app": {"deps": [(GATE_PACKAGE, "dev", None)], "targets": {
+                    # Two inline modules with directories of their own: each
+                    # literal applies to every directory found, so unresolved
+                    # paths (`one/../one`) would multiply without end.
+                    ("test", "inline_paths"): {
+                        "tests/inline_paths/main.rs":
+                            '#[path = "../one"]\nmod one { mod first; }\n#[path = "../two"]\nmod two { mod second; }\n',
+                        "tests/one/first.rs": "#[test]\nfn passes() {}\n",
+                        "tests/two/second.rs": gated,
+                    },
+                    ("test", "leaves_the_workspace"): {
+                        "tests/leaves_the_workspace.rs": f'#[path = "{outside}"]\nmod helper;\n',
+                    },
+                    ("test", "includes_from_outside"): {
+                        "tests/includes_from_outside.rs": f'include!("{outside}");\n',
+                    },
+                }},
+            })
+            metadata["workspace_root"] = directory
+            calls = []
+            is_dir = Path.is_dir
+
+            def counted(path):
+                calls.append(path)
+                self.assertLess(len(calls), 2000, "the module walk does not end")
+                return is_dir(path)
+
+            with mock.patch.object(Path, "is_dir", counted):
+                selection = select_targets(metadata, set())
+        self.assertEqual(selection.left_out, [])
+        self.assertEqual(selection.reasons["app", "test", "inline_paths"], "its sources name the gate crate")
+        self.assertIn("module helper of", selection.reasons["app", "test", "leaves_the_workspace"])
+        self.assertIn("includes a file that could not be found", selection.reasons["app", "test", "includes_from_outside"])
+
     def test_a_workspace_without_the_gate_crate_proves_nothing(self):
         with tempfile.TemporaryDirectory() as directory:
             metadata = build_workspace(Path(directory), {
