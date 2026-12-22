@@ -920,10 +920,11 @@ async fn a_restored_node_whose_new_share_the_peer_will_never_read_never_latches(
 /// share the peer holds (its retention dropped what this node keeps), an
 /// accepted one the peer refused (at or below its refused mark), a rejected
 /// one it refused (which leaves no mark), and those above its cursor, which
-/// it has yet to read. The last two cases are the read order: a pull that
-/// lands after recovery read the peer's cursor and before it reads the
-/// peer's rows, and one that lands after it read the peer's rows and before
-/// the peer's cursor is read again.
+/// it has yet to read. Two cases are the read order: a pull that lands
+/// after recovery read the peer's cursor and before it reads the peer's
+/// rows, and one that lands after it read the peer's rows and before the
+/// peer's cursor is read again. The last is a share in a partition the peer
+/// has archived and detached while it keeps an older one.
 #[tokio::test]
 async fn a_restart_with_nothing_lost_never_takes_the_peers_backlog_or_refusals_for_a_rollback(
 ) -> Result<()> {
@@ -1115,6 +1116,60 @@ async fn a_restart_with_nothing_lost_never_takes_the_peers_backlog_or_refusals_f
             report.as_ref().is_ok_and(|report| report.own_log_caught_up),
             "a pull after the peer's rows were read: {report:?}"
         );
+        // 6. A share in a range B has archived and detached, above an older
+        //    one B keeps. B detaches a partition on its own conditions,
+        //    whatever older ones stay attached, so the older rows B holds
+        //    say nothing of this one.
+        let bounds: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT lower_seq,upper_seq FROM qbit_prism_share_partitions WHERE state='attached' \
+             AND lower_seq>$1 ORDER BY lower_seq LIMIT 2",
+        )
+        .bind(late.0)
+        .fetch_all(&pair.a.pool)
+        .await?;
+        ensure!(bounds.len() == 2, "{bounds:?}");
+        let mut beyond = Vec::new();
+        for (lower, upper) in &bounds {
+            sqlx::query("SELECT setval('qbit_share_ledger_share_seq_seq',$1,true)")
+                .bind(lower + 10)
+                .execute(&pair.a.pool)
+                .await?;
+            let at = append(&pair.a, &[&format!("in the partition from {lower}")]).await?[0];
+            ensure!(*lower < at && at < *upper, "{at} in {lower}..{upper}");
+            beyond.push(at);
+        }
+        let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+        pass_until(&mut on_b, async |_| {
+            let held: Vec<i64> = shares_of(&pair.b.pool, 0)
+                .await?
+                .into_iter()
+                .map(|(seq, _)| seq)
+                .collect();
+            Ok(beyond.iter().all(|at| held.contains(at)))
+        })
+        .await?;
+        let partition: String = sqlx::query_scalar(
+            "SELECT partition_name FROM qbit_prism_share_partitions WHERE lower_seq<=$1 AND upper_seq>$1",
+        )
+        .bind(beyond[0])
+        .fetch_one(&pair.b.pool)
+        .await?;
+        sqlx::raw_sql(&format!(
+            "ALTER TABLE qbit_share_ledger DETACH PARTITION {partition}"
+        ))
+        .execute(&pair.b.pool)
+        .await?;
+        let held: Vec<i64> = shares_of(&pair.b.pool, 0)
+            .await?
+            .into_iter()
+            .map(|(seq, _)| seq)
+            .collect();
+        ensure!(
+            !held.contains(&beyond[0]) && held.contains(&beyond[1]) && held.contains(&late.0),
+            "{held:?} {beyond:?}"
+        );
+        ensure!(share_cursor(&pair.b.pool).await?.0 >= beyond[1]);
+        restart("a share in a range the peer has detached, above one it keeps").await?;
         Ok(())
     })
     .await
