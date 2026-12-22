@@ -12,7 +12,10 @@
 //! either node's binary changes. A binary is refused only through a
 //! capability it does not know (`require_known_capabilities`,
 //! `migrate_schema`). So each migration's author decides whether older
-//! binaries are refused or may run, and writes the decision here.
+//! binaries are refused or may run, and writes the decision here. Four
+//! earlier migrations are neither: an older binary must not run on them and
+//! nothing refuses it. They are recorded as `Unfenced`, a kind no new
+//! migration takes.
 
 // Read by the tests below alone.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -37,17 +40,31 @@ pub(super) enum OlderBinaries {
     Fenced(&'static str),
     /// Older binaries may run on a database that has the migration, for the
     /// reason given: one sentence an operator can act on, which names the
-    /// releases that lack the migration and whatever the migration's header
-    /// asks of them. The SQL declares no capability.
+    /// releases that lack the migration. The SQL declares no capability.
+    /// It is a permission: an operator may start such a binary, and the
+    /// next author may take the entry as a precedent, so an entry whose
+    /// older binaries must not run under any condition is not `Safe`.
     Safe(&'static str),
+    /// A known gap, not a permission: under the condition `when`, an older
+    /// binary must not run on a database that has the migration, for the
+    /// reason `why`, and nothing refuses it, because the SQL declares no
+    /// capability. A new migration never takes this kind: one whose older
+    /// binaries must not run declares a capability and is `Fenced`. The
+    /// entries of this kind are pinned in
+    /// `the_unfenced_migrations_are_the_known_gaps`, so adding one is a
+    /// deliberate edit of that list.
+    Unfenced {
+        when: &'static str,
+        why: &'static str,
+    },
 }
 
-use OlderBinaries::{Fenced, Safe};
+use OlderBinaries::{Fenced, Safe, Unfenced};
 
 /// The declaration of every migration after 006 in `NATIVE_MIGRATIONS`, in
 /// its order. A new migration is added here with its file: decide whether a
 /// binary without it may serve on the migrated database, and write `Fenced`
-/// or `Safe` accordingly. 7 to 24 are in every native release, from
+/// or `Safe` accordingly, never `Unfenced`. 7 to 24 are in every native release, from
 /// 3.0.0-rc.1 on, so no released binary is older than they are; 25 arrived
 /// in 3.0.0-rc.2, 26 in 3.0.0-rc.5, 27, 28 and 31 in 3.1.0-rc.1 and 32 in
 /// 3.1.1.
@@ -58,11 +75,17 @@ pub(super) const OLDER_BINARIES: &[(i32, OlderBinaries)] = &[
     ),
     (
         8,
-        Safe("Every native release has it, so no released binary is older; its header has every older frontend stopped before the cutover, and nothing refuses one that is not."),
+        Unfenced {
+            when: "A native binary without 008 exists: no release is one, since every native release has it.",
+            why: "Its header has every older frontend stopped before the cutover, without saying what one would do, and nothing refuses one that is not.",
+        },
     ),
     (
         9,
-        Safe("Every native release has it, so no released binary is older; a build before it must stay stopped, because its unchecked nextval cannot coexist with the session sequence's CYCLE, and nothing refuses it."),
+        Unfenced {
+            when: "A native binary without 009 exists: no release is one, since every native release has it.",
+            why: "A build before it must stay stopped, because its unchecked nextval cannot coexist with the session sequence's CYCLE, and nothing refuses it.",
+        },
     ),
     (
         10,
@@ -113,11 +136,17 @@ pub(super) const OLDER_BINARIES: &[(i32, OlderBinaries)] = &[
     ),
     (
         27,
-        Safe("Every 3.0 release lacks it: such a binary never names its columns and tables, and their defaults leave its statements' results unchanged until the database is personalised as a dual-writer node; nothing refuses a 3.0 binary on a personalised database until a release declares the personalised capability."),
+        Unfenced {
+            when: "The database was personalised as a dual-writer node, whether or not it has run as a dual writer; on one never personalised a 3.0 binary may run, because it never names 027's columns and tables and their defaults leave its statements' results unchanged.",
+            why: "Never start a 3.0 binary on a personalised database: it knows neither the carry-owner journal nor the node identity and so does not refuse the database, its share-archive would archive the peer's rows without their origin_node, and a restore by it would label every restored row with this database's own node; the gap closes with a release that declares the personalised capability.",
+        },
     ),
     (
         28,
-        Safe("Every 3.0 release lacks it: such a binary never names the two cut columns, which are NULL on every row it writes, and no cut means what it meant in 3.0."),
+        Unfenced {
+            when: "The database holds a dual-writer window, which only a personalised database does; without one a 3.0 binary may run, because the two cut columns are NULL on every row, and no cut means what it meant in 3.0.",
+            why: "A 3.0 binary ignores a window's cut and is not refused, as for 027: its audit read takes the window's whole share range and refuses the window on its count or digest check where the cut left a row of the range out, and it refuses a prepared payload and a candidate document that carry a cut, whose bytes it cannot reproduce; what it does with a window it builds itself beside a peer's rows was not traced.",
+        },
     ),
     (
         31,
@@ -155,69 +184,137 @@ mod tests {
         unread: Vec<String>,
     }
 
+    /// How a dollar-quoted body is read: as code, which a `DO` block's is,
+    /// so its comments are comments; or as the string it also is, so that
+    /// nothing inside it is a comment.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DollarBodies {
+        Code,
+        Text,
+    }
+
+    fn in_identifier(c: char) -> bool {
+        c.is_alphanumeric() || c == '_' || c == '$'
+    }
+
+    /// The index after the single-quoted string that opens at `open`. A
+    /// doubled quote stays inside it, and so does a backslash-escaped one
+    /// in an escape string, `E'...'`.
+    fn string_end(chars: &[char], open: usize) -> Result<usize, String> {
+        let escapes = open > 0
+            && matches!(chars[open - 1], 'e' | 'E')
+            && !(open > 1 && in_identifier(chars[open - 2]));
+        let mut at = open + 1;
+        while let Some(c) = chars.get(at) {
+            match c {
+                '\\' if escapes => at += 2,
+                '\'' if chars.get(at + 1) == Some(&'\'') => at += 2,
+                '\'' => return Ok(at + 1),
+                _ => at += 1,
+            }
+        }
+        Err("a single-quoted string never ends".to_owned())
+    }
+
+    /// The index after the dollar-quoted string that opens at `open` with
+    /// `$$` or `$tag$`, or `None` where no such quote opens there.
+    fn dollar_string_end(chars: &[char], open: usize) -> Result<Option<usize>, String> {
+        if open > 0 && in_identifier(chars[open - 1]) {
+            return Ok(None);
+        }
+        let named = chars[open + 1..]
+            .iter()
+            .take_while(|c| c.is_alphanumeric() || **c == '_')
+            .count();
+        let tagged = chars.get(open + 1 + named) == Some(&'$')
+            && !chars.get(open + 1).is_some_and(char::is_ascii_digit);
+        if !tagged {
+            return Ok(None);
+        }
+        let tag = &chars[open..open + named + 2];
+        let body = open + tag.len();
+        chars[body..]
+            .windows(tag.len())
+            .position(|window| window == tag)
+            .map(|closes| Some(body + closes + tag.len()))
+            .ok_or_else(|| "a dollar-quoted string never ends".to_owned())
+    }
+
     /// `sql` without its comments, in lower case and without white space, so
     /// that a statement reads the same however it is laid out. Comments are
     /// `--` to the end of the line and nested `/* */`, outside a
-    /// single-quoted string; a dollar-quoted body is read as code, which a
-    /// `DO` block's is.
-    fn without_comments_or_space(sql: &str) -> Result<String, String> {
+    /// single-quoted string and, with `DollarBodies::Text`, outside a
+    /// dollar-quoted one.
+    fn without_comments_or_space(sql: &str, bodies: DollarBodies) -> Result<String, String> {
+        let chars: Vec<char> = sql.chars().collect();
         let mut text = String::with_capacity(sql.len());
-        let mut chars = sql.chars().peekable();
-        let mut quoted = false;
-        while let Some(c) = chars.next() {
-            if quoted {
-                quoted = c != '\'';
-            } else if c == '\'' {
-                quoted = true;
-            } else if c == '-' && chars.peek() == Some(&'-') {
-                for c in chars.by_ref() {
-                    if c == '\n' {
-                        break;
-                    }
-                }
-                continue;
-            } else if c == '/' && chars.peek() == Some(&'*') {
-                chars.next();
-                let mut depth = 1;
-                while depth > 0 {
-                    match (chars.next(), chars.peek().copied()) {
-                        (Some('*'), Some('/')) => depth -= 1,
-                        (Some('/'), Some('*')) => depth += 1,
-                        (Some(_), _) => continue,
-                        (None, _) => return Err("a block comment never ends".to_owned()),
-                    }
-                    chars.next();
-                }
-                continue;
-            }
-            if !c.is_whitespace() {
+        let mut keep = |kept: &[char]| {
+            for c in kept.iter().filter(|c| !c.is_whitespace()) {
                 text.extend(c.to_lowercase());
             }
-        }
-        if quoted {
-            return Err("a single-quoted string never ends".to_owned());
+        };
+        let mut at = 0;
+        while at < chars.len() {
+            let next = chars.get(at + 1).copied();
+            let end = match chars[at] {
+                '-' if next == Some('-') => {
+                    let line = chars[at..].iter().position(|c| *c == '\n');
+                    at = line.map_or(chars.len(), |line| at + line);
+                    continue;
+                }
+                '/' if next == Some('*') => {
+                    let mut depth = 1;
+                    at += 2;
+                    while depth > 0 {
+                        match (chars.get(at), chars.get(at + 1)) {
+                            (Some('*'), Some('/')) => (depth, at) = (depth - 1, at + 2),
+                            (Some('/'), Some('*')) => (depth, at) = (depth + 1, at + 2),
+                            (Some(_), _) => at += 1,
+                            (None, _) => return Err("a block comment never ends".to_owned()),
+                        }
+                    }
+                    continue;
+                }
+                '\'' => string_end(&chars, at)?,
+                '$' if bodies == DollarBodies::Text => {
+                    dollar_string_end(&chars, at)?.unwrap_or(at + 1)
+                }
+                _ => at + 1,
+            };
+            keep(&chars[at..end]);
+            at = end;
         }
         Ok(text)
     }
 
     /// The declaration that follows the capability table's name in an
-    /// `INSERT`: `(capability,capability_value)values('<name>',<value>)`,
-    /// one row and no more, or a second row's capability would go unread.
+    /// `INSERT`: `(capability,capability_value)values('<name>',<value>)`
+    /// and then the end of the statement or an `ON CONFLICT` clause. One
+    /// row and no more: a second row, as another `VALUES` tuple or through
+    /// `UNION ALL SELECT`, would declare a capability this does not read.
     fn declaration(after: &str) -> Option<(String, i32)> {
         let (name, rest) = after
             .strip_prefix("(capability,capability_value)values('")?
             .split_once("',")?;
         let (value, rest) = rest.split_once(')')?;
-        let named = !rest.starts_with(',')
-            && !name.is_empty()
+        let (tail, _) = rest.split_once(';')?;
+        let one_row = tail.is_empty() || tail.starts_with("onconflict") && !tail.contains("select");
+        let named = !name.is_empty()
             && name
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-        Some((name.to_owned(), value.parse().ok().filter(|_| named)?))
+        Some((
+            name.to_owned(),
+            value.parse().ok().filter(|_| one_row && named)?,
+        ))
     }
 
-    fn scan(sql: &str) -> Result<Scan, String> {
-        let text = without_comments_or_space(sql)?;
+    /// One reading of `sql`: its declarations, and every other statement
+    /// that names the capability table.
+    fn scan_as(sql: &str, bodies: DollarBodies) -> Result<Scan, String> {
+        // String literals joined by `||` are read joined, so a table name
+        // concatenated for `EXECUTE` is a name here.
+        let text = without_comments_or_space(sql, bodies)?.replace("'||'", "");
         let mut found = Scan::default();
         for (at, name) in text.match_indices(CAPABILITY_TABLE) {
             let after = &text[at + name.len()..];
@@ -233,12 +330,41 @@ mod tests {
         Ok(found)
     }
 
+    /// What `sql` does with the capability table. A plain `INSERT` of one
+    /// row is a declaration, wherever it is laid out, also inside a `DO`
+    /// block; every other statement that names the table is reported as
+    /// unread, never skipped: `UPDATE`, `DELETE`, a second row, an `INSERT`
+    /// from `SELECT` or `UNION ALL SELECT`, a bound parameter, and dynamic
+    /// SQL whose text names the table whole or as string literals joined
+    /// by `||`. The file is read twice, with each dollar-quoted body as
+    /// code and as a string, and the two readings must agree, so a `--` or
+    /// `/*` inside a dollar-quoted string cannot hide the statements after
+    /// it.
+    ///
+    /// What it does not read: dynamic SQL that assembles the table's name
+    /// in any other way (`format()`, `quote_ident()`, `chr()`, a variable,
+    /// a value read from a table), a backslash-escaped quote in an
+    /// ordinary string under `standard_conforming_strings = off`, and
+    /// anything outside the migration files, which is what
+    /// `DECLARED_ELSEWHERE` is for. Each takes deliberate obfuscation; a
+    /// review of the migration is what catches it.
+    fn scan(sql: &str) -> Result<Scan, String> {
+        let code = scan_as(sql, DollarBodies::Code)?;
+        let text = scan_as(sql, DollarBodies::Text)?;
+        if code != text {
+            return Err(format!(
+                "a dollar-quoted body reads as {code:?} when it is code and as {text:?} when it is a string: a comment marker inside it hides or shows a statement that names {CAPABILITY_TABLE}"
+            ));
+        }
+        Ok(code)
+    }
+
     fn fenced() -> Vec<(i32, &'static str)> {
         OLDER_BINARIES
             .iter()
             .filter_map(|(version, declaration)| match declaration {
                 Fenced(capability) => Some((*version, *capability)),
-                Safe(_) => None,
+                Safe(_) | Unfenced { .. } => None,
             })
             .collect()
     }
@@ -258,13 +384,39 @@ mod tests {
             "OLDER_BINARIES holds one declaration for each migration after 006 in NATIVE_MIGRATIONS, in its order: decide whether a binary without the new migration may run on a database that has it, and add Fenced(<capability>) or Safe(<reason>)"
         );
         for (version, declaration) in OLDER_BINARIES {
-            if let Safe(reason) = declaration {
+            let sentences: &[&str] = match declaration {
+                Fenced(_) => &[],
+                Safe(reason) => &[reason],
+                Unfenced { when, why } => &[when, why],
+            };
+            for sentence in sentences {
                 assert!(
-                    reason.split_whitespace().count() >= 8 && reason.ends_with('.'),
-                    "migration {version}: a Safe reason is a sentence an operator can act on, found {reason:?}"
+                    sentence.split_whitespace().count() >= 8 && sentence.ends_with('.'),
+                    "migration {version}: each reason and condition is a sentence an operator can act on, found {sentence:?}"
                 );
             }
         }
+    }
+
+    /// `Unfenced` records a gap that exists; it is not a third choice for a
+    /// new migration, whose older binaries either may run (`Safe`) or are
+    /// refused through a capability (`Fenced`). The gaps are these four,
+    /// and a migration that joins them fails here until this list is
+    /// edited on purpose: 008 and 009, which no released binary lacks, and
+    /// 027 and 028 on a personalised database, which a release that
+    /// declares the personalised capability closes.
+    #[test]
+    fn the_unfenced_migrations_are_the_known_gaps() {
+        const KNOWN_GAPS: [i32; 4] = [8, 9, 27, 28];
+        let unfenced: Vec<i32> = OLDER_BINARIES
+            .iter()
+            .filter(|(_, declaration)| matches!(declaration, Unfenced { .. }))
+            .map(|(version, _)| *version)
+            .collect();
+        assert_eq!(
+            unfenced, KNOWN_GAPS,
+            "Unfenced is not for a new migration: if a binary without it must not run on the migrated database, declare a capability in its SQL and enter Fenced(<capability>)"
+        );
     }
 
     /// Nothing else ties `migrations/` to `NATIVE_MIGRATIONS`: a file that
@@ -333,7 +485,7 @@ mod tests {
 
     /// Each declaration is what the migration's SQL does: a `Fenced`
     /// migration inserts its capability and no other, at a value this binary
-    /// understands, and a `Safe` one inserts none. A migration that names
+    /// understands, and a `Safe` or `Unfenced` one inserts none. A migration that names
     /// the capability table in any other statement fails too, so a
     /// declaration the scan cannot read is never taken for none.
     #[test]
@@ -367,9 +519,9 @@ mod tests {
                         "migration {version} declares {name} = {value}, which this binary does not understand"
                     );
                 }
-                Safe(_) => assert!(
+                Safe(_) | Unfenced { .. } => assert!(
                     found.declared.is_empty(),
-                    "migration {version} is declared Safe and its SQL declares {:?}: older binaries are refused through it, so the declaration is Fenced",
+                    "migration {version} is declared {declaration:?} and its SQL declares {:?}: older binaries are refused through it, so the declaration is Fenced",
                     found.declared
                 ),
             }
@@ -446,6 +598,9 @@ mod tests {
             "INSERT INTO qbit_prism_schema_capabilities SELECT 'selected', 1;",
             "INSERT INTO qbit_prism_schema_capabilities (capability, capability_value) VALUES ($1, 1);",
             "INSERT INTO qbit_prism_schema_capabilities (capability, capability_value)\n VALUES ('first_row', 1),\n ('second_row', 1);",
+            "INSERT INTO qbit_prism_schema_capabilities (capability, capability_value)\n VALUES ('first_row', 1) UNION ALL SELECT 'second_row', 1;",
+            "INSERT INTO qbit_prism_schema_capabilities (capability, capability_value) VALUES ('first_row', 1)\n ON CONFLICT (capability) DO UPDATE SET capability_value = (SELECT 2);",
+            "DO $$ BEGIN EXECUTE 'INSERT INTO qbit_prism_schema_' || 'capabilities (capability, capability_value) VALUES (''joined'', 1)'; END $$;",
         ] {
             let found = scan(other).unwrap();
             assert!(
@@ -455,6 +610,20 @@ mod tests {
         }
         assert!(scan("SELECT 'unterminated").is_err());
         assert!(scan("/* unterminated").is_err());
+        assert!(scan("SELECT $body$ unterminated $$").is_err());
+        // An escape string's backslash-escaped quote does not end it, so the
+        // statement after it is read.
+        let escaped = "SELECT E'it\\'s'; INSERT INTO qbit_prism_schema_capabilities (capability, capability_value) VALUES ('after_an_escape', 1);";
+        assert_eq!(scan(escaped).unwrap().declared, one("after_an_escape"));
+        // A comment marker inside a dollar-quoted string hides the
+        // statement after it from one reading and not from the other.
+        for hidden in [
+            "SELECT $$ -- $$; INSERT INTO qbit_prism_schema_capabilities (capability, capability_value) VALUES ('hidden', 1);",
+            "SELECT $q$ /* $q$;\nINSERT INTO qbit_prism_schema_capabilities (capability, capability_value) VALUES ('hidden', 1);\nSELECT $q$ */ $q$;",
+        ] {
+            let error = scan(hidden).unwrap_err();
+            assert!(error.contains("a dollar-quoted body reads as"), "{error}");
+        }
         // All eight declarations of 006 to 023, each of which spans two
         // lines or more.
         let declared: Vec<(i32, String)> = NATIVE_MIGRATIONS

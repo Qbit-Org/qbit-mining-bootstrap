@@ -4,11 +4,22 @@
 //! one this binary starts on and migrates, with a warning that names the
 //! migration. The documented pre-migration under serving frontends, every
 //! binary rollback and a dual-writer pair's migrate-first order rest on it.
+//!
+//! Every test schema of this binary lives in one database, and `migrate`
+//! takes `MIGRATION_LOCK`, an advisory lock whose key is database-wide,
+//! under the ledger sessions' 5 s `lock_timeout`. A fresh schema's migrate
+//! holds it for the whole migration, so a migrate here can wait for other
+//! tests' migrations longer than that and end with SQLSTATE 55P03, having
+//! changed nothing (as `tests/api_database.rs` records, #532). That says
+//! nothing about the migration this binary does not know, so the migrates
+//! here are run again until the lock is theirs (`migrate_once_unblocked`).
+use super::super::database_error;
 use crate::coordinator::miner_tests::SharedLog;
 use crate::ledger::{Ledger, ShareHashBackfill, REQUIRED_SCHEMA_VERSIONS};
 use anyhow::{ensure, Context, Result};
 use qbit_prism_test_gate as gate;
 use sqlx::PgPool;
+use std::time::Duration;
 use tracing::instrument::WithSubscriber;
 
 /// A migration number above every one this binary knows.
@@ -18,6 +29,30 @@ const LATER_MIGRATION: i32 = 999;
 const WARNING: &str =
     "database has schema migrations this server does not know; a later release applied them";
 const NAMED: &str = "unknown_migrations=999";
+
+/// How long a migrate here waits for other tests' migrations in all.
+const UNBLOCKED_WITHIN: Duration = Duration::from_secs(120);
+
+/// `migrate` at `url`, run again while it ends with the lock timeout's
+/// SQLSTATE, 55P03 `lock_not_available`, told by its code and never by its
+/// message. Its first lock is `MIGRATION_LOCK`, so an attempt that gave up
+/// on it changed nothing; each attempt waits the sessions' own
+/// `lock_timeout` in the queue. Any other failure is returned as it was.
+async fn migrate_once_unblocked(url: &str) -> Result<Ledger> {
+    let started = tokio::time::Instant::now();
+    loop {
+        let error = match Ledger::connect_migrate(url, ShareHashBackfill::Finish).await {
+            Ok(ledger) => return Ok(ledger),
+            Err(error) => error,
+        };
+        let lock_timeout = database_error(&error)
+            .and_then(|cause| cause.code())
+            .is_some_and(|code| code == "55P03");
+        if !lock_timeout || started.elapsed() >= UNBLOCKED_WITHIN {
+            return Err(error);
+        }
+    }
+}
 
 /// A native ledger in a schema of its own that a later release migrated.
 struct LaterReleaseDatabase {
@@ -47,7 +82,7 @@ impl LaterReleaseDatabase {
             url: url.into(),
         };
         let prepared = async {
-            let ledger = Ledger::connect_migrate(&db.url, ShareHashBackfill::Finish).await?;
+            let ledger = migrate_once_unblocked(&db.url).await?;
             ledger.pool.close().await;
             sqlx::query(&format!(
                 "INSERT INTO {}.qbit_prism_schema_migrations(version) VALUES($1)",
@@ -148,7 +183,7 @@ async fn migrate_accepts_a_migration_it_does_not_know() -> Result<()> {
     };
     let result = async {
         let log = SharedLog::default();
-        let migrated = Ledger::connect_migrate(&db.url, ShareHashBackfill::Finish)
+        let migrated = migrate_once_unblocked(&db.url)
             .with_subscriber(log.dispatch())
             .await;
         let logs = log.text();
