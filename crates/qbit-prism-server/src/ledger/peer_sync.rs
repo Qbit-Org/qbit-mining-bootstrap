@@ -49,6 +49,23 @@ pub const HIGHEST_SHARE: &str =
     "SELECT share_seq FROM qbit_share_ledger WHERE origin_node BETWEEN $1 AND $1 \
      ORDER BY origin_node DESC,share_seq DESC LIMIT 1";
 
+/// SQL for whether `seq`, a `share_seq`, lies in a range this database has
+/// archived and detached: a partition its catalog records as detached or
+/// dropped covers it, and none that is attached does. Share-archive detaches
+/// one partition at a time, each on its own conditions, so such a range can
+/// lie above attached ones. The peer may keep its copy of the rows there far
+/// longer; this database keeps nothing to compare them with, or to put them
+/// back into, and its archive holds them.
+fn archived_here(seq: &str) -> String {
+    let covers = |state: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM qbit_prism_share_partitions p WHERE p.state{state}'attached' \
+             AND (p.lower_seq IS NULL OR {seq}>=p.lower_seq) AND {seq}<p.upper_seq)"
+        )
+    };
+    format!("({} AND NOT {})", covers("<>"), covers("="))
+}
+
 /// How [`Ledger::holds_shares_alike`]'s statement starts: the comparison
 /// every own-log recovery makes of the peer's rows with the ones held here.
 pub const HOLDS_SHARES_ALIKE_START: &str =
@@ -793,6 +810,26 @@ pub mod peer {
             .await?)
     }
 
+    /// The ranges the peer's share ledger has a partition attached for, and
+    /// which of `share_seqs` the peer holds a row of `origin`'s at
+    /// ([`shares_held`]), read as one, in the same kind of transaction as
+    /// [`shares_of_attached`] and with its rule for `connection`: a position
+    /// counts as one the peer holds nothing at only inside a range that was
+    /// attached for the whole of the read that did not find a row there.
+    pub async fn shares_held_attached(
+        connection: &mut PgConnection,
+        origin: NodeIndex,
+        share_seqs: &[i64],
+    ) -> Result<(Vec<(Option<i64>, Option<i64>)>, Vec<i64>)> {
+        for statement in ATTACHED_READ_START {
+            sqlx::query(statement).execute(&mut *connection).await?;
+        }
+        let attached = attached_share_ranges(&mut *connection).await?;
+        let held = shares_held(&mut *connection, origin, share_seqs).await?;
+        sqlx::query("COMMIT").execute(&mut *connection).await?;
+        Ok((attached, held))
+    }
+
     /// [`shares_beyond`]'s statement: `$1` origin, `$2` after, `$3` cap, in
     /// the shape of [`shares_of_sql`].
     pub const SHARES_BEYOND: &str =
@@ -1309,7 +1346,8 @@ impl Ledger {
     /// another share is refused whole (D-14), as is a row whose
     /// `share_seq` or `share_id` this node holds with other content, or one
     /// below every attached partition: each is a recorded conflict, and the
-    /// stream moves past it.
+    /// stream moves past it. An own row read back that lies in a range this
+    /// database has archived and detached is left out, and is no conflict.
     pub async fn apply_share_batch(
         &self,
         node: NodeIndex,
@@ -1350,6 +1388,34 @@ impl Ledger {
         };
         let mut refused_through = None;
         if batch.row_count > 0 {
+            // This node's own rows, read back from the peer, that lie in a
+            // range this database has archived and detached are left out:
+            // neither compared nor put back, and no conflict. A pull's rows
+            // are the peer's, and stay as they are.
+            let kept: Option<(Value, Value)> = if own {
+                Some(
+                    sqlx::query_as(&format!(
+                        "WITH kept AS (SELECT r,n FROM jsonb_array_elements($1) WITH ORDINALITY AS e(r,n) \
+                            WHERE NOT {archived}) \
+                         SELECT COALESCE((SELECT jsonb_agg(r ORDER BY n) FROM kept),'[]'::jsonb),\
+                            COALESCE((SELECT jsonb_agg(h) FROM jsonb_array_elements(\
+                                CASE WHEN jsonb_typeof($2)='array' THEN $2 ELSE '[]'::jsonb END) h \
+                                WHERE h->>'share_id' IN (SELECT r->>'share_id' FROM kept)),'[]'::jsonb)",
+                        archived = archived_here("(r->>'share_seq')::bigint")
+                    ))
+                    .bind(&batch.rows)
+                    .bind(&batch.hashes)
+                    .fetch_one(&mut *tx)
+                    .await?,
+                )
+            } else {
+                None
+            };
+            let (rows, hashes) = kept
+                .as_ref()
+                .map_or((&batch.rows, &batch.hashes), |(rows, hashes)| {
+                    (rows, hashes)
+                });
             // Header mappings this node holds for another share, a share this
             // node credits, or holds or retains as rejected, at another
             // share_seq (the ledger is unique on share_id per partition only,
@@ -1377,8 +1443,8 @@ impl Ledger {
                  FROM incoming i WHERE i.share_seq>$3\
                  ) refusal(share_id,detail) GROUP BY share_id",
             )
-            .bind(&batch.rows)
-            .bind(&batch.hashes)
+            .bind(rows)
+            .bind(hashes)
             .bind(ceiling)
             .fetch_all(&mut *tx)
             .await?;
@@ -1403,7 +1469,7 @@ impl Ledger {
                  jsonb_populate_recordset(NULL::qbit_share_ledger,$1) WHERE share_id<>ALL($2) \
                  ORDER BY share_seq ON CONFLICT DO NOTHING RETURNING share_id"
             ))
-            .bind(&batch.rows)
+            .bind(rows)
             .bind(&refused_ids)
             .fetch_all(&mut *tx)
             .await?;
@@ -1416,7 +1482,7 @@ impl Ledger {
                  jsonb_populate_recordset(NULL::qbit_prism_share_hashes,$1) WHERE share_id=ANY($2) \
                  ON CONFLICT DO NOTHING"
             ))
-            .bind(&batch.hashes)
+            .bind(hashes)
             .bind(&inserted)
             .execute(&mut *tx)
             .await?
@@ -1430,7 +1496,7 @@ impl Ledger {
                  WHERE m.share_id=ANY($2) AND NOT EXISTS (SELECT 1 FROM qbit_prism_share_hashes h \
                  WHERE h.header_hash=m.header_hash AND h.share_id=m.share_id)",
             )
-            .bind(&batch.hashes)
+            .bind(hashes)
             .bind(&inserted)
             .fetch_one(&mut *tx)
             .await?;
@@ -1447,7 +1513,7 @@ impl Ledger {
                 local = prefixed(&plain, "l."),
                 theirs = prefixed(&plain, "i."),
             ))
-            .bind(&batch.rows)
+            .bind(rows)
             .bind(&refused_ids)
             .bind(&inserted)
             .fetch_all(&mut *tx)
@@ -1466,8 +1532,7 @@ impl Ledger {
                 applied.conflict("qbit_share_ledger");
             }
             let refused: BTreeSet<&str> = refused_ids.iter().map(String::as_str).collect();
-            refused_through = batch
-                .rows
+            refused_through = rows
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default()
@@ -2050,16 +2115,23 @@ impl Ledger {
     /// Whether this database holds every row of `batch` under its
     /// `share_seq` with every carried column as the peer holds it: the
     /// comparison [`Ledger::apply_share_batch`] makes of a row held already,
-    /// without writing anything.
-    pub async fn holds_shares_alike(&self, batch: &ShareBatch) -> Result<bool> {
+    /// without writing anything. With `kept_here`, a row in a range this
+    /// database has archived and detached is passed over, as the apply
+    /// leaves it out; without, it counts as one this database lacks.
+    pub async fn holds_shares_alike(&self, batch: &ShareBatch, kept_here: bool) -> Result<bool> {
         let mut connection = self.acquire().await?;
         let columns = self
             .carried_columns_in(&mut connection, "qbit_share_ledger")
             .await?
             .replace('"', "");
+        let compared = if kept_here {
+            format!("NOT {} AND ", archived_here("i.share_seq"))
+        } else {
+            String::new()
+        };
         Ok(sqlx::query_scalar(&format!(
             "{HOLDS_SHARES_ALIKE_START} \
-             WHERE NOT EXISTS (SELECT 1 FROM qbit_share_ledger l WHERE l.share_seq=i.share_seq \
+             WHERE {compared}NOT EXISTS (SELECT 1 FROM qbit_share_ledger l WHERE l.share_seq=i.share_seq \
              AND ROW({local}) IS NOT DISTINCT FROM ROW({theirs})))",
             local = prefixed(&columns, "l."),
             theirs = prefixed(&columns, "i."),
