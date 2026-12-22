@@ -405,13 +405,15 @@ class ProcessTests(PromtoolStandIn):
     def test_a_failed_process_is_reported_when_promtool_cannot_then_be_started(self) -> None:
         suites = self.write_suites()
         failing = suites[0][2][0]["name"]
-        real_popen, calls, lock, refused = subprocess.Popen, [], threading.Lock(), threading.Event()
+        real_popen, calls, lock = subprocess.Popen, [], threading.Lock()
+        exited, refused = threading.Event(), threading.Event()
 
         class Lingering(real_popen):
             """The failed process's result reaches the runner only after promtool could not be started."""
 
             def communicate(self, *arguments, **keywords):
                 result = super().communicate(*arguments, **keywords)
+                exited.set()
                 refused.wait(60)
                 time.sleep(0.2)
                 return result
@@ -422,11 +424,9 @@ class ProcessTests(PromtoolStandIn):
                 first = len(calls) == 1
             if first:
                 return Lingering(*arguments, **keywords)
-            # The first process has failed by the time the second cannot start.
-            deadline = time.monotonic() + 20
-            while not self.invocations("test", "rules"):
-                self.assertLess(time.monotonic(), deadline, "the first process never started")
-                time.sleep(0.01)
+            # The first process has failed, and exited, by the time the second
+            # cannot start: one still running then is stopped, not reported.
+            self.assertTrue(exited.wait(60), "the first process never exited")
             refused.set()
             raise OSError("cannot start another process")
 
