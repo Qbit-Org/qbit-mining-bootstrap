@@ -22,7 +22,16 @@ async fn with_anchor_ledger(
     let Some(raw) = gate::database_url(site)? else {
         return Ok(());
     };
-    let fixture = database::FixtureDatabase::open(&raw, "anchor_decode_").await?;
+    on_anchor_ledger(&raw, body).await
+}
+
+/// [`with_anchor_ledger`] on the server at `raw`, for a test that has
+/// already asked its gate.
+async fn on_anchor_ledger(
+    raw: &str,
+    body: impl for<'a> FnOnce(&'a Ledger) -> LocalBoxFuture<'a, Result<()>>,
+) -> Result<()> {
+    let fixture = database::FixtureDatabase::open(raw, "anchor_decode_").await?;
     let ledger = match Ledger::connect(&fixture.url, "anchor-decode".into(), 4, true).await {
         Ok(ledger) => ledger,
         Err(error) => return Err(fixture.abandon(error).await),
@@ -107,26 +116,36 @@ impl HeldCommit {
         Ok(Self(gate))
     }
 
-    /// Returns once a backend waits for the gate inside a COMMIT while it
-    /// holds `ORDER_LOCK`: the anchor, with its balance rows already read.
+    /// Whether a backend of `pool`'s own database waits for the gate inside
+    /// a COMMIT while it holds `ORDER_LOCK`: the anchor, with its balance
+    /// rows already read. `pg_locks` and `pg_stat_activity` list the whole
+    /// server, and the tests of this file run at the same time in a database
+    /// each, so the lock rows and the session are those of this database
+    /// only: another test's anchor, held in its own COMMIT, is not this one.
+    /// The gate needs no such care. An advisory lock belongs to the database
+    /// it is taken in, so one key is a separate lock in each.
+    async fn committing(pool: &PgPool) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_locks gate JOIN pg_locks held USING (pid) JOIN pg_stat_activity activity USING (pid) \
+             WHERE gate.database=(SELECT oid FROM pg_database WHERE datname=current_database()) \
+             AND held.database=gate.database AND activity.datid=gate.database \
+             AND gate.locktype='advisory' AND NOT gate.granted AND (gate.classid::bigint<<32)|gate.objid::bigint=$1 \
+             AND held.locktype='advisory' AND held.granted AND (held.classid::bigint<<32)|held.objid::bigint=$2 \
+             AND upper(btrim(activity.query))='COMMIT')",
+        )
+        .bind(COMMIT_GATE)
+        .bind(ORDER_LOCK)
+        .fetch_one(pool)
+        .await?)
+    }
+
+    /// Returns once [`Self::committing`] holds in `pool`'s database.
     async fn entered(&self, pool: &PgPool) -> Result<()> {
         timeout(Duration::from_secs(5), async {
-            loop {
-                let committing: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM pg_locks gate JOIN pg_locks held USING (pid) JOIN pg_stat_activity activity USING (pid) \
-                     WHERE gate.locktype='advisory' AND NOT gate.granted AND (gate.classid::bigint<<32)|gate.objid::bigint=$1 \
-                     AND held.locktype='advisory' AND held.granted AND (held.classid::bigint<<32)|held.objid::bigint=$2 \
-                     AND upper(btrim(activity.query))='COMMIT')",
-                )
-                .bind(COMMIT_GATE)
-                .bind(ORDER_LOCK)
-                .fetch_one(pool)
-                .await?;
-                if committing {
-                    return Ok::<_, anyhow::Error>(());
-                }
+            while !Self::committing(pool).await? {
                 sleep(Duration::from_millis(10)).await;
             }
+            Ok::<_, anyhow::Error>(())
         })
         .await
         .context("the anchor never waited inside its COMMIT")?
@@ -175,7 +194,7 @@ fn owing(debt_sats: i128) -> CarryForwardBalance {
     }
 }
 
-async fn seed_owing(pool: &PgPool, debt_sats: i64) -> Result<()> {
+async fn seed_owing(pool: &PgPool, debt_sats: &str) -> Result<()> {
     sqlx::query("INSERT INTO qbit_payout_carry_forward_current(miner_id,payout_order_key,p2mr_program,balance_sats,active_row_count) VALUES('owing','owing',decode(repeat('33',32),'hex'),-$1::numeric,1)")
         .bind(debt_sats)
         .execute(pool)
@@ -276,6 +295,62 @@ async fn the_anchor_releases_order_lock_before_decoding_prior_balances() -> Resu
 }
 
 #[tokio::test]
+async fn a_commit_held_in_another_database_is_not_this_databases_anchor() -> Result<()> {
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    // A second database on the same server, in which no anchor ever runs.
+    let other = database::FixtureDatabase::open(&raw, "anchor_decode_").await?;
+    let elsewhere = match PgPool::connect(&other.url).await {
+        Ok(pool) => pool,
+        Err(error) => return Err(other.abandon(error.into()).await),
+    };
+    let bystander = elsewhere.clone();
+    let result = on_anchor_ledger(&raw, move |ledger| {
+        Box::pin(async move {
+            let current = "SELECT current_database()";
+            let here: String = sqlx::query_scalar(current).fetch_one(&ledger.pool).await?;
+            let there: String = sqlx::query_scalar(current).fetch_one(&bystander).await?;
+            ensure!(here != there, "both pools are on database {here}");
+            seed_prior(&ledger.pool, "12345").await?;
+            let commit = HeldCommit::install(&ledger.pool).await?;
+            let source = ledger.clone();
+            let snapshot =
+                AbortOnDropHandle::new(tokio::spawn(async move { source.snapshot(100).await }));
+            commit.entered(&ledger.pool).await?;
+            // The anchor is inside its COMMIT here, and stays there until
+            // the gate is released. The other database's poll must not take
+            // it for an anchor of its own: it would return before its own
+            // anchor had read anything.
+            ensure!(HeldCommit::committing(&ledger.pool).await?);
+            ensure!(
+                !HeldCommit::committing(&bystander).await?,
+                "a poll on database {there} saw the anchor held in the COMMIT of database {here}"
+            );
+            // The gate's key is another lock there: free, while this
+            // database's gate holds it.
+            let mut probe = bystander.begin().await?;
+            let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+                .bind(COMMIT_GATE)
+                .fetch_one(&mut *probe)
+                .await?;
+            probe.rollback().await?;
+            ensure!(
+                free,
+                "the gate held on database {here} is held on database {there} too"
+            );
+            commit.release().await?;
+            let snapshot = timeout(BOUND, snapshot).await???;
+            ensure!(snapshot.prior_balances == vec![prior(12345)]);
+            Ok(())
+        })
+    })
+    .await;
+    elsewhere.close().await;
+    other.close(result).await
+}
+
+#[tokio::test]
 async fn the_decoded_balances_are_those_read_under_the_anchor() -> Result<()> {
     with_anchor_ledger(gate::site!(), |ledger| {
         Box::pin(async move {
@@ -340,7 +415,7 @@ async fn the_debt_gauge_is_set_before_the_anchor_releases_its_locks() -> Result<
     with_anchor_ledger(gate::site!(), |ledger| {
         Box::pin(async move {
             seed_prior(&ledger.pool, "12345").await?;
-            seed_owing(&ledger.pool, 700).await?;
+            seed_owing(&ledger.pool, "700").await?;
             let (source, metrics) = with_metrics(ledger);
             ensure!(debt_gauge(&metrics)? == -1.);
             let commit = HeldCommit::install(&ledger.pool).await?;
@@ -385,7 +460,7 @@ async fn a_failed_decode_leaves_the_debt_gauge_at_its_anchors_debt() -> Result<(
         Box::pin(async move {
             // One account owes; the other's balance is read and is more than
             // an i128 holds, so the decode after the COMMIT fails.
-            seed_owing(&ledger.pool, 700).await?;
+            seed_owing(&ledger.pool, "700").await?;
             seed_prior(&ledger.pool, "10000000000000000000000000000000000000000").await?;
             let (source, metrics) = with_metrics(ledger);
             ensure!(source.snapshot(100).await.is_err());
@@ -395,6 +470,48 @@ async fn a_failed_decode_leaves_the_debt_gauge_at_its_anchors_debt() -> Result<(
             ensure!(
                 failed == 700.,
                 "the debt gauge read {failed} after a failed decode"
+            );
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_debt_that_does_not_parse_fails_the_snapshot_before_the_anchor_commits() -> Result<()> {
+    with_anchor_ledger(gate::site!(), |ledger| {
+        Box::pin(async move {
+            // More debt than an i128 holds. The debt is summed under the
+            // anchor's locks, so this balance fails there and not in the
+            // decode that follows the COMMIT.
+            seed_owing(&ledger.pool, "10000000000000000000000000000000000000000").await?;
+            let (source, metrics) = with_metrics(ledger);
+            let clock = "SELECT ledger_clock_ms FROM qbit_prism_cluster WHERE singleton";
+            let before: i64 = sqlx::query_scalar(clock).fetch_one(&ledger.pool).await?;
+            ensure!(source.snapshot(100).await.is_err());
+            // Nothing of the anchor is committed: its advance of the ledger
+            // clock rolled back, and the gauge was never set.
+            let failed: i64 = sqlx::query_scalar(clock).fetch_one(&ledger.pool).await?;
+            ensure!(
+                failed == before,
+                "the anchor committed although its debt did not parse: ledger clock {before} then {failed}"
+            );
+            let gauge = debt_gauge(&metrics)?;
+            ensure!(
+                gauge == -1.,
+                "the debt gauge read {gauge} after a debt that does not parse"
+            );
+            ensure!(anchor_locks_free(&ledger.pool).await? == [true, true]);
+            // With a debt that parses, the same ledger anchors and reports it.
+            sqlx::query("UPDATE qbit_payout_carry_forward_current SET balance_sats=-700")
+                .execute(&ledger.pool)
+                .await?;
+            let snapshot = source.snapshot(100).await?;
+            let gauge = debt_gauge(&metrics)?;
+            ensure!(
+                snapshot.prior_balances == vec![owing(700)] && gauge == 700.,
+                "{:?} with the debt gauge at {gauge}",
+                snapshot.prior_balances
             );
             Ok(())
         })

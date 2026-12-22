@@ -962,6 +962,8 @@ qbit-prism-server::qbit_prism_server::ledger::migration::table_locks::postgres_t
 qbit-prism-server::qbit_prism_server::ledger::migration::table_locks::postgres_tests::once_it_holds_their_tables_027_and_028_wait_for_no_other_lock
 qbit-prism-server::qbit_prism_server::ledger::migration::table_locks::postgres_tests::the_migrate_cancels_an_autovacuum_pass_holding_a_share_ledger_partition
 qbit-prism-server::qbit_prism_server::ledger::migration::table_locks::postgres_tests::while_it_waits_for_their_tables_the_migrate_holds_nothing_else_a_frontend_needs
+qbit-prism-server::qbit_prism_server::ledger::window::anchor_decode_tests::a_commit_held_in_another_database_is_not_this_databases_anchor
+qbit-prism-server::qbit_prism_server::ledger::window::anchor_decode_tests::a_debt_that_does_not_parse_fails_the_snapshot_before_the_anchor_commits
 qbit-prism-server::qbit_prism_server::ledger::window::anchor_decode_tests::a_failed_decode_fails_the_snapshot_and_leaves_only_the_ledger_clock_advanced
 qbit-prism-server::qbit_prism_server::ledger::window::anchor_decode_tests::a_failed_decode_leaves_the_debt_gauge_at_its_anchors_debt
 qbit-prism-server::qbit_prism_server::ledger::window::anchor_decode_tests::the_anchor_releases_order_lock_before_decoding_prior_balances
