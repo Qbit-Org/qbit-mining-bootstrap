@@ -128,23 +128,31 @@ current:
   stream is behind or its rows fail to apply, whatever the stream's last
   `lag_rows` was. Landed blocks and prepared jobs (`stream="blocks"`,
   `"prepared"`) are read only up to a mark taken at the peer's sync barrier,
-  so they have one more case: a pass that finds the barrier held by a peer
-  writer and has no earlier mark on its connection, which is the first pass
-  after a start, a reconnect or a change of path, reads neither stream.
-  Their lag then keeps growing from when they were last caught up and is not
-  reset, beside `peer_reachable` 1 and a shares lag that may be 0, until a
-  pass takes the barrier. A pass that finds the barrier held and has an
-  earlier mark reads both streams up to that mark. A pass that takes the
-  barrier on a peer that has written no row of either stream yet has nothing
-  to pull, and reads 0.
+  and only a pass that takes the barrier itself has read all the peer holds
+  of them, so only such a pass reports them at 0. A pass that finds the
+  barrier held by a peer writer reads them up to the mark of an earlier
+  pass, pulls what lies at or below it, and reports the time since the last
+  pass that took the barrier and found nothing left: the peer may have
+  committed rows above that mark since. With no mark it reads neither. A
+  mark is kept for one connection to the peer only, so there is none on the
+  first pass after a start, after a change of path, and after any new
+  connection, one the sync's pool opens by itself included. In all these
+  cases the two streams' lag keeps growing and is not reset, beside
+  `peer_reachable` 1 and a shares lag that may be 0, until a pass takes the
+  barrier. Under steady writes on the peer they therefore read small values
+  above 0 on some passes; a value that keeps growing means the barrier was
+  held at every pass since, as by a transaction left open on the peer. A
+  pass that takes the barrier on a peer that has written no row of either
+  stream yet has nothing to pull, and reads 0.
 - `qbit_prism_peer_sync_lag_rows{stream}` (and `lag_rows`) is what the last
   pass that read the stream saw on the peer and this node did not hold yet.
   While `qbit_prism_peer_sync_peer_reachable` is 0, while
   `qbit_prism_peer_sync_refused` is 1 for a reason, and for landed blocks and
-  prepared jobs on a pass that could not read them behind a held sync
-  barrier, it is that last reading, not the peer's rows now: a stream that
-  was caught up when the peer went away shows 0 rows for the whole outage,
-  and its `lag_seconds` beside it shows how old that reading is.
+  prepared jobs on a pass that met the sync barrier held, it is that last
+  reading, or a count of the rows at or below an earlier mark, not the
+  peer's rows now: a stream that was caught up when the peer went away shows
+  0 rows for the whole outage, and its `lag_seconds` beside it shows how old
+  that reading is.
 - `qbit_prism_peer_sync_peer_reachable` is 1 when the latest pass reached
   the peer and read it without an error. It is 0 when neither path answered,
   when the pass failed on the peer, and when the pass stopped at this
@@ -350,9 +358,12 @@ non-owner serving miners" reads `qbit_prism_dual_writer_carry_owner == 0` with
   away reports a lag that grows through the outage, beside `lag_rows` 0 and
   `peer_reachable` 0, and 0 again once the peer answers; a stream read caught
   up reports exactly 0, pass after pass; the lag grows through a refusal too;
-  after an outage, with a peer writer holding the sync barrier, the lag of
-  landed blocks and prepared jobs keeps growing unreset while shares read 0,
-  and returns to 0 once the barrier is free and both are pulled.
+  with a peer writer holding the sync barrier, after an outage (no mark) and
+  without one (an earlier pass's mark), the lag of landed blocks and
+  prepared jobs keeps growing unreset while shares read 0, and returns to 0
+  once the barrier is free and both are pulled; a mark is dropped with the
+  connection it was read on, also when the pool replaces that connection by
+  itself.
 - Gated, `tests/dual_writer_peer_in_recovery.rs`: a fallback URL that names a
   hot standby of the peer's server is refused on every pass with no row
   pulled and no cursor moved; the peer's primary is accepted, and so is the
