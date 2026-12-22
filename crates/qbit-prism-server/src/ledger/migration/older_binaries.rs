@@ -11,8 +11,8 @@
 //! it is; and a dual-writer pair migrates both nodes' databases before
 //! either node's binary changes. A binary is refused only through a
 //! capability it does not know (`require_known_capabilities`,
-//! `migrate_schema`). So each migration's author decides which of the two
-//! the migration needs, and writes the decision here.
+//! `migrate_schema`). So each migration's author decides whether older
+//! binaries are refused or may run, and writes the decision here.
 
 // Read by the tests below alone.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -201,13 +201,15 @@ mod tests {
     }
 
     /// The declaration that follows the capability table's name in an
-    /// `INSERT`: `(capability,capability_value)values('<name>',<value>)`.
+    /// `INSERT`: `(capability,capability_value)values('<name>',<value>)`,
+    /// one row and no more, or a second row's capability would go unread.
     fn declaration(after: &str) -> Option<(String, i32)> {
         let (name, rest) = after
             .strip_prefix("(capability,capability_value)values('")?
             .split_once("',")?;
-        let (value, _) = rest.split_once(')')?;
-        let named = !name.is_empty()
+        let (value, rest) = rest.split_once(')')?;
+        let named = !rest.starts_with(',')
+            && !name.is_empty()
             && name
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
@@ -443,6 +445,7 @@ mod tests {
             "DELETE FROM qbit_prism_schema_capabilities WHERE capability = 'removed';",
             "INSERT INTO qbit_prism_schema_capabilities SELECT 'selected', 1;",
             "INSERT INTO qbit_prism_schema_capabilities (capability, capability_value) VALUES ($1, 1);",
+            "INSERT INTO qbit_prism_schema_capabilities (capability, capability_value)\n VALUES ('first_row', 1),\n ('second_row', 1);",
         ] {
             let found = scan(other).unwrap();
             assert!(
