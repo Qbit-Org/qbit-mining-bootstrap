@@ -1497,15 +1497,27 @@ impl Ledger {
         // revision under SETTLEMENT_LOCK, which the gate's fencing bump and a
         // release also take (`carry.rs`).
         let prior_sql = self.job_prior_balance_sql_in(&mut tx).await?;
-        let rows = prior_balance_rows(&mut tx, prior_sql).await?;
+        // Owned with the build admission from here on: a refresh cancelled at
+        // the COMMIT drops these rows on a blocking thread, as a decode does.
+        let rows = completion.own(prior_balance_rows(&mut tx, prior_sql).await?);
+        // The anchor ends here. Nothing below reads the database before the
+        // window read's own transaction: the balances are decoded from the
+        // rows read above, under both locks and after the revision, so they
+        // and the revision are the anchor's whatever commits meanwhile, and
+        // appends do not wait behind ORDER_LOCK for a decode that grows with
+        // the number of accounts. The ledger clock's advance is committed
+        // whether or not the decode, or the window read after it, then
+        // succeeds: an anchor no snapshot uses only raises the floor of later
+        // stamps by the millisecond every anchor adds (migration 032).
+        tx.commit().await?;
+        drop(order);
         #[cfg(test)]
         let decode_hook = self.snapshot_decode_hook.lock().unwrap().clone();
         // #478: every account's debt, summed on the decoding thread, for the
         // carry-forward debt gauge.
         let debt = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         let debt_sum = debt.clone();
-        let prior_balances = completion
-            .own(rows)
+        let prior_balances = rows
             .map_anyhow(move |rows| {
                 #[cfg(test)]
                 if let Some(hook) = decode_hook {
@@ -1523,8 +1535,6 @@ impl Ledger {
                 Ok(balances)
             })
             .await?;
-        tx.commit().await?;
-        drop(order);
         let debt = debt.load(std::sync::atomic::Ordering::Relaxed);
         // Carry-free work reads no balances, so it says nothing about the
         // debt; the gauge is read from canonical balances only.
@@ -1536,8 +1546,9 @@ impl Ledger {
             metrics.record_carry_forward_debt(debt);
         }
         // Ledger rows are immutable and later commits receive a timestamp
-        // strictly greater than this anchor. Release the ordering barrier
-        // before scanning a potentially large payout window.
+        // strictly greater than this anchor. The ordering barrier was
+        // released above, before the decode and before scanning a potentially
+        // large payout window.
         let mut tx = self.begin().await?;
         // The tag names the writer whose history the rows below are read
         // from, so it is read in this transaction, never the anchor's (#619).
@@ -2285,6 +2296,10 @@ impl WindowRead {
 #[cfg(test)]
 #[path = "window/reference_tests.rs"]
 mod reference_tests;
+
+#[cfg(test)]
+#[path = "window/anchor_decode_tests.rs"]
+mod anchor_decode_tests;
 
 /// Whether `error` is PostgreSQL refusing a row because the partitioned share
 /// ledger has no partition for its `share_seq`.
