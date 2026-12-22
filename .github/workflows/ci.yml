@@ -41,6 +41,14 @@ env:
   # so that bumping it (gh variable set TREE_PASS_SALT) makes every pull request
   # run everything again without a commit. Unset means 1.
   TREE_PASS_SALT: ${{ vars.TREE_PASS_SALT }}
+  # The days a run keeps the archives of the contract shards' test binaries
+  # (prism-native-build). Re-running a run's failed jobs alone does not build
+  # them again, so a shard re-run after these days fails and says to re-run
+  # all jobs. A push run on main keeps them as long as the L3 verdict a tag
+  # promotes is kept: docs/releasing.md has the operator re-run a failed job
+  # of that run before tagging its commit. Every other run keeps them a day:
+  # the four archives hold about 3.5 GB a run (3,439 MB in run 51140067914).
+  PRISM_TEST_BINARIES_DAYS: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '90' || '1' }}
 
 jobs:
   # A pull request lands as one signed commit with exactly the tree its review
@@ -764,7 +772,7 @@ jobs:
         with:
           name: prism-native-test-binaries-0
           overwrite: true
-          retention-days: 1
+          retention-days: ${{ env.PRISM_TEST_BINARIES_DAYS }}
           compression-level: 0
           path: ${{ runner.temp }}/prism-native-test-binaries-0.tar.zst
           if-no-files-found: error
@@ -773,7 +781,7 @@ jobs:
         with:
           name: prism-native-test-binaries-1
           overwrite: true
-          retention-days: 1
+          retention-days: ${{ env.PRISM_TEST_BINARIES_DAYS }}
           compression-level: 0
           path: ${{ runner.temp }}/prism-native-test-binaries-1.tar.zst
           if-no-files-found: error
@@ -782,7 +790,7 @@ jobs:
         with:
           name: prism-native-test-binaries-2
           overwrite: true
-          retention-days: 1
+          retention-days: ${{ env.PRISM_TEST_BINARIES_DAYS }}
           compression-level: 0
           path: ${{ runner.temp }}/prism-native-test-binaries-2.tar.zst
           if-no-files-found: error
@@ -791,7 +799,7 @@ jobs:
         with:
           name: prism-native-test-binaries-3
           overwrite: true
-          retention-days: 1
+          retention-days: ${{ env.PRISM_TEST_BINARIES_DAYS }}
           compression-level: 0
           path: ${{ runner.temp }}/prism-native-test-binaries-3.tar.zst
           if-no-files-found: error
@@ -948,23 +956,34 @@ jobs:
         with:
           path: ~/.cache/prism-qbit
           key: prism-qbit-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-prism-qbit.sh') }}
+      # A download that fails does not end the job here: the next step ends
+      # it, and says what to do. The usual cause is a re-run of this job alone
+      # after the archive's days (PRISM_TEST_BINARIES_DAYS, above) have passed.
       - name: Download the test binaries built once
+        id: binaries
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
+        continue-on-error: true
         uses: actions/download-artifact@v8
         with:
           name: prism-native-test-binaries-${{ matrix.shard }}
           path: ${{ runner.temp }}
       # Into this checkout's target/, where they were built: the binaries hold
-      # the path.
+      # the path. Without the archive the shard fails: it builds nothing.
       - name: Unpack the test binaries into target/
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
         env:
           SHARD_INDEX: ${{ matrix.shard }}
+          DOWNLOAD: ${{ steps.binaries.outcome }}
         run: |
           set -euo pipefail
+          archive="${RUNNER_TEMP}/prism-native-test-binaries-${SHARD_INDEX}.tar.zst"
+          if [[ "${DOWNLOAD}" != success || ! -s "${archive}" ]]; then
+            echo "::error title=This shard's test binaries are not there::The archive prism-native-test-binaries-${SHARD_INDEX} was not downloaded (the step before this one says why). The job that builds the test binaries uploads it, and this run keeps it ${PRISM_TEST_BINARIES_DAYS} day(s). Re-running the failed jobs alone does not build it again, and a shard builds nothing itself: re-run all of this run's jobs, with: gh run rerun ${GITHUB_RUN_ID} --repo ${GITHUB_REPOSITORY} (and no --failed)."
+            exit 1
+          fi
           started="$(date +%s)"
-          zstd -d --long=27 -q -c "${RUNNER_TEMP}/prism-native-test-binaries-${SHARD_INDEX}.tar.zst" | tar -xf -
-          rm -f "${RUNNER_TEMP}/prism-native-test-binaries-${SHARD_INDEX}.tar.zst"
+          zstd -d --long=27 -q -c "${archive}" | tar -xf -
+          rm -f "${archive}"
           echo "Unpacked target/, $(du -sm target | cut -f1) MB, in $(( $(date +%s) - started )) s." \
             | tee -a "${GITHUB_STEP_SUMMARY}"
       # --prebuilt: the shard compiles nothing, and stops if cargo asks to.

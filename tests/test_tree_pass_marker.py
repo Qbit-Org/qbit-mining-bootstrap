@@ -51,6 +51,7 @@ COLLATE_JOB = "Collate the suite into"
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 L3_WORKFLOW = ROOT / ".github" / "workflows" / "prism-load-l3.yml"
 SKIP_DOCUMENT = ROOT / "docs" / "ci-same-tree-skip.md"
+RELEASING = ROOT / "docs" / "releasing.md"
 MARKED = "needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true'"
 RUN = f"!({MARKED})"
 
@@ -2253,9 +2254,22 @@ class CiWorkflowTests(unittest.TestCase):
             upload = step_named(build, f"Upload shard {index}'s target/")
             self.assertIn("        uses: actions/upload-artifact@v7\n", upload)
             self.assertEqual(step_with(upload), [
-                f"name: prism-native-test-binaries-{index}", "overwrite: true", "retention-days: 1",
+                f"name: prism-native-test-binaries-{index}", "overwrite: true",
+                "retention-days: ${{ env.PRISM_TEST_BINARIES_DAYS }}",
                 "compression-level: 0", f"path: ${{{{ runner.temp }}}}/prism-native-test-binaries-{index}.tar.zst",
                 "if-no-files-found: error"])
+        # How long the archives are kept: as long as its commit can be
+        # released for main's push run, whose failed jobs docs/releasing.md
+        # has the operator re-run, and a day for every other run.
+        days = re.search(r"^  PRISM_TEST_BINARIES_DAYS: \$\{\{ (.*) \}\}$", self.text, flags=re.MULTILINE).group(1)
+        for event, ref, pr, expected in [
+            ("push", "refs/heads/main", None, "90"), ("push", "refs/heads/3.x.x", None, "1"),
+            ("push", "refs/heads/2.x.x", None, "1"), ("pull_request", "", PR, "1"),
+            ("workflow_dispatch", "refs/heads/main", None, "1"), ("push", "refs/heads/maintenance", None, "1"),
+        ]:
+            with self.subTest(event=event, ref=ref):
+                self.assertEqual(evaluate(days, run_context(event, 101, pr=pr, ref=ref)), expected)
+        self.assertIn("its verdict expired after 90 days", " ".join(RELEASING.read_text(encoding="utf-8").split()))
         # A shard's first step fails it unless the build succeeded.
         first = steps_of(shards)[0]
         self.assertTrue(first.startswith("      - name: Require the build of the test binaries\n"), first)
@@ -2271,9 +2285,14 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("        uses: actions/download-artifact@v8\n", download)
         self.assertEqual(step_with(download), ["name: prism-native-test-binaries-${{ matrix.shard }}",
                                                "path: ${{ runner.temp }}"])
-        self.assertEqual(step_env(steps_of(shards)[unpack]), {"SHARD_INDEX": "${{ matrix.shard }}"})
-        self.assertIn('"${RUNNER_TEMP}/prism-native-test-binaries-${SHARD_INDEX}.tar.zst" | tar -xf -',
+        # A download that fails is the next step's to report: it knows what to tell the reader.
+        self.assertEqual((step_field(download, "id"), step_field(download, "continue-on-error")), ("binaries", "true"))
+        self.assertEqual(step_env(steps_of(shards)[unpack]), {"SHARD_INDEX": "${{ matrix.shard }}",
+                                                              "DOWNLOAD": "${{ steps.binaries.outcome }}"})
+        self.assertIsNone(step_field(steps_of(shards)[unpack], "continue-on-error"))
+        self.assertIn('          archive="${RUNNER_TEMP}/prism-native-test-binaries-${SHARD_INDEX}.tar.zst"\n',
                       steps_of(shards)[unpack])
+        self.assertIn('zstd -d --long=27 -q -c "${archive}" | tar -xf -', steps_of(shards)[unpack])
         command = steps_of(shards)[run]
         self.assertIn("python3 scripts/run_rust_test_shard.py \\\n", command)
         self.assertIn(" --prebuilt ", command)
@@ -2880,6 +2899,22 @@ class WorkflowStepTests(unittest.TestCase):
                 self.assertEqual(code, expected, log)
                 self.assertEqual(f"::error::The job that builds the test binaries ended '{result}'" in log,
                                  bool(expected), log)
+        # A shard whose archive is not there fails and says what to do: a
+        # re-run of the failed jobs alone, after the archive's days, never
+        # builds it again. Whatever the download reported, and also when it
+        # reported success and left no file.
+        for outcome in ["failure", "cancelled", "skipped", "", "success"]:
+            with self.subTest(download=outcome):
+                code, _, log = self.step(self.ci, "prism-native-postgres", "Unpack the test binaries into target/",
+                                         {"matrix.shard": "2", "steps.binaries.outcome": outcome},
+                                         extra_env={"PRISM_TEST_BINARIES_DAYS": "1"})
+                self.assertEqual(code, 1, log)
+                self.assertEqual(log.count("::error "), 1, log)
+                self.assertIn("The archive prism-native-test-binaries-2 was not downloaded", log)
+                self.assertIn("this run keeps it 1 day(s)", log)
+                self.assertIn(f"re-run all of this run's jobs, with: gh run rerun {CURRENT} --repo {REPO} (and no --failed).",
+                              log)
+                self.assertFalse((self.workspace / "target").exists())
         # The admission gate's step builds nothing either: without the server
         # the build job left, it fails before it runs a test.
         code, _, log = self.step(self.ci, "prism-native-postgres",
