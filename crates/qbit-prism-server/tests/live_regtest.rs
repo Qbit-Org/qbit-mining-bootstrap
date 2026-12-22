@@ -1573,11 +1573,77 @@ mod startup_diagnostics_tests {
 
     const SEED_11: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
+    /// How the last line of a script names the process that wrote it.
+    const SCRIPT_WRITER: &str = "# written by process ";
+
+    /// An executable script `name` in `directory`, created by a child
+    /// process that has exited by the time this returns.
+    ///
+    /// A test must never execute a file its own process has had open for
+    /// writing. The tests of this binary run on parallel threads and start
+    /// child processes; a descriptor one thread has open for writing is
+    /// copied into the child another thread forks at that moment and stays
+    /// open there until that child execs, and while any process has a file
+    /// open for writing the kernel refuses to execute it with "Text file
+    /// busy" (ETXTBSY). Closing the file in the thread that wrote it does
+    /// not close the copy. Written by `sh`, the file is never open for
+    /// writing in this process, and the shell and its `chmod` are waited
+    /// for, so nothing has it open once this returns. The shell ends the
+    /// file with a comment giving its own process ID, which
+    /// `a_script_is_written_by_a_child_process` reads.
     fn script(directory: &Path, name: &str, body: &str) -> Result<String> {
         let path = directory.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}"))?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+        let text = format!("#!/bin/sh\n{body}");
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "printf '%s\\n{SCRIPT_WRITER}%s\\n' \"$2\" \"$$\" > \"$1\" && chmod 755 \"$1\""
+            ))
+            .arg("sh")
+            .arg(&path)
+            .arg(text.strip_suffix('\n').unwrap_or(&text))
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("starting the shell that writes {}", path.display()))?;
+        ensure!(
+            output.status.success(),
+            "writing {} from a child process: {}: {}",
+            path.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         Ok(path.to_str().context("script path is not UTF-8")?.into())
+    }
+
+    /// The fake children these tests start are written by another process:
+    /// a script's last line names its writer, and that is not this process.
+    /// A `script` that goes back to `std::fs::write` and a `chmod` here
+    /// names no writer and fails this test on every run, where the "Text
+    /// file busy" it would bring back fails a start only when another
+    /// thread forks at the wrong moment.
+    #[test]
+    fn a_script_is_written_by_a_child_process() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let path = script(scratch.path(), "qbitd", "echo ready\nexec sleep 60\n")?;
+        let text = std::fs::read_to_string(&path)?;
+        let writer = text
+            .lines()
+            .next_back()
+            .and_then(|line| line.strip_prefix(SCRIPT_WRITER))
+            .and_then(|writer| writer.parse::<u32>().ok());
+        assert!(
+            writer.is_some_and(|writer| writer != std::process::id()),
+            "{path} must be written by a child process, which names itself in the last line; \
+             this process is {} and the file names {writer:?}: {text:?}",
+            std::process::id()
+        );
+        assert!(
+            text.starts_with("#!/bin/sh\necho ready\nexec sleep 60\n"),
+            "{text:?}"
+        );
+        let mode = std::fs::metadata(&path)?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "{path}");
+        Ok(())
     }
 
     /// Records the fake child's arguments where the test can read them.
