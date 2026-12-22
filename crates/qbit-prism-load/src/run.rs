@@ -2118,14 +2118,6 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
                     .collect(),
                 job_table_start,
                 job_table_end,
-                // The read before this phase's start read is the previous
-                // phase's end read.
-                earlier_read_leak: runs.last().and_then(|previous| {
-                    previous
-                        .template_churn
-                        .job_table_end
-                        .leak_reason("the previous phase's end")
-                }),
             },
             append_call,
             database_counters: measure::database_delta(&counters_before, &counters_after),
@@ -2707,6 +2699,21 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
         aborted.as_deref(),
     );
     let usable_work = time_to_usable_work(&external_tips, &tip_changes, &collected, args.sessions);
+    // Every phase's template-churn block, from all the phases at once and
+    // in the order they ran: a phase's block also says what the read before
+    // it left behind, and `template_churn::reports` is what knows which
+    // read that was.
+    let churn_tips: Vec<Vec<crate::template_churn::TipFigure>> = runs
+        .iter()
+        .map(|phase| phase_tips(phase, &usable_work, &external_tips))
+        .collect();
+    let churn_blocks = crate::template_churn::reports(
+        &runs
+            .iter()
+            .zip(&churn_tips)
+            .map(|(phase, tips)| (&phase.template_churn, tips.as_slice()))
+            .collect::<Vec<_>>(),
+    );
     let node_block = match &ctx.node {
         RunNode::Fake(state) => json!({
             "url": ctx.node_url,
@@ -2840,9 +2847,8 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
             "database_profile_sha256": profile_digest,
             "database_profile_path": profile_path.display().to_string(),
         },
-        "phases": runs.iter().map(|phase| phase_report(
-            phase, &collected, &phase_reconciliations, &unexpected_by_phase,
-            &usable_work, &external_tips,
+        "phases": runs.iter().zip(churn_blocks).map(|(phase, churn_block)| phase_report(
+            phase, &collected, &phase_reconciliations, &unexpected_by_phase, churn_block,
         )).collect::<Vec<_>>(),
         "reconciliation": {
             "digest_definition": digest::DIGEST_DEFINITION,
@@ -5195,17 +5201,14 @@ pub fn population_report(
     })
 }
 
-fn phase_report(
+/// The tips minted in `phase`, each with the figure `time_to_usable_work`
+/// already reports for it.
+fn phase_tips(
     phase: &PhaseRun,
-    collected: &Collected,
-    reconciliations: &[(String, digest::Reconciliation)],
-    unexpected_by_phase: &HashMap<String, usize>,
     usable_work: &Value,
     external_tips: &[crate::node::TipChange],
-) -> Value {
-    // The tips minted in this phase, each with the figure
-    // `time_to_usable_work` already reports for it.
-    let tips: Vec<crate::template_churn::TipFigure> = external_tips
+) -> Vec<crate::template_churn::TipFigure> {
+    external_tips
         .iter()
         .filter(|tip| tip.monotonic >= phase.started && tip.monotonic <= phase.ended)
         .map(|tip| {
@@ -5225,7 +5228,16 @@ fn phase_report(
                 },
             }
         })
-        .collect();
+        .collect()
+}
+
+fn phase_report(
+    phase: &PhaseRun,
+    collected: &Collected,
+    reconciliations: &[(String, digest::Reconciliation)],
+    unexpected_by_phase: &HashMap<String, usize>,
+    template_churn: Value,
+) -> Value {
     let reconciliation = reconciliations
         .iter()
         .find(|(name, _)| *name == phase.plan.name)
@@ -5256,7 +5268,7 @@ fn phase_report(
                                           client_rejection_latency",
         "client_rejection_latency": rejection_latency(&collected.submits, &phase.plan.name),
         "server_share_ack_seconds": phase.ack_deltas,
-        "template_churn": phase.template_churn.report(&tips),
+        "template_churn": template_churn,
         "share_ack_accounting": measure::share_ack_accounting(
             &phase.ack_deltas,
             &phase.series_deltas,

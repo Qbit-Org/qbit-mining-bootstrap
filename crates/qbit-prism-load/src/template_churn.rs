@@ -178,10 +178,31 @@ pub struct PhaseChurn {
     pub job_table_start: JobTableRead,
     /// The read after they were last read.
     pub job_table_end: JobTableRead,
-    /// Why the read before this one in the run (the previous phase's end
-    /// read) may have left its WAL to be counted in this phase; `None` when
-    /// it published its statistics, or when this is the first phase.
-    pub earlier_read_leak: Option<String>,
+}
+
+/// Every phase's `template_churn` block, in the order the run drove them:
+/// each phase with its own tips and the figure the run already reports for
+/// each.
+///
+/// This is the only way to a block, and it takes the whole run, because a
+/// phase's block depends on the phase before it: the read just before a
+/// phase's start read is the previous phase's end read, and if that one
+/// could not publish its statistics, the WAL its scan wrote can be counted
+/// in this phase. The run hands over its phases and decides nothing itself.
+pub fn reports(phases: &[(&PhaseChurn, &[TipFigure])]) -> Vec<Value> {
+    let mut previous: Option<&PhaseChurn> = None;
+    phases
+        .iter()
+        .map(|(phase, tips)| {
+            let earlier_read_leak = previous.and_then(|previous| {
+                previous
+                    .job_table_end
+                    .leak_reason("the previous phase's end")
+            });
+            previous = Some(phase);
+            phase.report(earlier_read_leak, tips)
+        })
+        .collect()
 }
 
 /// Which of a phase's `database_counters` the job-table reads are kept out
@@ -246,15 +267,14 @@ impl PhaseChurn {
 
     /// Why this phase's WAL records, bytes and full-page images cannot be
     /// shown free of the job-table reads, or `None` when they can: the read
-    /// before the phase, or the one before that, did not publish its own
-    /// statistics, so the WAL its scan wrote may be counted in this phase.
-    /// This phase's end read is the next phase's concern, and is carried to
-    /// it as [`PhaseChurn::earlier_read_leak`].
-    pub fn counters_leak_reason(&self) -> Option<String> {
-        let reasons: Vec<String> = self
-            .earlier_read_leak
-            .iter()
-            .cloned()
+    /// before the phase (its own start read), or the one before that (the
+    /// previous phase's end read, whose reason is `earlier_read_leak`), did
+    /// not publish its own statistics, so the WAL its scan wrote may be
+    /// counted in this phase. This phase's own end read is the next phase's
+    /// concern; [`reports`] carries it there.
+    fn counters_leak_reason(&self, earlier_read_leak: Option<String>) -> Option<String> {
+        let reasons: Vec<String> = earlier_read_leak
+            .into_iter()
             .chain(self.job_table_start.leak_reason("this phase's start"))
             .collect();
         (!reasons.is_empty()).then(|| reasons.join("; "))
@@ -269,9 +289,8 @@ impl PhaseChurn {
         )
     }
 
-    /// The phase's `template_churn` block. `tips` are the phase's own tips
-    /// with the figure the run already reports for each.
-    pub fn report(&self, tips: &[TipFigure]) -> Value {
+    /// The phase's `template_churn` block; see [`reports`], its one caller.
+    fn report(&self, earlier_read_leak: Option<String>, tips: &[TipFigure]) -> Value {
         let seconds = self.window_seconds;
         let node = match &self.node {
             NodeChanges::Fake {
@@ -341,7 +360,7 @@ impl PhaseChurn {
                 "statistics_unpublished_reason": read.statistics_published.as_ref().err(),
             })
         };
-        let leak = self.counters_leak_reason();
+        let leak = self.counters_leak_reason(earlier_read_leak);
         json!({
             "definition": "what a template that changes on an unchanged tip cost in this phase; \
                            it measures and does not judge, and no gate reads it",
