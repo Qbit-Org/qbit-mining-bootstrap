@@ -246,12 +246,13 @@ struct StreamState {
     /// the last reading, not the peer's rows now, while no pass reads it.
     lag_rows: u64,
     caught_up_at: Option<Instant>,
-    /// The pass now running read this stream on the peer to its end
-    /// ([`PeerSync::stream_done`]). False from the start of every pass, so a
-    /// pass that never reaches the peer, fails, or refuses it leaves every
-    /// stream's state marked as what an earlier pass saw, and so does a
-    /// pass that could not read this stream: landed blocks and prepared
-    /// jobs behind a held sync barrier with no mark to read them up to.
+    /// The pass now running read all the peer held of this stream
+    /// ([`PeerSync::stream_done`] with `whole`). False from the start of
+    /// every pass, so a pass that never reaches the peer, fails, or refuses
+    /// it leaves every stream's state marked as what an earlier pass saw.
+    /// So does a pass that meets the sync barrier held, for landed blocks
+    /// and prepared jobs: with no mark it reads neither, and with an
+    /// earlier pass's mark it reads them only up to that.
     read_this_pass: bool,
     last_success: Option<chrono::DateTime<chrono::Utc>>,
     /// Consecutive passes whose apply of this stream's rows failed.
@@ -1490,7 +1491,7 @@ impl PeerSync {
                     LAG_COUNT_CAP,
                 ))
                 .await?;
-                self.stream_done(SHARES, u64::try_from(lag).unwrap_or_default());
+                self.stream_done(SHARES, u64::try_from(lag).unwrap_or_default(), true);
             }
             Err(error) => self.stream_failed(SHARES, batch.row_count as u64, &error, report),
         }
@@ -1499,7 +1500,7 @@ impl PeerSync {
         match self.ledger.apply_node_roles(&roles, peer).await {
             Ok(applied) => {
                 report.applied.merge(applied);
-                self.stream_done(ROLES, 0);
+                self.stream_done(ROLES, 0, true);
             }
             Err(error) => self.stream_failed(ROLES, 1, &error, report),
         }
@@ -1509,23 +1510,31 @@ impl PeerSync {
         if let Some(position) = barrier {
             self.safe_sync_mark = self.safe_sync_mark.max(position);
         }
+        // Whether this pass took the barrier, so that the mark is this
+        // pass's: only then is everything the peer has committed of the two
+        // streams at or below it, and a read that finds nothing left a
+        // reading of the whole stream. Under an earlier pass's mark the
+        // peer may have committed rows above it since, which no read up to
+        // it sees: what lies below is pulled all the same, and the stream
+        // is not reported caught up.
+        let taken = barrier.is_some();
         let Some(safe) = self.safe_sync_mark else {
             // No mark, so neither stream can be read. Why there is none
             // decides what that says of them.
-            if barrier.is_some() {
+            if taken {
                 // The barrier was free and the peer has never drawn a
                 // sync_seq: it holds no landed block and no prepared job to
                 // pull, which is a reading.
-                self.stream_done(BLOCKS, 0);
-                self.stream_done(PREPARED, 0);
+                self.stream_done(BLOCKS, 0, true);
+                self.stream_done(PREPARED, 0, true);
             }
-            // Otherwise a peer writer held the barrier and this connection
-            // has no earlier mark: the first pass, or the first on a new
-            // connection or path, when the peer may hold any number of rows
-            // this node lacks. Nothing was read, so nothing is reported:
-            // both streams stay as the last pass that read them left them,
-            // not read this pass, and their lag goes on growing from when
-            // they were last caught up.
+            // Otherwise a peer writer held the barrier and the connection
+            // has no mark: the first pass, or the first on a new connection
+            // or path, when the peer may hold any number of rows this node
+            // lacks. Nothing was read, so nothing is reported: both streams
+            // stay as the last pass that read them left them, not read this
+            // pass, and their lag goes on growing from when they were last
+            // caught up.
             return Ok(());
         };
         // Landed blocks, each whole and in order: one that fails to apply
@@ -1568,15 +1577,15 @@ impl PeerSync {
             // Never at once while the share mark stands still, as when the
             // share stream fails: the interval paces the retry.
             report.more |= shares_moved;
-            self.stream_done(BLOCKS, (blocks.len() - covered) as u64);
+            self.stream_done(BLOCKS, (blocks.len() - covered) as u64, taken);
         } else if (blocks.len() as i64) < BLOCKS_PER_PASS {
             self.ledger
                 .settle_peer_sync_cursor(BLOCKS, peer, safe)
                 .await?;
-            self.stream_done(BLOCKS, 0);
+            self.stream_done(BLOCKS, 0, taken);
         } else {
             report.more = true;
-            self.stream_done(BLOCKS, BLOCKS_PER_PASS as u64);
+            self.stream_done(BLOCKS, BLOCKS_PER_PASS as u64, taken);
         }
         // Prepared jobs with their blobs.
         let cursor = self
@@ -1602,10 +1611,10 @@ impl PeerSync {
                     self.ledger
                         .settle_peer_sync_cursor(PREPARED, peer, safe)
                         .await?;
-                    self.stream_done(PREPARED, 0);
+                    self.stream_done(PREPARED, 0, taken);
                 } else {
                     report.more = true;
-                    self.stream_done(PREPARED, batch.count as u64);
+                    self.stream_done(PREPARED, batch.count as u64, taken);
                 }
             }
             Err(stopped) => {
@@ -1639,7 +1648,13 @@ impl PeerSync {
         Ok(start)
     }
 
-    fn stream_done(&mut self, stream: &'static str, lag_rows: u64) {
+    /// A stream's pull completed, with `lag_rows` left for the next pass.
+    /// `whole`: the read covered all the peer held of the stream when the
+    /// pass read it. Shares and the journal are always read so; landed
+    /// blocks and prepared jobs only up to a mark this pass took at the sync
+    /// barrier. A read that was not whole pulls what it can and proves
+    /// nothing about the rest, so it never marks the stream caught up.
+    fn stream_done(&mut self, stream: &'static str, lag_rows: u64, whole: bool) {
         let state = self.streams.entry(stream).or_default();
         if state.failures >= STREAM_FAILURE_ALERT {
             tracing::info!(
@@ -1649,11 +1664,11 @@ impl PeerSync {
             );
         }
         state.lag_rows = lag_rows;
-        state.read_this_pass = true;
+        state.read_this_pass = whole;
         state.last_success = Some(chrono::Utc::now());
         state.failures = 0;
         state.alerted_at = None;
-        if lag_rows == 0 {
+        if lag_rows == 0 && whole {
             state.caught_up_at = Some(Instant::now());
         }
     }
@@ -1742,13 +1757,13 @@ impl PeerSync {
 /// How long `state`'s stream has not been fully caught up with the peer, as
 /// the pass that just ended leaves it. Zero is a measurement: only a pass
 /// that reached the peer, read it without an error (`read_the_peer`) and read
-/// this stream to its end with nothing left to pull reports it. In every
-/// other case the last time that held is all that is known, so the lag is the
-/// time since then, or since start before it first did, whatever the last
-/// `lag_rows` was: it grows while the peer is unreachable or refused, while
-/// passes fail, while the stream is behind or fails to apply, and while a
-/// pass cannot read the stream at all (landed blocks and prepared jobs
-/// behind a held sync barrier with no mark).
+/// all the peer held of this stream with nothing left to pull reports it. In
+/// every other case the last time that held is all that is known, so the lag
+/// is the time since then, or since start before it first did, whatever the
+/// last `lag_rows` was: it grows while the peer is unreachable or refused,
+/// while passes fail, while the stream is behind or fails to apply, and
+/// while passes meet the sync barrier held, when landed blocks and prepared
+/// jobs are read up to an earlier mark at most.
 fn lag_since_caught_up(
     state: &StreamState,
     read_the_peer: bool,
