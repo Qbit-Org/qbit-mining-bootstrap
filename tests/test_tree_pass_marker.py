@@ -1742,6 +1742,13 @@ class CiWorkflowTests(unittest.TestCase):
                                 "'refs/heads/main') && " + RUN + " }}")
                 self.assertEqual(field(self.jobs[name], "if"), expected)
 
+    def test_every_ci_job_has_a_timeout(self) -> None:
+        # GitHub's own limit is six hours. A job that reaches its timeout
+        # reports cancelled in a run that was not, which fails the tree.
+        for name, job in self.jobs.items():
+            with self.subTest(job=name):
+                self.assertRegex(field(job, "timeout-minutes") or "", r"^[1-9][0-9]*$")
+
     def test_matrix_jobs_skip_every_step_and_their_service_on_a_github_hosted_runner(self) -> None:
         # python-tests runs on the self-hosted runners unless CI_POOL_OFF, the
         # event or a fork sends it back (docs/prism-e2e-load-ci.md, "Runners");
