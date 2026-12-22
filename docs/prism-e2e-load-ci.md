@@ -170,6 +170,14 @@ parts:
   fixture with and without 500 addresses, #473's 400k one-frontend cell,
   #275's tip delivery, the `mainnet-shape-130/650-addresses` shapes, rental
   churn, and the bridging pair `short-plan-{fake,real}-node`.
+  The `manual` presets run only when a dispatch names them, or asks for
+  `all`. One of them judges nothing:
+  `tip-delivery-2000-miners-400k-2fe-retarget-template-churn` (#980) is #275's
+  tip delivery with the fake node's template changing on an unchanged tip 12
+  times a minute. Every budget of its gate is `null`, and each phase's
+  `template_churn` block in its side report (the node's changes, the
+  frontends' republications and job deliveries, the job table's growth) is
+  read beside the nightly `tip-delivery-2000-miners-400k-2fe-retarget` run's.
 - `bridging`: the bridging pair again, both on one runner, with the
   real-minus-fake row ([below](#bridging-lane-552)).
 - `live-nightly`: the opt-in `#[ignore]` real-node variants listed in
@@ -706,6 +714,12 @@ gh workflow run prism-load-nightly.yml -f preset=nightly -f ref=my-branch
 # Named presets only, without the live variants.
 gh workflow run prism-load-nightly.yml \
   -f preset=short-plan-fake-node,short-plan-real-node -f ref=3.x.x -f live=false
+
+# A report-only manual preset beside the preset it is compared with: template
+# churn at 2,000 sessions (#980).
+gh workflow run prism-load-nightly.yml \
+  -f preset=tip-delivery-2000-miners-400k-2fe-retarget,tip-delivery-2000-miners-400k-2fe-retarget-template-churn \
+  -f ref=3.x.x -f live=false
 ```
 
 The inputs are:
