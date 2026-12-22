@@ -2,12 +2,15 @@
 //! changing on an unchanged tip, the rate's validation at entry, the side
 //! report's block for it, and its place in what makes two runs one workload.
 //!
-//! Two tests need PostgreSQL 16 and are gated on `PRISM_TEST_PG_BIN_DIR`.
-//! One holds the block's own job-table reads out of a phase's database
-//! counters, against a managed primary. The other runs the harness end to
-//! end against a debug `qbit-prism-server` and a managed cluster, as
-//! `load_smoke.rs` does: one frontend and 20 sessions for 15 s, twice, once
-//! with the node churning and once without.
+//! Four tests need PostgreSQL 16 and are gated on `PRISM_TEST_PG_BIN_DIR`.
+//! Three are about the block's own job-table reads, each against a managed
+//! primary with no load: the reads stay out of a phase's database counters;
+//! a read that fails half way still publishes its WAL before them; and a
+//! read its time limit cuts off leaves no connection of the pool inside a
+//! transaction. The fourth runs the harness end to end against a debug
+//! `qbit-prism-server` and a managed cluster, as `load_smoke.rs` does: one
+//! frontend and 20 sessions for 15 s, twice, once with the node churning and
+//! once without.
 
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
@@ -26,7 +29,7 @@ use qbit_prism_load::{
 };
 use qbit_prism_test_gate as test_gate;
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -410,6 +413,11 @@ fn read_of(reading: Result<JobTableReading, String>) -> JobTableRead {
     }
 }
 
+/// The block of a run's only phase, with no tips.
+fn block_of(phase: &PhaseChurn) -> Value {
+    template_churn::reports(&[(phase, &[])]).remove(0)
+}
+
 fn phase(frontends: Vec<FrontendCounters>) -> PhaseChurn {
     PhaseChurn {
         window_seconds: 30.0,
@@ -420,7 +428,6 @@ fn phase(frontends: Vec<FrontendCounters>) -> PhaseChurn {
         frontends,
         job_table_start: read_of(Ok(reading(100, 65_536))),
         job_table_end: read_of(Ok(reading(340, 98_304))),
-        earlier_read_leak: None,
     }
 }
 
@@ -543,7 +550,7 @@ fn an_unreadable_republication_count_is_unknown_not_zero() {
     // The block: a total is the frontends' sum only when every frontend is
     // known. With one unread it is unknown and names the frontend; the
     // frontend that was read keeps its number.
-    let block = phase(vec![republished.clone(), unread]).report(&[]);
+    let block = block_of(&phase(vec![republished.clone(), unread]));
     let republications = &block["server_republications"];
     assert!(republications["total"]["count"].is_null(), "{block}");
     assert!(republications["total"]["per_minute"].is_null(), "{block}");
@@ -565,7 +572,7 @@ fn an_unreadable_republication_count_is_unknown_not_zero() {
 
     // With both read, the total is their sum, and a frontend's zero counts
     // as zero.
-    let block = phase(vec![republished.clone(), idle.clone()]).report(&[]);
+    let block = block_of(&phase(vec![republished.clone(), idle.clone()]));
     assert_eq!(block["server_republications"]["total"]["count"], 5.0);
     assert_eq!(block["server_republications"]["total"]["per_minute"], 10.0);
     assert!(block["server_republications"]["total"]["unavailable_reason"].is_null());
@@ -590,7 +597,7 @@ fn an_unreadable_republication_count_is_unknown_not_zero() {
         configured_changes_per_minute: 0.0,
         changes: 0,
     };
-    let block = quiet.report(&[]);
+    let block = block_of(&quiet);
     assert_eq!(block["node"]["configured_changes_per_minute"], 0.0);
     assert_eq!(block["node"]["template_changes"], 0);
     assert_eq!(block["node"]["template_changes_per_minute"], 0.0);
@@ -602,7 +609,7 @@ fn an_unreadable_republication_count_is_unknown_not_zero() {
     let mut unread_table = phase(vec![republished]);
     unread_table.job_table_end = read_of(Err("qbit_prism_jobs could not be read: timeout".into()));
     unread_table.node = NodeChanges::Real;
-    let block = unread_table.report(&[]);
+    let block = block_of(&unread_table);
     assert_eq!(block["job_table"]["start"]["rows"], 100);
     assert!(block["job_table"]["end"].is_null());
     assert!(block["job_table"]["growth"].is_null());
@@ -631,7 +638,7 @@ fn a_failed_or_unpublished_job_table_read_is_marked_and_logged() {
     ] {
         assert!(template_churn::read_warnings("warm_up", which, read).is_empty());
     }
-    let block = clean.report(&[]);
+    let block = block_of(&clean);
     assert_eq!(counters(&block)["clean_of_job_table_reads"], true);
     assert!(counters(&block)["unavailable_reason"].is_null());
     for end in ["start", "end"] {
@@ -673,7 +680,7 @@ fn a_failed_or_unpublished_job_table_read_is_marked_and_logged() {
             && warnings[0].contains("statement timeout"),
         "{warnings:?}"
     );
-    let block = failed.report(&[]);
+    let block = block_of(&failed);
     assert_eq!(block["job_table"]["reads"]["start"]["read"], false);
     assert!(block["job_table"]["reads"]["start"]["unavailable_reason"]
         .as_str()
@@ -705,7 +712,7 @@ fn a_failed_or_unpublished_job_table_read_is_marked_and_logged() {
                 && leak.contains("no such function"),
             "{leak}"
         );
-        let block = unpublished.report(&[]);
+        let block = block_of(&unpublished);
         assert_eq!(block["job_table"]["reads"]["start"]["read"], scanned);
         assert_eq!(
             block["job_table"]["reads"]["start"]["statistics_published"],
@@ -726,37 +733,98 @@ fn a_failed_or_unpublished_job_table_read_is_marked_and_logged() {
             "{reason}"
         );
     }
+}
 
-    // An end read that could not publish is the next phase's concern: this
-    // phase's counters were read before it ran, and stay clean; the phase
-    // that follows carries the reason, on top of any of its own.
-    let mut before_it = phase(vec![frontend()]);
-    before_it.job_table_end.statistics_published = Err("the connection was lost".into());
-    let warnings = template_churn::read_warnings("warm_up", "end", &before_it.job_table_end);
+#[test]
+fn an_end_read_that_could_not_publish_marks_the_phase_after_it_and_no_other() {
+    let frontend = || {
+        let scrape = scraped("load-fe-0", &metrics_body(&[("initial", "full", 1)], 10));
+        template_churn::frontend_counters(&scrape, &[], &scrape, 0)
+    };
+    let counters = |block: &Value| block["job_table"]["phase_database_counters"].clone();
+    let tip = |name: &str| template_churn::TipFigure {
+        tip: name.to_owned(),
+        height: 101,
+        all_sessions_milliseconds: Some(250.0),
+        all_sessions_unavailable_reason: None,
+    };
+
+    // Three phases of one run. The first one's end read could not publish
+    // its statistics; every other read is clean.
+    let mut first = phase(vec![frontend()]);
+    first.job_table_end.statistics_published = Err("the connection was lost".into());
+    let second = phase(vec![frontend()]);
+    let third = phase(vec![frontend()]);
+    let warnings = template_churn::read_warnings("warm_up", "end", &first.job_table_end);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    let block = before_it.report(&[]);
+    let (first_tips, third_tips) = ([tip("a"), tip("b")], [tip("c")]);
+    let blocks =
+        template_churn::reports(&[(&first, &first_tips), (&second, &[]), (&third, &third_tips)]);
+    assert_eq!(blocks.len(), 3);
+    // The first phase's counters were read before that end read ran: its
+    // block says the read did not publish, and its counters stay clean.
     assert_eq!(
-        block["job_table"]["reads"]["end"]["statistics_published"],
+        blocks[0]["job_table"]["reads"]["end"]["statistics_published"],
         false
     );
-    assert_eq!(counters(&block)["clean_of_job_table_reads"], true);
-    let mut after_it = phase(vec![frontend()]);
-    after_it.earlier_read_leak = before_it
-        .job_table_end
-        .leak_reason("the previous phase's end");
-    let block = after_it.report(&[]);
-    assert_eq!(counters(&block)["clean_of_job_table_reads"], false);
-    assert!(counters(&block)["unavailable_reason"]
+    assert_eq!(counters(&blocks[0])["clean_of_job_table_reads"], true);
+    assert!(counters(&blocks[0])["unavailable_reason"].is_null());
+    // The second phase is the one that read's WAL can land in: marked, with
+    // the read and its reason named, though both its own reads are clean.
+    for end in ["start", "end"] {
+        assert_eq!(
+            blocks[1]["job_table"]["reads"][end]["statistics_published"],
+            true
+        );
+    }
+    assert_eq!(
+        counters(&blocks[1])["clean_of_job_table_reads"],
+        false,
+        "{}",
+        blocks[1]
+    );
+    let reason = counters(&blocks[1])["unavailable_reason"]
         .as_str()
-        .is_some_and(|reason| reason.contains("the previous phase's end read")
-            && reason.contains("the connection was lost")));
-    after_it.job_table_start.statistics_published = Err("no such function".into());
-    let reason = after_it.counters_leak_reason().unwrap();
+        .unwrap()
+        .to_owned();
+    assert!(
+        reason.contains("the previous phase's end read")
+            && reason.contains("the connection was lost"),
+        "{reason}"
+    );
+    // It goes no further: the third phase follows a clean end read.
+    assert_eq!(counters(&blocks[2])["clean_of_job_table_reads"], true);
+    // Each phase keeps its own tips.
+    let tips = |block: &Value| block["tip_to_notify"]["tips"].as_array().unwrap().len();
+    assert_eq!(
+        (tips(&blocks[0]), tips(&blocks[1]), tips(&blocks[2])),
+        (2, 0, 1)
+    );
+
+    // A phase can carry both: the read before it and its own start read.
+    let mut second = phase(vec![frontend()]);
+    second.job_table_start.statistics_published = Err("no such function".into());
+    let blocks = template_churn::reports(&[(&first, &[]), (&second, &[])]);
+    let reason = counters(&blocks[1])["unavailable_reason"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert!(
         reason.contains("the previous phase's end read")
             && reason.contains("this phase's start read"),
         "{reason}"
     );
+    // The order is the run's: the same phase last in the run has no phase
+    // after it to mark, and the one before it is not marked for it.
+    let blocks = template_churn::reports(&[(&third, &[]), (&first, &[])]);
+    assert_eq!(counters(&blocks[0])["clean_of_job_table_reads"], true);
+    assert_eq!(counters(&blocks[1])["clean_of_job_table_reads"], true);
+    // A run of one phase has no read before its start read.
+    assert_eq!(
+        counters(&block_of(&first))["clean_of_job_table_reads"],
+        true
+    );
+    assert!(template_churn::reports(&[]).is_empty());
 }
 
 /// Set `pointer` in `target`, creating objects on the way; a numeric key
@@ -1206,6 +1274,16 @@ async fn failing_job_table_read_against(pool: &PgPool) -> Result<()> {
     // It ended its own transaction and published its statistics before it
     // returned, so the WAL of what it pruned is already counted when the
     // phase's start counters are read...
+    //
+    // What this catches, and how far: a read that rolled a failed scan back
+    // without forcing the flush would leave the publishing to its backend,
+    // which does it at a transaction's end only when its last report is at
+    // least a second old (PostgreSQL's minimum interval between reports),
+    // and otherwise when it has been idle for ten seconds or exits. In this
+    // test the backend reported less than a second before, so such a read
+    // shows 0 records here and fails. That rests on PostgreSQL's interval,
+    // not on the harness; the code under test does not depend on it, since
+    // it forces the flush and waits for it.
     assert_eq!(start.job_table.statistics_published, Ok(()));
     let before_phase = wal_records(&before, &start.counters)?;
     // ... and none of it is left to surface inside the phase.
@@ -1225,13 +1303,149 @@ async fn failing_job_table_read_against(pool: &PgPool) -> Result<()> {
         in_phase <= BACKGROUND_WAL_RECORDS_AT_MOST,
         "the failed start read put {in_phase} WAL records in the phase's counters"
     );
-    // The connection it used went back to the pool usable: the statement
-    // reset and both counter reads after it succeeded, and so does this.
+    // The pool is usable after it: the statement reset and both counter
+    // reads that followed succeeded, and so does this.
     assert!(start.counters.wal.is_ok() && end.counters.wal.is_ok());
     assert!(end.job_table.reading.is_err());
     assert_eq!(end.job_table.statistics_published, Ok(()));
     let one: i32 = sqlx::query_scalar("SELECT 1").fetch_one(pool).await?;
     assert_eq!(one, 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_table_read_cut_off_by_its_time_limit_leaves_no_connection_in_a_transaction(
+) -> Result<()> {
+    let Some(pg_bin) = test_gate::pg_bin_dir(test_gate::site!())? else {
+        return Ok(());
+    };
+    let bin = PathBuf::from(pg_bin);
+    cluster::verify_bin_dir(&bin)?;
+    let mut managed = ManagedPostgres::start(bin, Replication::None, 20, false)
+        .await
+        .context("start the managed primary")?;
+    // The pool the reads run on, with one connection: whatever the cut-off
+    // read's connection becomes, every later statement of the pool meets it.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(1))
+        .connect(&managed.primary_url)
+        .await?;
+    // The test's own connections, outside that pool.
+    let outside = PgPool::connect(&managed.primary_url).await?;
+    let outcome = cut_off_read_against(&pool, &outside).await;
+    pool.close().await;
+    outside.close().await;
+    managed.stop();
+    outcome
+}
+
+/// Client backends other than the asking one that match `condition`.
+async fn other_backends(outside: &PgPool, condition: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND {condition}"
+    ))
+    .fetch_one(outside)
+    .await?)
+}
+
+async fn cut_off_read_against(pool: &PgPool, outside: &PgPool) -> Result<()> {
+    run_and_publish(
+        outside,
+        &[
+            "CREATE TABLE qbit_prism_jobs (job_id bigint PRIMARY KEY, payload text NOT NULL)",
+            "INSERT INTO qbit_prism_jobs SELECT g, 'x' FROM generate_series(1, 100) g",
+            "CREATE TABLE written_since (n bigint NOT NULL)",
+        ],
+    )
+    .await?;
+
+    // The scan will wait: another session holds the table locked.
+    let mut locker = outside.acquire().await?;
+    sqlx::query("BEGIN").execute(&mut *locker).await?;
+    sqlx::query("LOCK TABLE qbit_prism_jobs IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *locker)
+        .await?;
+
+    // A phase's start with a read limit of half a second and a server limit
+    // far beyond it, so it is the harness's limit that fires, while the scan
+    // waits for the lock inside the read's open transaction.
+    let limits = measure::JobTableLimits {
+        statement_timeout: Duration::from_secs(60),
+        read_limit: Duration::from_millis(500),
+    };
+    let start = measure::phase_database_start_within(pool, limits).await;
+    let failure = start
+        .job_table
+        .reading
+        .clone()
+        .expect_err("the read was cut off");
+    assert!(failure.contains("did not finish within 0.5 s"), "{failure}");
+    // A read that was cut off cannot say its statistics are published, and
+    // says so: logged twice over, and the phase is marked.
+    assert!(start.job_table.statistics_published.is_err());
+    let warnings = template_churn::read_warnings("warm_up", "start", &start.job_table);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    // The limit did fire after the BEGIN: the server still has the read's
+    // session, in its transaction, waiting for the lock.
+    assert_eq!(
+        other_backends(
+            outside,
+            "wait_event_type = 'Lock' AND xact_start IS NOT NULL \
+             AND query LIKE '%FROM qbit_prism_jobs)%'"
+        )
+        .await?,
+        1,
+        "the read's session waits for the lock inside its transaction"
+    );
+
+    // The lock goes, so on the server the statement now succeeds. Wait until
+    // no session is busy any more.
+    sqlx::query("COMMIT").execute(&mut *locker).await?;
+    drop(locker);
+    let settling = Instant::now();
+    while other_backends(outside, "state = 'active'").await? > 0 {
+        ensure!(
+            settling.elapsed() < Duration::from_secs(10),
+            "a session was still busy 10 s after the lock was released"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // The pool serves a statement again, on whatever connection it now has.
+    let before = measure::database_counters(pool).await;
+    ensure!(before.wal.is_ok(), "the pool is unusable: {:?}", before.wal);
+    // Rows written since, by another session, with their WAL published...
+    run_and_publish(
+        outside,
+        &["INSERT INTO written_since SELECT g FROM generate_series(1, 2000) g"],
+    )
+    .await?;
+    // ... are seen by the next counter read on the pool: it is not reading
+    // inside a transaction that froze its view of the statistics.
+    let after = measure::database_counters(pool).await;
+    let seen = wal_records(&before, &after)?;
+    // And no session is in a transaction: the read's connection did not go
+    // back to the pool with the read's transaction open, holding its lock.
+    let in_a_transaction = other_backends(outside, "xact_start IS NOT NULL").await?;
+    eprintln!(
+        "after a read cut off inside its transaction: {in_a_transaction} session(s) still in a \
+         transaction; a counter read on the pool saw {seen} WAL records of 2,000 rows written \
+         since"
+    );
+    assert_eq!(
+        in_a_transaction, 0,
+        "a connection of the pool was left inside the cut-off read's transaction"
+    );
+    assert!(
+        seen >= 2_000,
+        "a counter read on the pool saw {seen} WAL records after 2,000 rows were written"
+    );
+    // The next phase boundary reads the table as usual.
+    let end = measure::phase_database_end(pool).await;
+    assert_eq!(end.job_table.reading.as_ref().map(|r| r.rows), Ok(100));
+    assert_eq!(end.job_table.statistics_published, Ok(()));
     Ok(())
 }
 

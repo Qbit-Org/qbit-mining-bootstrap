@@ -731,7 +731,9 @@ presets already measure:
   publishes its backend's statistics before it returns
   (`pg_stat_force_next_flush()`, PostgreSQL 15 and later). PostgreSQL would
   otherwise publish them up to ten seconds later, inside the phase that
-  follows.
+  follows. Its connection goes back to the pool only after that; on every
+  other exit, the 15 s limit included, the connection is closed, so no later
+  statement of the pool runs inside the read's transaction.
 - So a phase's `database_counters.wal.records`, `.bytes` and
   `.full_page_images` hold none of the scans' WAL.
 - **Not kept clean:** `wal.writes`, `wal.syncs` and their times, because the
@@ -740,7 +742,9 @@ presets already measure:
   checkpoint during the phase writes the pages a scan dirtied.
 - **A read that fails is not silent.** A scan the server cancelled (its
   `statement_timeout` is 10 s) or a read that could not publish its
-  statistics (a server before PostgreSQL 15, a lost connection) is logged,
+  statistics (a server before PostgreSQL 15, a lost connection, or the
+  harness's own 15 s limit for the whole read, after which the server may
+  still be running the statement for what is left of its 10 s) is logged,
   and the block says so: `job_table.reads.start` and `.end` carry `read`,
   `statistics_published` and the reasons, and
   `job_table.phase_database_counters.clean_of_job_table_reads` is `false`,
