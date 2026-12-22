@@ -488,6 +488,23 @@ fn allocation_refuses_a_weight_total_beyond_u128() {
             .map(|manifest| vec![manifest.coinbase_value_sats]),
     );
 
+    // The weights are summed before anything is divided, so a sum that
+    // would wrap round to a weight's own size is refused as well, and for an
+    // allocation of nothing too.
+    for total_sats in [0, 21_000_000_000] {
+        overflow(
+            allocate_weighted_amounts(
+                total_sats,
+                &[
+                    entitlement(0, 1 << 127),
+                    entitlement(1, 1 << 127),
+                    entitlement(2, 1 << 127),
+                ],
+            )
+            .map(|allocation| amounts(&allocation)),
+        );
+    }
+
     // u128::MAX itself is a total like any other: the share of the weight
     // that is all of it but one is the whole value less a fraction of a sat,
     // and it gets that sat back as the larger remainder.
