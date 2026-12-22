@@ -54,6 +54,12 @@ impl SessionOwner {
         state.stopped = true;
         Ok(())
     }
+
+    /// The sessions `stop` refuses for: started and not dropped yet, an
+    /// allocation still in flight included.
+    pub(super) fn counted_sessions(&self) -> usize {
+        self.state.lock().unwrap().active
+    }
 }
 
 impl Drop for ActiveSession {
