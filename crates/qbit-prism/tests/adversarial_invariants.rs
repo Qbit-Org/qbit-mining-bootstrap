@@ -13,8 +13,8 @@ use qbit_prism::{
     current_carry_forward_balances, reverse_disconnected_blocks, update_maturity_states,
     verify_audit_bundle, verify_audit_bundle_against_coinbase_tx_hex, AcceptedShare,
     CarryForwardBalance, FoundBlock, PayoutMaturityEntry, PayoutMaturityState, PayoutPolicy,
-    PayoutPolicyAccountType, PayoutPolicyAction, PrismRewardManifest, PRISM_WINDOW_MULTIPLIER,
-    QBIT_COINBASE_MATURITY_BLOCKS,
+    PayoutPolicyAccountType, PayoutPolicyAction, PoolFeePolicy, PrismRewardManifest,
+    PRISM_WINDOW_MULTIPLIER, QBIT_COINBASE_MATURITY_BLOCKS,
 };
 
 fn p2mr(byte: u8) -> String {
@@ -318,6 +318,106 @@ fn t3d_floor_attack_cannot_create_negative_carry_by_overpay() {
         }
     ));
     eprintln!("T3d: floor attack rejected before any overpay-derived negative carry is emitted");
+}
+
+/// #974. This pins what the policy does today; it is not a settled rule.
+///
+/// B's balance reaches the payout floor, but its prorated share of this block
+/// does not, so selection drops it. A alone cannot carry the miner value, and
+/// with no work on the pool fee's program that shortfall is a refusal: the
+/// build fails, and fails again on every build until the window or the
+/// balances change, although a pool fee is configured and a payout that keeps
+/// both rules of t3c and t3d exists (B at the floor, A the rest).
+///
+/// Which settlement replaces the refusal moves value between miners, carried
+/// balances and the pool fee, so it is the pool operator's decision. A change
+/// that makes this build succeed needs that decision, and replaces the
+/// refusal asserted here with the settled amounts.
+#[test]
+fn t3e_a_balance_at_the_floor_whose_share_falls_below_it_refuses_the_build_despite_a_pool_fee() {
+    const FEE_BPS: u16 = 100;
+    let mut policy = PayoutPolicy::day_one_default();
+    policy.pool_fee_policy = Some(PoolFeePolicy {
+        fee_bps: FEE_BPS,
+        recipient_id: "pool-fee".to_string(),
+        order_key: "zz".to_string(),
+        p2mr_program_hex: p2mr(99),
+    });
+    let floor = policy.min_output_sats().unwrap();
+
+    // The case of #974 at a floor of 14,720, scaled to the floor in force: A
+    // earns 90,000 of a miner value of 100,000 and carries nothing; B earns
+    // 10,000 and carries 5,000.
+    let scaled = |sats: u64| sats * floor / 14_720;
+    let (a_gross, b_gross, b_carry) = (scaled(90_000), scaled(10_000), scaled(5_000));
+    let miner_value = a_gross + b_gross;
+    let b_balance = b_gross + b_carry;
+    // The coinbase whose value after the pool's fee is the miner value.
+    let coinbase = (miner_value..)
+        .find(|coinbase| coinbase - coinbase * u64::from(FEE_BPS) / 10_000 == miner_value)
+        .unwrap();
+    // Weights equal to the gross amounts split the miner value exactly.
+    let manifest = dummy_manifest(
+        coinbase,
+        vec![
+            entitlement("A", "01", 1, u128::from(a_gross)),
+            entitlement("B", "02", 2, u128::from(b_gross)),
+        ],
+    );
+    let b_prior = |balance_sats: u64| {
+        vec![CarryForwardBalance {
+            recipient_id: "B".to_string(),
+            order_key: "02".to_string(),
+            p2mr_program_hex: p2mr(2),
+            balance_sats: i128::from(balance_sats),
+        }]
+    };
+
+    // The premises. B's balance reaches the floor; its share of the miner
+    // value, prorated over both balances and with the one sat a remainder can
+    // add, does not; and paying B the floor and A the rest would keep every
+    // output at or above the floor and every account within its balance.
+    assert!(b_balance >= floor);
+    assert!(miner_value * b_balance / (a_gross + b_balance) + 1 < floor);
+    assert!(miner_value - floor >= floor && miner_value - floor <= a_gross);
+
+    // Control: while B's balance is below the floor the same block builds. A
+    // is paid its balance and the pool fee sweeps what B accrues.
+    let below_floor = apply_payout_policy(&manifest, &b_prior(floor - b_gross - 1), &policy)
+        .expect("a sub-floor balance beside a pool fee is swept");
+    let onchain = |recipient: &str| {
+        below_floor
+            .accounts
+            .iter()
+            .find(|account| account.recipient_id == recipient)
+            .map(|account| (account.gross_amount_sats, account.onchain_amount_sats))
+            .unwrap()
+    };
+    assert_eq!(onchain("A"), (a_gross, a_gross));
+    assert_eq!(onchain("B"), (b_gross, 0));
+    let pool_fee = below_floor.pool_fee.as_ref().unwrap();
+    assert_eq!(
+        (
+            pool_fee.earned_pool_fee_sats,
+            pool_fee.swept_dust_liability_sats
+        ),
+        (coinbase - miner_value, b_gross)
+    );
+
+    // The case: B's carry takes its balance to the floor, and the build is
+    // refused with A's balance as all that selection left standing.
+    let err = apply_payout_policy(&manifest, &b_prior(b_carry), &policy).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            qbit_prism::PrismError::PayoutExceedsCandidateBalance {
+                coinbase_value_sats,
+                selected_candidate_balance_sats,
+            } if coinbase_value_sats == miner_value
+                && selected_candidate_balance_sats == u128::from(a_gross)
+        ),
+        "the refusal #974 pins changed: {err:?}"
+    );
 }
 
 // ===========================================================================
