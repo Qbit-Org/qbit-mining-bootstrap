@@ -700,6 +700,147 @@ fn every_rate_is_over_the_scrapes_window_however_long_the_job_table_reads_took()
 }
 
 #[test]
+fn a_phases_block_lists_every_tip_minted_in_it_with_the_figure_the_run_reports() {
+    // The warm-up tips, as `time_to_usable_work` reports them: one every
+    // session was served on, one with sessions left out, and a third the
+    // report does not list at all.
+    let usable_work = json!({"tips": [
+        {"tip": "w1", "height": 101, "all_sessions_milliseconds": 600.0,
+         "all_sessions_unavailable_reason": null},
+        {"tip": "w2", "height": 102, "all_sessions_milliseconds": null,
+         "all_sessions_unavailable_reason": "3 of 100 sessions got no usable work"},
+    ]});
+    let minted = [
+        ("w1".to_owned(), 101),
+        ("w2".to_owned(), 102),
+        ("w3".to_owned(), 103),
+    ];
+    let warm_up = template_churn::all_sessions_tip_figures(&minted, &usable_work);
+
+    // A churn phase's own tips, as its tip delivery has them: computed by
+    // the function the churn section is computed by, over two tips. Every
+    // session connected at the first was served on it; one connected at the
+    // second never was.
+    let t = Instant::now();
+    let at = |ms: u64| t + Duration::from_millis(ms);
+    let tip_at = |hash: &str, height: u64, ms: u64| qbit_prism_load::node::TipChange {
+        hash: hash.to_owned(),
+        height,
+        origin: TipOrigin::External,
+        monotonic: at(ms),
+        wall: chrono::Utc::now(),
+    };
+    let opened = |session: usize| qbit_prism_load::client::ConnectionOpened {
+        session,
+        frontend: 0,
+        started: at(0),
+        ready: at(10),
+        cause: "initial".into(),
+    };
+    let sighting = |session: usize, tip: &str, ms: u64| qbit_prism_load::client::TipSighting {
+        session,
+        frontend: 0,
+        tip: tip.to_owned(),
+        at: at(ms),
+    };
+    let churn_tips = [tip_at("c1", 104, 1_000), tip_at("c2", 105, 5_000)];
+    let delivery = qbit_prism_load::churn::tip_delivery_over(
+        &churn_tips,
+        &churn_tips,
+        &[opened(0), opened(1), opened(2)],
+        &[],
+        &[
+            sighting(0, "c1", 1_200),
+            sighting(1, "c1", 1_900),
+            sighting(2, "c1", 1_400),
+            sighting(0, "c2", 5_300),
+            sighting(1, "c2", 5_100),
+        ],
+        at(9_000),
+    );
+    let churn = template_churn::connected_at_tip_figures(&delivery);
+    assert_eq!(churn.len(), 2);
+
+    // The block of a phase that minted all five.
+    let both: Vec<template_churn::TipFigure> = warm_up.iter().chain(&churn).cloned().collect();
+    let block = template_churn::reports(&[(&phase(vec![]), &both)]).remove(0);
+    let listed = block["tip_to_notify"]["tips"].as_array().unwrap();
+    assert_eq!(listed.len(), 5, "{block}");
+    // A warm-up tip keeps the figure and the reason `time_to_usable_work`
+    // gives it, and says that is where it is from.
+    for (index, reported) in usable_work["tips"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(listed[index]["reported_in"], "time_to_usable_work.tips");
+        for key in [
+            "tip",
+            "height",
+            "all_sessions_milliseconds",
+            "all_sessions_unavailable_reason",
+        ] {
+            assert_eq!(
+                listed[index][key], reported[key],
+                "{key}: {}",
+                listed[index]
+            );
+        }
+    }
+    assert_eq!(listed[0]["all_sessions_milliseconds"], 600.0);
+    assert!(listed[1]["all_sessions_milliseconds"].is_null());
+    // One the report does not list has no figure, and says so.
+    assert_eq!(listed[2]["tip"], "w3");
+    assert!(listed[2]["all_sessions_milliseconds"].is_null());
+    assert!(listed[2]["all_sessions_unavailable_reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("does not list this tip")));
+    // A churn tip keeps every figure its phase's tip delivery gives it,
+    // under the same names, and says that is where it is from.
+    for (index, reported) in delivery["tips"].as_array().unwrap().iter().enumerate() {
+        let tip = &listed[3 + index];
+        assert_eq!(tip["reported_in"], "churn.tip_delivery.tips");
+        for key in [
+            "tip",
+            "height",
+            "last_served_milliseconds",
+            "connected_at_tip",
+            "served",
+            "left_before_served",
+            "unserved",
+        ] {
+            assert_eq!(tip[key], reported[key], "{key}: {tip}");
+        }
+        // The two figures are over different sessions: neither kind of tip
+        // carries the other's.
+        assert!(tip.get("all_sessions_milliseconds").is_none(), "{tip}");
+    }
+    assert_eq!(
+        (&listed[3]["tip"], &listed[3]["last_served_milliseconds"]),
+        (&json!("c1"), &json!(900.0))
+    );
+    assert_eq!(
+        (
+            listed[3]["connected_at_tip"].as_u64(),
+            listed[3]["served"].as_u64()
+        ),
+        (Some(3), Some(3))
+    );
+    // The second tip left a connected session unserved: no figure, and the
+    // count that says why.
+    assert_eq!(listed[4]["tip"], "c2");
+    assert!(listed[4]["last_served_milliseconds"].is_null());
+    assert_eq!(listed[4]["unserved"], 1);
+    assert!(listed[0].get("last_served_milliseconds").is_none());
+
+    // A churn phase with no warm-up tip of its own lists its churn tips,
+    // and a phase with neither lists none.
+    let block = template_churn::reports(&[(&phase(vec![]), &churn)]).remove(0);
+    assert_eq!(
+        block["tip_to_notify"]["tips"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert!(template_churn::connected_at_tip_figures(&json!({"tips": []})).is_empty());
+    assert!(template_churn::all_sessions_tip_figures(&[], &usable_work).is_empty());
+}
+
+#[test]
 fn a_failed_or_unpublished_job_table_read_is_marked_and_logged() {
     let frontend = || {
         let scrape = scraped("load-fe-0", &metrics_body(&[("initial", "full", 1)], 10));
@@ -823,8 +964,10 @@ fn an_end_read_that_could_not_publish_marks_the_phase_after_it_and_no_other() {
     let tip = |name: &str| template_churn::TipFigure {
         tip: name.to_owned(),
         height: 101,
-        all_sessions_milliseconds: Some(250.0),
-        all_sessions_unavailable_reason: None,
+        delivery: template_churn::TipDelivery::AllSessions {
+            milliseconds: Some(250.0),
+            unavailable_reason: None,
+        },
     };
 
     // Three phases of one run. The first one's end read could not publish
@@ -1801,6 +1944,7 @@ async fn a_debug_frontend_republishes_on_the_same_tip_only_when_the_node_churns(
             tips[0]["tip"],
             report["time_to_usable_work"]["tips"][0]["tip"]
         );
+        assert_eq!(tips[0]["reported_in"], "time_to_usable_work.tips");
         assert_eq!(
             tips[0]["all_sessions_milliseconds"],
             report["time_to_usable_work"]["tips"][0]["all_sessions_milliseconds"]

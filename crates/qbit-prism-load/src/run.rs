@@ -2715,7 +2715,15 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
     // read that was.
     let churn_tips: Vec<Vec<crate::template_churn::TipFigure>> = runs
         .iter()
-        .map(|phase| phase_tips(phase, &usable_work, &external_tips))
+        .map(|phase| {
+            phase_tips(
+                phase,
+                &usable_work,
+                &external_tips,
+                &collected,
+                &tip_changes,
+            )
+        })
         .collect();
     let churn_blocks = crate::template_churn::reports(
         &runs
@@ -5211,34 +5219,36 @@ pub fn population_report(
     })
 }
 
-/// The tips minted in `phase`, each with the figure `time_to_usable_work`
-/// already reports for it.
+/// The tips minted in `phase`, each with the figure the run already reports
+/// for it: the warm-up tips from `time_to_usable_work`, and a churn phase's
+/// own tips, which its driver holds apart, from that phase's tip delivery,
+/// computed here exactly as the churn section computes it.
 fn phase_tips(
     phase: &PhaseRun,
     usable_work: &Value,
     external_tips: &[crate::node::TipChange],
+    collected: &Collected,
+    tip_changes: &[crate::node::TipChange],
 ) -> Vec<crate::template_churn::TipFigure> {
-    external_tips
+    let minted: Vec<(String, u64)> = external_tips
         .iter()
         .filter(|tip| tip.monotonic >= phase.started && tip.monotonic <= phase.ended)
-        .map(|tip| {
-            let reported = usable_work["tips"]
-                .as_array()
-                .and_then(|tips| tips.iter().find(|entry| entry["tip"] == tip.hash.as_str()));
-            crate::template_churn::TipFigure {
-                tip: tip.hash.clone(),
-                height: tip.height,
-                all_sessions_milliseconds: reported
-                    .and_then(|entry| entry["all_sessions_milliseconds"].as_f64()),
-                all_sessions_unavailable_reason: match reported {
-                    Some(entry) => entry["all_sessions_unavailable_reason"]
-                        .as_str()
-                        .map(str::to_owned),
-                    None => Some("time_to_usable_work does not list this tip".to_owned()),
-                },
-            }
-        })
-        .collect()
+        .map(|tip| (tip.hash.clone(), tip.height))
+        .collect();
+    let mut tips = crate::template_churn::all_sessions_tip_figures(&minted, usable_work);
+    if let Some(churn) = &phase.churn {
+        tips.extend(crate::template_churn::connected_at_tip_figures(
+            &crate::churn::tip_delivery_over(
+                &churn.driver.tips,
+                tip_changes,
+                &collected.opened,
+                &collected.closed,
+                &collected.tips,
+                phase.ended,
+            ),
+        ));
+    }
+    tips
 }
 
 fn phase_report(

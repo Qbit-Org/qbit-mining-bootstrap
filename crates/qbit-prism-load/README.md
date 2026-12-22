@@ -722,9 +722,14 @@ longer and changes no count and no rate.
   between them, and `between_reads.seconds`, the interval that growth is
   over. See below
   for what these two reads do to a phase's `database_counters`.
-- `tip_to_notify`: the tips minted in the phase, each with the
-  `all_sessions_milliseconds` that `time_to_usable_work` already reports for
-  it, unchanged.
+- `tip_to_notify`: every tip minted in the phase, each with the figure the
+  run already reports for it, unchanged, and `reported_in` saying where. A
+  warm-up tip carries the `all_sessions_milliseconds` of
+  `time_to_usable_work.tips`, over the run's own sessions. A churn phase's
+  own tip carries the `last_served_milliseconds`, `connected_at_tip`,
+  `served`, `left_before_served` and `unserved` of that phase's
+  `tip_delivery.tips`, over the sessions connected at the tip. The two are
+  over different sessions and are not one series.
 
 Each read of the job table is a scan, and a scan can prune expired rows and
 write WAL, also when it fails half way. It is in every phase of every

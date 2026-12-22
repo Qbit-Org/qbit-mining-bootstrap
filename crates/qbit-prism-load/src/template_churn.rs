@@ -157,14 +157,93 @@ pub fn per_minute(count: Option<f64>, window_seconds: f64) -> Option<f64> {
         .map(|count| count * 60.0 / window_seconds)
 }
 
-/// One tip the phase's tip-to-notify figures belong to, as
-/// `time_to_usable_work.tips` reports it.
+/// One tip minted in a phase, with the delivery figure the run already
+/// reports for it, unchanged.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TipFigure {
     pub tip: String,
     pub height: u64,
-    pub all_sessions_milliseconds: Option<f64>,
-    pub all_sessions_unavailable_reason: Option<String>,
+    pub delivery: TipDelivery,
+}
+
+/// Where the run reports a tip's delivery, and the figure it reports there.
+/// The two kinds of tip are measured over different sessions, so each keeps
+/// its own figure under its own name.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TipDelivery {
+    /// A tip of `time_to_usable_work.tips` (the warm-up tips), over the
+    /// run's own sessions: the slowest session's time to usable work, or why
+    /// no figure covers every session.
+    AllSessions {
+        milliseconds: Option<f64>,
+        unavailable_reason: Option<String>,
+    },
+    /// A churn phase's own tip, of that phase's `tip_delivery.tips`, over
+    /// the sessions connected at the tip: the slowest served session, `None`
+    /// while any stayed unserved, and the counts it is over.
+    ConnectedAtTip {
+        last_served_milliseconds: Option<f64>,
+        connected_at_tip: u64,
+        served: u64,
+        left_before_served: u64,
+        unserved: u64,
+    },
+}
+
+/// Where a side report holds the two kinds of figure.
+pub const ALL_SESSIONS_REPORTED_IN: &str = "time_to_usable_work.tips";
+pub const CONNECTED_AT_TIP_REPORTED_IN: &str = "churn.tip_delivery.tips";
+
+/// The warm-up tips minted in a phase, as `(hash, height)`, each with the
+/// figure `time_to_usable_work` (the value of that report key) has for it.
+pub fn all_sessions_tip_figures(minted: &[(String, u64)], usable_work: &Value) -> Vec<TipFigure> {
+    minted
+        .iter()
+        .map(|(tip, height)| {
+            let reported = usable_work["tips"]
+                .as_array()
+                .and_then(|tips| tips.iter().find(|entry| entry["tip"] == tip.as_str()));
+            TipFigure {
+                tip: tip.clone(),
+                height: *height,
+                delivery: TipDelivery::AllSessions {
+                    milliseconds: reported
+                        .and_then(|entry| entry["all_sessions_milliseconds"].as_f64()),
+                    unavailable_reason: match reported {
+                        Some(entry) => entry["all_sessions_unavailable_reason"]
+                            .as_str()
+                            .map(str::to_owned),
+                        None => Some("time_to_usable_work does not list this tip".to_owned()),
+                    },
+                },
+            }
+        })
+        .collect()
+}
+
+/// A churn phase's own tips, each with the figure that phase's tip delivery
+/// (the value `churn::tip_delivery_over` returns for it, which is what the
+/// report's churn section carries) has for it.
+pub fn connected_at_tip_figures(tip_delivery: &Value) -> Vec<TipFigure> {
+    tip_delivery["tips"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            let count = |key: &str| entry[key].as_u64().unwrap_or(0);
+            TipFigure {
+                tip: entry["tip"].as_str().unwrap_or_default().to_owned(),
+                height: count("height"),
+                delivery: TipDelivery::ConnectedAtTip {
+                    last_served_milliseconds: entry["last_served_milliseconds"].as_f64(),
+                    connected_at_tip: count("connected_at_tip"),
+                    served: count("served"),
+                    left_before_served: count("left_before_served"),
+                    unserved: count("unserved"),
+                },
+            }
+        })
+        .collect()
 }
 
 /// What one phase's window measured.
@@ -468,16 +547,41 @@ impl PhaseChurn {
                 },
             },
             "tip_to_notify": {
-                "source": "unchanged, where the run already reports it: \
-                           time_to_usable_work.tips, by tip, for the tips minted in this \
-                           phase, and churn.tip_delivery.tips for a churn phase's own tips",
+                "source": "every tip minted in this phase, each with the figure the run \
+                           already reports for it, unchanged. reported_in says where: a \
+                           warm-up tip is in time_to_usable_work.tips, over the run's own \
+                           sessions, with all_sessions_milliseconds; a churn phase's own tip \
+                           is in that phase's churn section (churn.tip_delivery.tips; in a \
+                           soak, soak.churn_phases[].report.tip_delivery.tips), over the \
+                           sessions connected at the tip, with last_served_milliseconds and \
+                           the counts it is over. The two figures are over different \
+                           sessions and are not one series",
                 "unit": "milliseconds, client monotonic clock against the node's tip stamp",
-                "tips": tips.iter().map(|tip| json!({
-                    "tip": tip.tip,
-                    "height": tip.height,
-                    "all_sessions_milliseconds": tip.all_sessions_milliseconds,
-                    "all_sessions_unavailable_reason": tip.all_sessions_unavailable_reason,
-                })).collect::<Vec<_>>(),
+                "tips": tips.iter().map(|tip| match &tip.delivery {
+                    TipDelivery::AllSessions { milliseconds, unavailable_reason } => json!({
+                        "tip": tip.tip,
+                        "height": tip.height,
+                        "reported_in": ALL_SESSIONS_REPORTED_IN,
+                        "all_sessions_milliseconds": milliseconds,
+                        "all_sessions_unavailable_reason": unavailable_reason,
+                    }),
+                    TipDelivery::ConnectedAtTip {
+                        last_served_milliseconds,
+                        connected_at_tip,
+                        served,
+                        left_before_served,
+                        unserved,
+                    } => json!({
+                        "tip": tip.tip,
+                        "height": tip.height,
+                        "reported_in": CONNECTED_AT_TIP_REPORTED_IN,
+                        "last_served_milliseconds": last_served_milliseconds,
+                        "connected_at_tip": connected_at_tip,
+                        "served": served,
+                        "left_before_served": left_before_served,
+                        "unserved": unserved,
+                    }),
+                }).collect::<Vec<_>>(),
             },
         })
     }
