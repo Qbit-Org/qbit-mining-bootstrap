@@ -2534,8 +2534,8 @@ current one); `qbit_prism_carry_owner_alert` is 1 when it needs an operator.
 | `paying` | pays carry | no | This node is the only carry owner. |
 | `not_owner` | carry-free | no | The configured non-owner. |
 | `peer_unconfirmed` | carry-free | no | An owner waiting for its first live read of the peer since it started. Check `PRISM_PEER_DATABASE_URL` and the link if it lasts. After a restore or a rebuild, read [which node gives way](#which-node-gives-way) first: once the peer is read, the owner pays. |
-| `setting_pending` | carry-free | after 30 min | On a carry owner restored or rebuilt, leave `PRISM_CARRY_OWNER=false` until `carry-owner transfer`, run there without `--confirm` or `--from-height` and with every earlier coinbase tag and fee program, shows `chain_scan` ok ([which node gives way](#which-node-gives-way)). Otherwise: `carry-owner release` or `transfer` changed the journal, and `PRISM_CARRY_OWNER` was not changed to match yet. Change it and restart the frontend. |
-| `config_mismatch` | carry-free | yes | On a carry owner restored or rebuilt, leave `PRISM_CARRY_OWNER=false` until `carry-owner transfer`, run there without `--confirm` or `--from-height` and with every earlier coinbase tag and fee program, shows `chain_scan` ok ([which node gives way](#which-node-gives-way)). Otherwise: `PRISM_CARRY_OWNER` disagrees with this node's journal, not through a transfer. Fix the setting. |
+| `setting_pending` | carry-free | after 30 min | On a carry owner restored or rebuilt, leave `PRISM_CARRY_OWNER=false` until `carry-owner transfer`, run there without `--confirm` or `--from-height` and with every earlier coinbase tag and fee program, shows `chain_scan` ok with `scan.tip_height` at the network's tip ([which node gives way](#which-node-gives-way)). Otherwise: `carry-owner release` or `transfer` changed the journal, and `PRISM_CARRY_OWNER` was not changed to match yet. Change it and restart the frontend. |
+| `config_mismatch` | carry-free | yes | On a carry owner restored or rebuilt, leave `PRISM_CARRY_OWNER=false` until `carry-owner transfer`, run there without `--confirm` or `--from-height` and with every earlier coinbase tag and fee program, shows `chain_scan` ok with `scan.tip_height` at the network's tip ([which node gives way](#which-node-gives-way)). Otherwise: `PRISM_CARRY_OWNER` disagrees with this node's journal, not through a transfer. Fix the setting. |
 | `node_unidentified` | carry-free | yes | The database has no node identity, or another node's. See D1's `node-identity`. |
 | `no_journal_row` | carry-free | after start-up | Not seeded: the own-log check has not passed, the peer could not be read, or the peer holds rows of this node that own-log recovery has not restored yet. Read the frontend log. |
 | `own_journal_behind_peer` | carry-free | yes | The peer holds a newer row of this node's than this node does: a rolled-back database. Own-log recovery restores it. A carry owner rolled back this way may also lack landings its peer had not pulled: [which node gives way](#which-node-gives-way). |
@@ -6036,8 +6036,10 @@ confirmed in its own ledger pays again what the block paid, so start it with
 writes nothing and always refuses on an owner. Run it there without
 `--from-height` and with every earlier coinbase tag and fee program
 (`--also-tag`, `--also-fee-program`), since a scan without them can miss a
-block. Once its `chain_scan` check shows `"ok": true`, set `true` and restart
-every frontend; after a `carry-owner release`, step 7 of
+block. Check that the report's `scan.tip_height` is the network's tip: while
+this node's qbitd catches up, the scan passes without reading the newest
+blocks. Once its `chain_scan` check shows `"ok": true` at that tip, set `true`
+and restart every frontend; after a `carry-owner release`, step 7 of
 [which node gives way](#which-node-gives-way) says what comes first.
 
 Run `node-identity repersonalise` with `PRISM_DATABASE_URL` naming the rebuilt
@@ -6226,27 +6228,36 @@ migrated first, [rebuild it](#rebuilding-a-node-from-its-peer) if second. For
 a carry owner that gives way all the same, or that any restore or rebuild
 brings back without landings its peer had not pulled:
 
-1. Stop the node's frontends and keep a copy of its database.
-2. Before its first start, set `PRISM_CARRY_OWNER=false` on every frontend.
+1. Stop the node's frontends and keep a copy of its database before the
+   restore or the rebuild replaces it.
+2. After the restore or the rebuild, set `PRISM_CARRY_OWNER=false` on every
+   frontend, then start them.
 3. Expect the guard's alert, and leave the setting `false`.
 4. Start neither node as a single writer.
-5. `carry-owner release` ends the alert. After it, run no `carry-owner
-   transfer` with `--confirm` on either node until the ledger is reconciled.
+5. Optional: `carry-owner release` ends the alert, but then nothing alerts
+   while no node pays carry. After it, run no `carry-owner transfer` with
+   `--confirm` before step 7's check passes.
 6. If a frontend already started as the owner: set `false`, restart every
    frontend, and record every block the node found since.
-7. Set `true` again, and restart every frontend, only once `carry-owner
-   transfer --reason <text>` on that node shows `"ok": true` for its
-   `chain_scan` check. Run it without `--confirm` and without
-   `--from-height`, and pass every earlier coinbase tag and fee program
-   (`--also-tag`, `--also-fee-program`): it writes nothing, and a scan
-   without them can miss a block. After a halt that check stays false until
-   the ledger is reconciled; an owner rebuilt with the sync healthy passes it
-   once its last blocks are adopted and confirmed in its own ledger. After a
-   `release` (step 5) the setting alone pays nothing, since the journal no
-   longer claims ownership: once the check passes, first take ownership back
-   with `carry-owner transfer`, this time with `--confirm`
+7. The setting goes back to `true` only when `carry-owner transfer --reason
+   <text>` on that node shows `"ok": true` for its `chain_scan` check. Run it
+   without `--confirm` and without `--from-height`, and pass every earlier
+   coinbase tag and fee program (`--also-tag`, `--also-fee-program`): it
+   writes nothing, it refuses on an owner whatever the scan shows, and a scan
+   without them can miss a block. Check that the report's `scan.tip_height`
+   is the network's tip: while this node's qbitd catches up, the scan passes
+   without reading the newest blocks. After a halt that lost such landings
+   the check stays false until the ledger is reconciled; an owner rebuilt with
+   the sync healthy passes it once its last blocks are adopted and confirmed
+   in its own ledger, which only running frontends do. A block the other node
+   lost in an earlier halt, or a foreign block with the pool's tag, keeps it
+   false for good: safe, but no carry is paid. When the check passes: with no
+   `release` run, set `true` and restart every frontend; after a `release`
+   (step 5) the setting alone pays nothing, since the journal no longer
+   claims ownership, so first take ownership back with `carry-owner
+   transfer`, this time with `--confirm`
    ([moving the carry owner](#moving-the-carry-owner), step 3), then set
-   `true`.
+   `true` and restart every frontend.
 
 The reasons follow. Whichever node gives way, stop its frontends and keep a
 copy of its database first: no other database holds its lost landings or
