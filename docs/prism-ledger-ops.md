@@ -6175,8 +6175,8 @@ report a lost block are adoption's, on each node, for a block within its
 1,440-block lookback: `ALERT: a pool block on the active chain has no landing
 rows here and no adoptable prepared record; …`, every 10 minutes from the
 block's 60th confirmation, and `ALERT: giving up adopting a pool block …`
-when it leaves the lookback. No command lands such a block: `candidates recover` refuses a
-hash with no candidate row.
+when it leaves the lookback. No command lands such a block: `candidates
+recover` refuses a hash with no candidate row.
 
 If the owner has to give way all the same, keep a copy of its database as it
 is before the restore or the rebuild replaces it, since no other database
