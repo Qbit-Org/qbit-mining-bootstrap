@@ -418,41 +418,43 @@ async fn a_publication_after_lease_admission_refuses_at_revalidation_under_no_ca
     );
 }
 
-/// The lease decision runs before the parent and payout-revision decisions,
-/// so on a published lease a job on an older parent, or on an older payout
-/// revision of the published parent, is counted `published_lease` and under
-/// neither of theirs.
-#[tokio::test]
-async fn published_lease_precedes_parent_grace_and_payout_revision_drift() {
-    let expected = [
-        "qbit_prism_stale_job_rejections_total{cause=\"resume_expired\"} 0",
-        "qbit_prism_stale_job_rejections_total{cause=\"fee_floor\"} 0",
-        "qbit_prism_stale_job_rejections_total{cause=\"parent_grace\"} 0",
-        "qbit_prism_stale_job_rejections_total{cause=\"payout_revision\"} 0",
-        "qbit_prism_stale_job_rejections_total{cause=\"window_not_held\"} 0",
-        "qbit_prism_stale_job_rejections_total{cause=\"published_lease\"} 1",
-    ];
-    // An older parent that stale grace would otherwise credit.
+/// The six rendered samples with `published_lease` at `count` and every
+/// other cause at zero.
+fn only_published_lease(count: u32) -> Vec<String> {
+    StaleJobCause::ALL
+        .iter()
+        .map(|cause| {
+            let value = if *cause == StaleJobCause::PublishedLease {
+                count
+            } else {
+                0
+            };
+            format!(
+                "qbit_prism_stale_job_rejections_total{{cause=\"{}\"}} {value}",
+                cause.as_str()
+            )
+        })
+        .collect()
+}
+
+/// A published lease on tip 2, with tip 3 observed, and a job on tip 1: an
+/// older parent, and the published tip's immediate parent.
+async fn older_parent_job_on_a_published_lease() -> (Fixture, MiningJob<JobContext>) {
     let fixture = Fixture::new(Duration::from_secs(10)).await;
-    let old_parent = fixture.job(1, 0, "original.worker");
+    let job = fixture.job(1, 0, "original.worker");
     fixture.observe(1, true).await;
     fixture.observe(2, true).await;
     fixture.detect(3).await;
-    assert_stale_wire(
-        fixture.submit(&old_parent, true).await.unwrap_err(),
-        "stale job",
-    );
-    assert_eq!(
-        rendered_stale_causes(&fixture.coordinator.metrics),
-        expected
-    );
-    assert!(fixture.store.records.lock().unwrap().is_empty());
+    (fixture, job)
+}
 
-    // An older payout revision of the published parent.
+/// A published lease on work at payout revision 1, and a job the same parent
+/// issued at revision 0, both through the real refresh path.
+async fn older_revision_job_on_a_published_lease() -> (Fixture, MiningJob<JobContext>) {
     let fixture = Fixture::new(Duration::from_secs(10)).await;
     fixture.coordinator.refresh_once().await.unwrap();
     let worker = fixture.job(1, 0, "original.worker").context.worker.clone();
-    let old_revision = fixture
+    let job = fixture
         .coordinator
         .build_job(&worker, "00000000", 1e-12, 0.0)
         .await
@@ -461,22 +463,153 @@ async fn published_lease_precedes_parent_grace_and_payout_revision_drift() {
     fixture.coordinator.refresh_once().await.unwrap();
     let published = fixture.coordinator.prepared.read().await.clone().unwrap();
     assert_eq!(published.snapshot.payout_revision, 1);
-    assert_eq!(old_revision.context.prepared.snapshot.payout_revision, 0);
+    assert_eq!(job.context.prepared.snapshot.payout_revision, 0);
+    assert_eq!(
+        published.template["previousblockhash"],
+        job.wire.previousblockhash
+    );
     fixture.detect(2).await;
-    let mut proof = fixture.proof(&old_revision, 0);
-    proof.block_pass = false;
-    assert_stale_wire(
+    (fixture, job)
+}
+
+/// The lease decision runs before the block-only fence and the parent and
+/// payout-revision decisions, so on a published lease a job on an older
+/// parent, or on an older payout revision of the published parent, is counted
+/// `published_lease` and under neither of theirs, block-only work included.
+/// Every case but the stale-grace one would be counted by one of those
+/// decisions if the lease decision came after it; each case names which.
+#[tokio::test]
+async fn published_lease_precedes_parent_grace_and_payout_revision_drift() {
+    let mut counted = Vec::new();
+    for (case, block_only, grace) in [
+        // The parent decision would count `parent_grace`.
+        ("older parent, no stale grace", false, false),
+        // The grace check passes on the tip's immediate parent, so no other
+        // decision refuses it: stale grace does not credit on a lease.
+        ("older parent, stale grace", false, true),
+        // The block-only fence would count `parent_grace`, before any grace.
+        ("older parent, block-only", true, true),
+    ] {
+        let (fixture, mut job) = older_parent_job_on_a_published_lease().await;
+        if block_only {
+            job.wire.kind = codec::JobKind::BlockOnly;
+        }
+        assert_stale_wire(fixture.submit(&job, grace).await.unwrap_err(), "stale job");
+        assert!(fixture.store.records.lock().unwrap().is_empty());
+        counted.push((case, rendered_stale_causes(&fixture.coordinator.metrics)));
+    }
+    for (case, block_only) in [
+        // The revision decision would count `payout_revision`.
+        ("older payout revision, plain share", false),
+        // The same work as a session holds it once that payout replacement
+        // retired it (#478): the block-only fence would count
+        // `payout_revision`.
+        ("older payout revision, block-only", true),
+    ] {
+        let (fixture, mut job) = older_revision_job_on_a_published_lease().await;
+        let mut proof = fixture.proof(&job, 0);
+        if block_only {
+            job.wire.kind = codec::JobKind::BlockOnly;
+        } else {
+            proof.block_pass = false;
+        }
+        assert_stale_wire(
+            fixture
+                .coordinator
+                .submit(&job.context.worker, &job, proof, false.into())
+                .await
+                .unwrap_err(),
+            "stale job",
+        );
+        assert!(fixture.store.records.lock().unwrap().is_empty());
+        counted.push((case, rendered_stale_causes(&fixture.coordinator.metrics)));
+    }
+    let expected: Vec<_> = counted
+        .iter()
+        .map(|(case, _)| (*case, only_published_lease(1)))
+        .collect();
+    assert_eq!(counted, expected);
+}
+
+/// The fee floor is decided before the lease is taken, so a share on a
+/// published lease that fails both decisions is counted `fee_floor`.
+#[tokio::test]
+async fn fee_floor_precedes_the_published_lease_decision() {
+    let (fixture, issued) = ctv_fixture().await;
+    let metrics = fixture.coordinator.metrics.clone();
+    // A same-parent payout replacement, then a new tip observed and not yet
+    // published: the job is no longer the lease's publication.
+    fixture.store.revision.store(1, Ordering::SeqCst);
+    fixture.coordinator.refresh_once().await.unwrap();
+    fixture.detect(2).await;
+    assert!(
         fixture
             .coordinator
-            .submit(&worker, &old_revision, proof, false.into())
+            .submit_tip_view()
             .await
+            .unwrap()
+            .share_lease
+    );
+    let mut proof = fixture.proof(&issued, 0);
+    proof.block_pass = false;
+    let submit = || {
+        fixture
+            .coordinator
+            .submit(&issued.context.worker, &issued, proof.clone(), false.into())
+    };
+    let original = fixture.coordinator.readiness.read().await.ctv_fee_floor;
+    fixture.coordinator.readiness.write().await.ctv_fee_floor = Some(2000);
+    assert_stale_wire(
+        submit().await.unwrap_err(),
+        "job CTV fee is below the current relay floor",
+    );
+    assert_eq!(stale_causes(&metrics), [0., 1., 0., 0.]);
+    // Only removing the floor exposes the lease decision it preceded.
+    fixture.coordinator.readiness.write().await.ctv_fee_floor = original;
+    assert_stale_wire(submit().await.unwrap_err(), "stale job");
+    let mut expected = only_published_lease(1);
+    expected[1] = "qbit_prism_stale_job_rejections_total{cause=\"fee_floor\"} 1".into();
+    assert_eq!(rendered_stale_causes(&metrics), expected);
+    assert!(fixture.store.records.lock().unwrap().is_empty());
+}
+
+/// A share the lease admitted is still subject to the append's
+/// payout-revision fence (#675): a revision that moves after lease admission
+/// and before the append reads it refuses the share there, counted
+/// `payout_revision` and not `published_lease`.
+#[tokio::test]
+async fn a_lease_admitted_share_the_appends_revision_fence_refuses_counts_payout_revision() {
+    let fixture = Fixture::new(Duration::from_secs(10)).await;
+    let metrics = fixture.coordinator.metrics.clone();
+    fixture.observe(1, true).await;
+    fixture.detect(2).await;
+    fixture.store.revision.store(7, Ordering::SeqCst);
+    let gate = Arc::new(Gate::default());
+    *fixture.store.append_gate.lock().unwrap() = Some(gate.clone());
+    let coordinator = fixture.coordinator.clone();
+    let job = fixture.job(1, 0, "original.worker");
+    let mut proof = fixture.proof(&job, 0);
+    proof.block_pass = false;
+    let submitted = tokio::spawn(async move {
+        coordinator
+            .submit(&job.context.worker, &job, proof, false.into())
+            .await
+    });
+    // The lease admitted the share at revision 7 and its append is running.
+    timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    fixture.store.revision.store(8, Ordering::SeqCst);
+    gate.release.notify_one();
+    assert_stale_wire(
+        timeout(Duration::from_secs(5), submitted)
+            .await
+            .unwrap()
+            .unwrap()
             .unwrap_err(),
         "stale job",
     );
-    assert_eq!(
-        rendered_stale_causes(&fixture.coordinator.metrics),
-        expected
-    );
+    assert_eq!(stale_causes(&metrics), [0., 0., 0., 1.]);
     assert!(fixture.store.records.lock().unwrap().is_empty());
 }
 
