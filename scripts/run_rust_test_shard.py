@@ -22,9 +22,10 @@ states. The numbers are true of those runs only. To renew them, download the
     python3 scripts/run_rust_test_shard.py --refresh-durations <log> [<log> ...]
 
 Each command prints one `rust-test-shard-duration:` line, which the shard log
-keeps. A command's seconds include whatever it had to build first, so each
-shard runs its heaviest target first: the build the shard's targets share
-then lands on a target that keeps its shard.
+keeps. A command's seconds include whatever it had to build first, and a
+shard runs its targets by name: the build the shard's targets share lands on
+the first of them, so a weight can hold a build that another target pays
+after the next refresh.
 
 Failures. Every command of the shard runs. The failures are printed together
 at the end and the exit status is that of the first failing command.
@@ -420,15 +421,13 @@ def plan_shards(metadata: dict, count: int, durations: Durations, gated: set[tup
         lightest = min(range(count), key=lambda shard: (loads[shard], shard))
         loads[lightest] += durations.weight(target)
         shards[lightest].append(target)
-    # Each shard runs its heaviest target first and the rest by name. The
-    # first command builds what the whole shard shares, and its seconds say
-    # so; the heaviest targets never share a shard, so that build stays on
-    # the same few targets from one refresh to the next.
-    ordered = []
-    for shard in shards:
-        first = min(shard, key=lambda target: (-durations.weight(target), target), default=None)
-        ordered.append([target for target in [first] if target] + sorted(set(shard) - {first}))
-    return Plan(ordered, loads, selection, durations)
+    # A shard runs its targets by name, as it always has. Running each
+    # shard's heaviest target first was tried, to keep the build a shard
+    # shares on one target: in both CI runs that did so, live_regtest ran
+    # first in its shard and its weighted_recipients tests took their slow
+    # path (about 200 s more), against 3 of 17 runs in name order. No cause
+    # was found, so the order stays the one that was measured.
+    return Plan([sorted(shard) for shard in shards], loads, selection, durations)
 
 
 def target_commands(targets: list[Target]) -> list[tuple[Target, str, list[str]]]:

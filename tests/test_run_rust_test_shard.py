@@ -394,14 +394,17 @@ class RustTestShardTests(unittest.TestCase):
         # target heavier than another.
         self.assertLessEqual(max(loads) - min(loads), max(durations.seconds.values()))
         self.assertEqual(durations.weight(("qbit-prism-server", "test", "new_0")), durations.default)
-        # Each shard runs its heaviest target first, which carries the build
-        # the shard shares, and the rest by name.
+        # A shard runs its targets by name, the order every measured run
+        # used: live_regtest's timing-sensitive tests ran slower in the two
+        # runs that put it first in its shard.
         for index, shard in enumerate(plan.shards):
-            self.assertEqual(shard[0], heaviest[[owners[target] for target in heaviest].index(index)])
-            self.assertEqual(shard[1:], sorted(shard[1:]))
-            first = shard_commands(plan, index)[0]
-            self.assertEqual((first[4], first[5][2:]), shard[0][:2])
-            self.assertIn(first[6], (shard[0][2], "--"))
+            self.assertEqual(shard, sorted(shard))
+            ordinary = [command for command in shard_commands(plan, index) if "--ignored" not in command]
+            self.assertEqual(
+                [(command[4], command[5][2:], command[6]) for command in ordinary],
+                [(package, kind, "--" if kind == "lib" else name) for package, kind, name in shard],
+            )
+        self.assertNotEqual(plan.shards[owners[heaviest[0]]][0], heaviest[0])
         self.assertLessEqual(
             max(loads) - min(loads), 0.1 * sum(loads) / count,
             "the checked-in weights no longer balance: refresh them",
