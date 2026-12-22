@@ -15,7 +15,7 @@
 //! unknown with the reason, and so does a total that would need it; a run
 //! without churn reads a real zero.
 
-use crate::measure::{self, AckSplit, CounterDelta, JobTableReading, MetricsScrape};
+use crate::measure::{self, AckSplit, CounterDelta, JobTableRead, MetricsScrape};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -174,8 +174,49 @@ pub struct PhaseChurn {
     pub window_seconds: f64,
     pub node: NodeChanges,
     pub frontends: Vec<FrontendCounters>,
-    pub job_table_start: Result<JobTableReading, String>,
-    pub job_table_end: Result<JobTableReading, String>,
+    /// The read before the phase's database counters were first read.
+    pub job_table_start: JobTableRead,
+    /// The read after they were last read.
+    pub job_table_end: JobTableRead,
+    /// Why the read before this one in the run (the previous phase's end
+    /// read) may have left its WAL to be counted in this phase; `None` when
+    /// it published its statistics, or when this is the first phase.
+    pub earlier_read_leak: Option<String>,
+}
+
+/// Which of a phase's `database_counters` the job-table reads are kept out
+/// of, and which they are not.
+const COUNTERS_KEPT_CLEAN: &str =
+    "database_counters.wal.records, .bytes and .full_page_images: the WAL each scan wrote is \
+     counted by the scan's own backend, which publishes it before the phase's first counter \
+     read (the start read) or after its last (the end read)";
+const COUNTERS_NOT_KEPT_CLEAN: &str =
+    "database_counters.wal.writes, .syncs and their times, because the WAL writer or a \
+     committing backend can write and sync a scan's WAL after the phase began; and \
+     database_counters.checkpoints' write and sync times, because a checkpoint during the phase \
+     writes the pages a scan dirtied. Between phases a scan also prunes expired job rows that \
+     the server or autovacuum would otherwise have pruned inside the next phase, so a phase can \
+     show fewer WAL records and full-page images than the same phase run by a harness without \
+     these reads";
+
+/// What the harness logs when a read of the job table at a phase boundary
+/// failed or could not publish its statistics; empty for a clean read.
+/// `which` is `start` or `end`.
+pub fn read_warnings(phase: &str, which: &str, read: &JobTableRead) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Err(reason) = &read.reading {
+        warnings.push(format!(
+            "qbit-prism-load: {phase}: the {which} read of the job table failed, so the phase's \
+             template_churn.job_table has no {which} figure and no growth: {reason}"
+        ));
+    }
+    if let Some(reason) = read.leak_reason(&format!("the {which}")) {
+        warnings.push(format!(
+            "qbit-prism-load: {phase}: {reason}; the affected phase's WAL records, bytes and \
+             full-page images cannot be shown free of it and its template_churn block says so"
+        ));
+    }
+    warnings
 }
 
 const WINDOW_CLOCK: &str =
@@ -201,6 +242,22 @@ impl PhaseChurn {
                 &frontend.template_republications,
             )
         }))
+    }
+
+    /// Why this phase's WAL records, bytes and full-page images cannot be
+    /// shown free of the job-table reads, or `None` when they can: the read
+    /// before the phase, or the one before that, did not publish its own
+    /// statistics, so the WAL its scan wrote may be counted in this phase.
+    /// This phase's end read is the next phase's concern, and is carried to
+    /// it as [`PhaseChurn::earlier_read_leak`].
+    pub fn counters_leak_reason(&self) -> Option<String> {
+        let reasons: Vec<String> = self
+            .earlier_read_leak
+            .iter()
+            .cloned()
+            .chain(self.job_table_start.leak_reason("this phase's start"))
+            .collect();
+        (!reasons.is_empty()).then(|| reasons.join("; "))
     }
 
     /// The frontends' job deliveries, summed; see [`total`].
@@ -266,7 +323,7 @@ impl PhaseChurn {
                 })
                 .collect::<Vec<_>>()
         };
-        let growth = match (&self.job_table_start, &self.job_table_end) {
+        let growth = match (&self.job_table_start.reading, &self.job_table_end.reading) {
             (Ok(start), Ok(end)) => json!({
                 "rows": end.rows - start.rows,
                 "total_relation_bytes": end.total_relation_bytes - start.total_relation_bytes,
@@ -275,7 +332,16 @@ impl PhaseChurn {
         };
         let table_reason = [&self.job_table_start, &self.job_table_end]
             .into_iter()
-            .find_map(|reading| reading.as_ref().err());
+            .find_map(|read| read.reading.as_ref().err());
+        let read_json = |read: &JobTableRead| {
+            json!({
+                "read": read.reading.is_ok(),
+                "unavailable_reason": read.reading.as_ref().err(),
+                "statistics_published": read.statistics_published.is_ok(),
+                "statistics_unpublished_reason": read.statistics_published.as_ref().err(),
+            })
+        };
+        let leak = self.counters_leak_reason();
         json!({
             "definition": "what a template that changes on an unchanged tip cost in this phase; \
                            it measures and does not judge, and no gate reads it",
@@ -302,9 +368,9 @@ impl PhaseChurn {
                          however fast the node changes. It is the count the server labels \
                          template, which is not exactly the republications the node's \
                          changes caused, in either direction. It can miss some: the server \
-                         names a new tip, a payout revision, changed balances, a reanchor, \
-                         new shares and a fee change ahead of template when several inputs \
-                         changed on one poll, so a changed template that coincided with one \
+                         names a writer timeline change, a new tip, a payout revision, \
+                         changed balances, a reanchor, new shares and a fee change ahead of \
+                         template when several inputs changed on one poll, so a changed template that coincided with one \
                          of them is counted under that trigger (refreshes_by_trigger has \
                          them all). It can hold others: the server gives the same label to \
                          a refresh for a template that aged past its maximum age and to one \
@@ -332,15 +398,27 @@ impl PhaseChurn {
                 "unit": "rows, and bytes of heap, indexes and TOAST",
                 "note": "the table at two instants. Growth is rows inserted less rows expired \
                          between them, and deleting rows need not shrink the relation, so \
-                         neither is rows written. Each read is a scan of the table; it runs \
-                         before the phase's database_counters are first read and after they \
-                         are last read, and on PostgreSQL 15 or later publishes its own \
-                         statistics before it returns, so it is in no phase's WAL or \
-                         checkpoint figures",
-                "start": self.job_table_start.as_ref().ok(),
-                "end": self.job_table_end.as_ref().ok(),
+                         neither is rows written",
+                "start": self.job_table_start.reading.as_ref().ok(),
+                "end": self.job_table_end.reading.as_ref().ok(),
                 "growth": growth,
                 "unavailable_reason": table_reason,
+                "reads": {
+                    "note": "each read is a scan of the table, which can prune expired rows \
+                             and write WAL, also when it fails half way. It runs before the \
+                             phase's database_counters are first read and after they are last \
+                             read, ends its own transaction and publishes its backend's \
+                             statistics before it returns (pg_stat_force_next_flush(), \
+                             PostgreSQL 15 and later)",
+                    "start": read_json(&self.job_table_start),
+                    "end": read_json(&self.job_table_end),
+                },
+                "phase_database_counters": {
+                    "kept_clean_of_the_reads": COUNTERS_KEPT_CLEAN,
+                    "not_kept_clean_of_the_reads": COUNTERS_NOT_KEPT_CLEAN,
+                    "clean_of_job_table_reads": leak.is_none(),
+                    "unavailable_reason": leak,
+                },
             },
             "tip_to_notify": {
                 "source": "unchanged, where the run already reports it: \

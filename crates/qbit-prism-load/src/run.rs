@@ -1815,14 +1815,19 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
         // last database read: the node's changes, the frontends' counters
         // and the job table are all read over it. The job table is scanned
         // before the phase's own counters are read here, and after them at
-        // its end (`measure::phase_database_start` and `_end`), so the scan
-        // is in no preset's WAL, checkpoint or statement figures.
+        // its end. `measure::phase_database_start` and `_end` are the only
+        // way to that scan, so it cannot be placed between the two counter
+        // reads, and its WAL records, bytes and full-page images are in no
+        // preset's figures.
         let churn_window_opened = Instant::now();
         let measure::PhaseDatabaseStart {
             job_table: job_table_start,
             statements_reset,
             counters: counters_before,
         } = measure::phase_database_start(&side).await;
+        for warning in crate::template_churn::read_warnings(&plan.name, "start", &job_table_start) {
+            eprintln!("{warning}");
+        }
         let mut before_scrapes = Vec::new();
         for child in &frontends {
             before_scrapes
@@ -1998,6 +2003,9 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
             counters: counters_after,
             job_table: job_table_end,
         } = measure::phase_database_end(&side).await;
+        for warning in crate::template_churn::read_warnings(&plan.name, "end", &job_table_end) {
+            eprintln!("{warning}");
+        }
         let churn_window_closed = Instant::now();
         // Its totals are the phase's only if the phase's reset took, on the
         // server that is still the primary.
@@ -2110,6 +2118,14 @@ async fn run_inner(args: &Args, ctx: RunContext) -> Result<i32> {
                     .collect(),
                 job_table_start,
                 job_table_end,
+                // The read before this phase's start read is the previous
+                // phase's end read.
+                earlier_read_leak: runs.last().and_then(|previous| {
+                    previous
+                        .template_churn
+                        .job_table_end
+                        .leak_reason("the previous phase's end")
+                }),
             },
             append_call,
             database_counters: measure::database_delta(&counters_before, &counters_after),

@@ -1211,63 +1211,130 @@ const JOB_TABLE_STATEMENT_TIMEOUT_SECONDS: u64 = 10;
 /// included, before it gives up on a connection that does not answer.
 const JOB_TABLE_READ_LIMIT: Duration = Duration::from_secs(JOB_TABLE_STATEMENT_TIMEOUT_SECONDS + 5);
 
-/// Read [`JobTableReading`], or say why it is unknown.
+/// One read of the job table at a phase boundary: what it read, and whether
+/// its own traces were put out of the phases' way.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobTableRead {
+    /// The reading, or why there is none.
+    pub reading: std::result::Result<JobTableReading, String>,
+    /// `Ok` when the read's backend published its statistics before the
+    /// read returned, so the WAL its scan wrote is already in `pg_stat_wal`
+    /// and cannot be counted in a later phase. `Err` says why that is not
+    /// known to have happened: the WAL records, bytes and full-page images
+    /// of the scan may then surface in the `database_counters` of the phase
+    /// that follows the read. A read whose scan failed can still be `Ok`
+    /// here: a cancelled scan has pruned what it reached.
+    pub statistics_published: std::result::Result<(), String>,
+}
+
+impl JobTableRead {
+    /// Why the phase that follows this read cannot be shown free of it, or
+    /// `None` when it can.
+    pub fn leak_reason(&self, which: &str) -> Option<String> {
+        self.statistics_published.as_ref().err().map(|reason| {
+            format!(
+                "{which} read of the job table did not publish its own statistics ({reason}), \
+                 so the WAL its scan wrote may be counted in the phase that follows it"
+            )
+        })
+    }
+}
+
+/// Read [`JobTableRead`]. Private on purpose: the only callers are
+/// [`phase_database_start`] and [`phase_database_end`], which fix where the
+/// read sits against a phase's counters, so no caller can put it between a
+/// phase's two counter reads.
 ///
-/// The read is a scan, and a scan can prune expired rows and write WAL. Two
-/// things keep that out of every phase's `database_counters`
-/// ([`phase_database_start`], [`phase_database_end`]): it is never run
-/// between a phase's two counter reads, and it publishes its own backend's
-/// statistics before it returns (`pg_stat_force_next_flush()`, PostgreSQL 15
-/// and later), where PostgreSQL would otherwise publish them up to ten
-/// seconds later, inside the phase that follows. The count, the size and
-/// the flush are one transaction on one connection, bounded by the server's
+/// The read is a scan, and a scan can prune expired rows and write WAL,
+/// also when it is cancelled half way. Whatever the scan did, the read ends
+/// its own transaction and waits for that, then publishes its backend's
+/// statistics (`pg_stat_force_next_flush()`, PostgreSQL 15 and later) and
+/// waits for that too, where PostgreSQL would otherwise publish them up to
+/// ten seconds later, inside the phase that follows. Nothing is left to a
+/// connection being dropped. The scan is bounded by the server's
 /// `statement_timeout`.
-pub async fn job_table(pool: &PgPool) -> std::result::Result<JobTableReading, String> {
+async fn job_table(pool: &PgPool) -> JobTableRead {
     let read = async {
-        let mut tx = pool.begin().await?;
-        sqlx::query(&format!(
-            "SET LOCAL statement_timeout = '{JOB_TABLE_STATEMENT_TIMEOUT_SECONDS}s'"
-        ))
-        .execute(&mut *tx)
-        .await?;
-        let row = sqlx::query(
-            "SELECT (SELECT count(*) FROM qbit_prism_jobs)::bigint AS rows, \
-                    pg_total_relation_size('qbit_prism_jobs')::bigint AS bytes, \
-                    clock_timestamp() AS read_at",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        let reading = JobTableReading {
-            rows: row.try_get("rows")?,
-            total_relation_bytes: row.try_get("bytes")?,
-            read_at: row.try_get("read_at")?,
+        let mut connection = match pool.acquire().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                let reason = format!("no connection for the read: {error}");
+                return JobTableRead {
+                    reading: Err(format!("qbit_prism_jobs could not be read: {reason}")),
+                    // Nothing ran, so nothing is pending.
+                    statistics_published: Ok(()),
+                };
+            }
         };
-        // Last, so a server without the function (before PostgreSQL 15)
-        // costs only the flush: the reading is already taken, and the
-        // transaction wrote nothing to roll back.
-        let flushed = sqlx::query("SELECT pg_stat_force_next_flush()")
-            .execute(&mut *tx)
-            .await
-            .is_ok();
-        if flushed {
-            tx.commit().await?;
+        let scan = async {
+            sqlx::query("BEGIN READ ONLY")
+                .execute(&mut *connection)
+                .await?;
+            sqlx::query(&format!(
+                "SET LOCAL statement_timeout = '{JOB_TABLE_STATEMENT_TIMEOUT_SECONDS}s'"
+            ))
+            .execute(&mut *connection)
+            .await?;
+            let row = sqlx::query(
+                "SELECT (SELECT count(*) FROM qbit_prism_jobs)::bigint AS rows, \
+                        pg_total_relation_size('qbit_prism_jobs')::bigint AS bytes, \
+                        clock_timestamp() AS read_at",
+            )
+            .fetch_one(&mut *connection)
+            .await?;
+            Ok::<_, sqlx::Error>(JobTableReading {
+                rows: row.try_get("rows")?,
+                total_relation_bytes: row.try_get("bytes")?,
+                read_at: row.try_get("read_at")?,
+            })
         }
-        Ok::<_, sqlx::Error>(reading)
+        .await;
+        // End the transaction here and wait for it, whatever the scan did:
+        // a transaction left to be rolled back when its connection is
+        // dropped would end, and publish, at a time of the pool's choosing.
+        let ended = sqlx::query(if scan.is_ok() { "COMMIT" } else { "ROLLBACK" })
+            .execute(&mut *connection)
+            .await;
+        // Then the backend's statistics, as a statement of its own: they go
+        // out when it completes.
+        let published = match ended {
+            Ok(_) => sqlx::query("SELECT pg_stat_force_next_flush()")
+                .execute(&mut *connection)
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("pg_stat_force_next_flush() failed: {error}")),
+            Err(error) => Err(format!(
+                "the read's transaction could not be ended: {error}"
+            )),
+        };
+        if published.is_err() {
+            // A connection in an unknown state does not go back to the pool.
+            let _ = connection.close().await;
+        }
+        JobTableRead {
+            reading: scan.map_err(|error| format!("qbit_prism_jobs could not be read: {error}")),
+            statistics_published: published,
+        }
     };
     match tokio::time::timeout(JOB_TABLE_READ_LIMIT, read).await {
-        Ok(Ok(reading)) => Ok(reading),
-        Ok(Err(error)) => Err(format!("qbit_prism_jobs could not be read: {error}")),
-        Err(_) => Err(format!(
-            "qbit_prism_jobs was not read within {} s",
-            JOB_TABLE_READ_LIMIT.as_secs()
-        )),
+        Ok(read) => read,
+        Err(_) => {
+            let reason = format!(
+                "the read did not finish within {} s",
+                JOB_TABLE_READ_LIMIT.as_secs()
+            );
+            JobTableRead {
+                reading: Err(format!("qbit_prism_jobs could not be read: {reason}")),
+                statistics_published: Err(reason),
+            }
+        }
     }
 }
 
 /// What a phase reads from the database before it is driven.
 #[derive(Clone, Debug)]
 pub struct PhaseDatabaseStart {
-    pub job_table: std::result::Result<JobTableReading, String>,
+    pub job_table: JobTableRead,
     /// Whether `pg_stat_statements` was reset; see [`reset_statement_stats`].
     pub statements_reset: bool,
     pub counters: DatabaseCounters,
@@ -1276,8 +1343,7 @@ pub struct PhaseDatabaseStart {
 /// The database reads that open a phase, in the one order that keeps the
 /// harness's own job-table scan out of the phase's figures: the scan first,
 /// then the statement reset and the counters the phase's deltas start from.
-/// The run takes all three from here and reads none of them itself, so the
-/// order cannot drift between presets.
+/// The job-table read can be made only here and in [`phase_database_end`].
 pub async fn phase_database_start(pool: &PgPool) -> PhaseDatabaseStart {
     let job_table = job_table(pool).await;
     let statements_reset = reset_statement_stats(pool).await;
@@ -1293,7 +1359,7 @@ pub async fn phase_database_start(pool: &PgPool) -> PhaseDatabaseStart {
 #[derive(Clone, Debug)]
 pub struct PhaseDatabaseEnd {
     pub counters: DatabaseCounters,
-    pub job_table: std::result::Result<JobTableReading, String>,
+    pub job_table: JobTableRead,
 }
 
 /// The database reads that close a phase, the mirror of
