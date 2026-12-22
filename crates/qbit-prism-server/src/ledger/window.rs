@@ -1500,6 +1500,22 @@ impl Ledger {
         // Owned with the build admission from here on: a refresh cancelled at
         // the COMMIT drops these rows on a blocking thread, as a decode does.
         let rows = completion.own(prior_balance_rows(&mut tx, prior_sql).await?);
+        // #478: the carry-forward debt gauge is set here, while
+        // SETTLEMENT_LOCK is still held, from the rows read under it. Every
+        // balance change takes that lock and sets the gauge once it has
+        // committed (`divergence.rs`), so none can set a newer debt before
+        // this one; set after the decode below, which holds no lock, this
+        // older debt could replace a confirmation's until the next refresh.
+        // It is a reading of committed balances whether or not the COMMIT,
+        // the decode or the window read then succeeds. Carry-free work
+        // reads no balances, so it says nothing about the debt; the gauge is
+        // read from canonical balances only.
+        if prior_sql == PRIOR_BALANCE_SQL {
+            let debt = balance_rows_debt(&rows)?;
+            if let Some(metrics) = self.metrics.as_deref() {
+                metrics.record_carry_forward_debt(debt);
+            }
+        }
         // The anchor ends here. Nothing below reads the database before the
         // window read's own transaction: the balances are decoded from the
         // rows read above, under both locks and after the revision, so they
@@ -1513,38 +1529,15 @@ impl Ledger {
         drop(order);
         #[cfg(test)]
         let decode_hook = self.snapshot_decode_hook.lock().unwrap().clone();
-        // #478: every account's debt, summed on the decoding thread, for the
-        // carry-forward debt gauge.
-        let debt = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
-        let debt_sum = debt.clone();
         let prior_balances = rows
             .map_anyhow(move |rows| {
                 #[cfg(test)]
                 if let Some(hook) = decode_hook {
                     hook("balances");
                 }
-                let balances = decode_prior_balances(rows)?;
-                let sum: i128 = balances
-                    .iter()
-                    .map(|balance| (-balance.balance_sats).max(0))
-                    .sum();
-                debt_sum.store(
-                    u64::try_from(sum).unwrap_or(u64::MAX - 1),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                Ok(balances)
+                decode_prior_balances(rows)
             })
             .await?;
-        let debt = debt.load(std::sync::atomic::Ordering::Relaxed);
-        // Carry-free work reads no balances, so it says nothing about the
-        // debt; the gauge is read from canonical balances only.
-        if let Some(metrics) = self
-            .metrics
-            .as_deref()
-            .filter(|_| debt != u64::MAX && prior_sql == PRIOR_BALANCE_SQL)
-        {
-            metrics.record_carry_forward_debt(debt);
-        }
         // Ledger rows are immutable and later commits receive a timestamp
         // strictly greater than this anchor. The ordering barrier was
         // released above, before the decode and before scanning a potentially
@@ -1752,6 +1745,26 @@ async fn prior_balance_rows(
     sql: &'static str,
 ) -> Result<Vec<PgRow>, sqlx::Error> {
     sqlx::query(sql).fetch_all(&mut **tx).await
+}
+
+/// Every account's debt (#478), summed from the balance rows as read, for
+/// the anchor, which holds its locks while this runs. A balance arrives as
+/// text and only a negative one owes, so this looks at one column of each
+/// row and parses only the balances in debt; the rest of the decode waits
+/// until the locks are released.
+fn balance_rows_debt(rows: &[PgRow]) -> Result<u64> {
+    let Some(first) = rows.first() else {
+        return Ok(0);
+    };
+    let balance = sqlx::Column::ordinal(first.try_column("balance")?);
+    let mut debt = 0u128;
+    for row in rows {
+        let text: &str = row.try_get(balance)?;
+        if text.starts_with('-') {
+            debt = debt.saturating_add(text.parse::<i128>()?.unsigned_abs());
+        }
+    }
+    Ok(u64::try_from(debt).unwrap_or(u64::MAX))
 }
 
 fn decode_prior_balances(rows: Vec<PgRow>) -> Result<Vec<CarryForwardBalance>> {

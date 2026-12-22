@@ -3,6 +3,7 @@
 //! (#968). Real PostgreSQL; each test owns a disposable database.
 use super::*;
 use crate::ledger_test_database as database;
+use crate::metrics::Metrics;
 use futures_util::future::LocalBoxFuture;
 use qbit_prism_test_gate as gate;
 use std::sync::{Arc, Condvar, Mutex};
@@ -164,6 +165,42 @@ fn prior(balance_sats: i128) -> CarryForwardBalance {
     }
 }
 
+/// The account [`seed_owing`] adds, which sorts before [`prior`].
+fn owing(debt_sats: i128) -> CarryForwardBalance {
+    CarryForwardBalance {
+        recipient_id: "owing".into(),
+        order_key: "owing".into(),
+        p2mr_program_hex: "33".repeat(32),
+        balance_sats: -debt_sats,
+    }
+}
+
+async fn seed_owing(pool: &PgPool, debt_sats: i64) -> Result<()> {
+    sqlx::query("INSERT INTO qbit_payout_carry_forward_current(miner_id,payout_order_key,p2mr_program,balance_sats,active_row_count) VALUES('owing','owing',decode(repeat('33',32),'hex'),-$1::numeric,1)")
+        .bind(debt_sats)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// A copy of `ledger` that records to `metrics`, and what its carry-forward
+/// debt gauge reads: -1 until something sets it.
+fn with_metrics(ledger: &Ledger) -> (Ledger, Arc<Metrics>) {
+    let metrics = Arc::new(Metrics::default());
+    let mut source = ledger.clone();
+    source.metrics = Some(metrics.clone());
+    (source, metrics)
+}
+
+fn debt_gauge(metrics: &Metrics) -> Result<f64> {
+    Ok(metrics
+        .render()
+        .lines()
+        .find_map(|line| line.strip_prefix("qbit_prism_carry_forward_debt_sats "))
+        .context("the carry-forward debt gauge is not rendered")?
+        .parse()?)
+}
+
 async fn seed_prior(pool: &PgPool, balance: &str) -> Result<()> {
     sqlx::query("INSERT INTO qbit_payout_carry_forward_current(miner_id,payout_order_key,p2mr_program,balance_sats,active_row_count) VALUES('prior','prior',decode(repeat('22',32),'hex'),$1::numeric,1)")
         .bind(balance)
@@ -291,6 +328,73 @@ async fn the_decoded_balances_are_those_read_under_the_anchor() -> Result<()> {
                 next.payout_revision == revision + 1
                     && next.prior_balances == vec![prior(67890)]
                     && next.anchor_ms > snapshot.anchor_ms
+            );
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_debt_gauge_is_set_before_the_anchor_releases_its_locks() -> Result<()> {
+    with_anchor_ledger(gate::site!(), |ledger| {
+        Box::pin(async move {
+            seed_prior(&ledger.pool, "12345").await?;
+            seed_owing(&ledger.pool, 700).await?;
+            let (source, metrics) = with_metrics(ledger);
+            ensure!(debt_gauge(&metrics)? == -1.);
+            let commit = HeldCommit::install(&ledger.pool).await?;
+            let decode = HeldDecode::install(ledger);
+            let snapshot =
+                AbortOnDropHandle::new(tokio::spawn(async move { source.snapshot(100).await }));
+            commit.entered(&ledger.pool).await?;
+            // Inside the COMMIT every lock is still held and nothing is
+            // decoded, and the gauge already reads the debt of the rows read
+            // under those locks.
+            let under_locks = debt_gauge(&metrics)?;
+            ensure!(
+                under_locks == 700.,
+                "the debt gauge read {under_locks} while the anchor still held its locks"
+            );
+            commit.release().await?;
+            decode.entered().await?;
+            // What a confirmation that commits during the decode sets
+            // (`divergence.rs`): the anchor's older debt must not replace it.
+            metrics.record_carry_forward_debt(900);
+            decode.release();
+            let snapshot = timeout(BOUND, snapshot).await???;
+            ensure!(
+                snapshot.prior_balances == vec![owing(700), prior(12345)],
+                "{:?}",
+                snapshot.prior_balances
+            );
+            let after = debt_gauge(&metrics)?;
+            ensure!(
+                after == 900.,
+                "the debt gauge read {after} after the decode, not the newer debt set during it"
+            );
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_failed_decode_leaves_the_debt_gauge_at_its_anchors_debt() -> Result<()> {
+    with_anchor_ledger(gate::site!(), |ledger| {
+        Box::pin(async move {
+            // One account owes; the other's balance is read and is more than
+            // an i128 holds, so the decode after the COMMIT fails.
+            seed_owing(&ledger.pool, 700).await?;
+            seed_prior(&ledger.pool, "10000000000000000000000000000000000000000").await?;
+            let (source, metrics) = with_metrics(ledger);
+            ensure!(source.snapshot(100).await.is_err());
+            // As after an anchor whose window read then failed: the anchor
+            // committed, and the gauge reads the debt it read.
+            let failed = debt_gauge(&metrics)?;
+            ensure!(
+                failed == 700.,
+                "the debt gauge read {failed} after a failed decode"
             );
             Ok(())
         })
