@@ -19,16 +19,22 @@ from unittest import mock
 from scripts import run_rust_test_shard as runner
 from scripts.run_rust_test_shard import (
     COMPACT_SCALE, DURATION_LINE, DURATIONS_PATH, IGNORED, IGNORED_CARGO_ARGUMENTS, RETRY_LIMIT, RUN_LINE,
-    Durations, failed_tests, fold_retry_manifest, key, load_durations, main, plan_shards, refresh_durations,
-    retry_command, run_command, shard_commands, workspace_targets,
+    TEST_TIME_BUILDS, Durations, build_commands, failed_tests, fold_retry_manifest, freshen, key, load_durations,
+    main, plan_shards, refresh_durations, retry_command, run_command, shard_commands, target_commands,
+    workspace_targets,
 )
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# The real one: the tests below replace subprocess.run where the runner calls it.
+REAL_POPEN = subprocess.Popen
 NATIVE_SCRIPT = ROOT / "test" / "prism-native-tests.sh"
 CARGO_MANIFEST = ROOT / "Cargo.toml"
 # A gated list for the fixture below: one line, naming a target it has.
 FIXTURE_GATED = "core::test::a_gated_case\n"
+# What the fixture's checkout answers when asked what it is.
+FIXTURE_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+FIXTURE_COMPILER = "rustc 1.98.1 (48a229cea 2026-09-01)\nbinary: rustc\nhost: x86_64-unknown-linux-gnu\nrelease: 1.98.1"
 # The cargo arguments of the scale test's explicit run, beyond its target's.
 SCALE_PROFILE = IGNORED_CARGO_ARGUMENTS[COMPACT_SCALE]
 
@@ -179,11 +185,11 @@ def durations_document(seconds=None, default=20):
 
 @contextlib.contextmanager
 def shard_environment(metadata, gated=FIXTURE_GATED, durations=None, summary=False, environment=None):
-    """Run `main` against a metadata fixture, with the two data files in a temporary directory.
+    """Run `main` against a metadata fixture, with the data files and the checkout's root in a temporary directory.
 
     `run` is called for every command of a shard, with the command and the
     options the runner starts it with, and returns what the command does (see
-    ended()).
+    ended()); `tool` is called for cargo's own work (a build, a fetch).
     """
     with tempfile.TemporaryDirectory() as directory:
         durations_path = Path(directory) / "durations.json"
@@ -195,12 +201,23 @@ def shard_environment(metadata, gated=FIXTURE_GATED, durations=None, summary=Fal
         if summary:
             environment["GITHUB_STEP_SUMMARY"] = str(Path(directory) / "summary.md")
         output = io.StringIO()
+        root = Path(directory) / "checkout"
+        root.mkdir()
+
+        def answer(command, **options):
+            if command[:2] == ["cargo", "metadata"]:
+                return json.dumps(metadata)
+            return {"git": FIXTURE_TREE, "rustc": FIXTURE_COMPILER}[command[0]] + "\n"
+
         run = mock.Mock(return_value=ended())
         with (
             mock.patch.dict("os.environ", environment),
             mock.patch.object(runner, "DURATIONS_PATH", durations_path),
             mock.patch.object(runner, "GATED_LIST_PATH", gated_path),
-            mock.patch.object(runner.subprocess, "check_output", return_value=json.dumps(metadata)) as check_output,
+            mock.patch.object(runner, "ROOT", root),
+            mock.patch.object(runner, "PREBUILT_PATH", root / "target" / "prism-test-binaries.json"),
+            mock.patch.object(runner.subprocess, "check_output", side_effect=answer) as check_output,
+            mock.patch.object(runner.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=b"")) as tool,
             mock.patch.object(runner.subprocess, "Popen",
                               side_effect=lambda command, **options: FakeProcess(run(command, **options), command, options)),
             contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()),
@@ -208,9 +225,49 @@ def shard_environment(metadata, gated=FIXTURE_GATED, durations=None, summary=Fal
             if not summary:
                 os.environ.pop("GITHUB_STEP_SUMMARY", None)
             yield mock.Mock(
-                run=run, check_output=check_output, output=output, durations=durations_path,
-                summary=Path(directory) / "summary.md", directory=Path(directory),
+                run=run, tool=tool, check_output=check_output, output=output, durations=durations_path,
+                summary=Path(directory) / "summary.md", directory=Path(directory), root=root,
             )
+
+
+def cargo_messages(metadata: dict, root: Path, command: list[str]) -> bytes:
+    """The JSON messages of one `cargo test --no-run` build command, with the files cargo would have left.
+
+    A library gives an rlib and a test binary, a binary the program and a
+    test binary, a test or bench a test binary, an example the program.
+    """
+    if command[1] != "test":
+        return b""
+    package = next(package for package in metadata["packages"] if package["name"] == command[command.index("-p") + 1])
+    profile = command[command.index("--profile") + 1] if "--profile" in command else "debug"
+    only = command[command.index("--test") + 1] if "--test" in command else None
+    lines = ["not a message"]
+
+    def artifact(target: dict, test: bool, executable: str | None) -> None:
+        if executable is not None:
+            (root / executable).parent.mkdir(parents=True, exist_ok=True)
+            (root / executable).write_text("binary", encoding="utf-8")
+        lines.append(json.dumps({
+            "reason": "compiler-artifact", "package_id": package["id"], "profile": {"test": test},
+            "target": {"kind": target["kind"], "name": target["name"]},
+            "executable": None if executable is None else str(root / executable),
+        }))
+
+    for target in package["targets"]:
+        kind, name = target["kind"][0], target["name"]
+        if kind == "custom-build" or (only is not None and name != only and kind != "bin"):
+            continue
+        harness = f"target/{profile}/deps/{name.replace('-', '_')}-{kind}0123456789abcdef"
+        if kind == "lib":
+            artifact(target, False, None)
+        if kind == "bin":
+            artifact(target, False, f"target/{profile}/{name}")
+        if kind == "example":
+            artifact(target, False, f"target/{profile}/examples/{name}")
+        elif only is None or kind != "bin":
+            artifact(target, True, harness)
+    lines.append(json.dumps({"reason": "build-finished", "success": True}))
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 
 class RustTestShardTests(unittest.TestCase):
@@ -813,11 +870,20 @@ class RustTestShardTests(unittest.TestCase):
 class Shard:
     """One run of shard 0 of 1 of the fixture workspace."""
 
-    def __init__(self, script: dict, arguments=(), environment=None, summary=True) -> None:
+    def __init__(self, script: dict, arguments=(), environment=None, summary=True, prebuilt=False, prepare=None) -> None:
         metadata = fixture_metadata()
         self.expected = commands(metadata, 0, 1, {("core", "test")})
         self.environments: list[dict] = []
         with shard_environment(metadata, durations=durations_document(), summary=summary, environment=environment) as shard:
+            shard.tool.side_effect = lambda command, **options: mock.Mock(
+                returncode=0, stdout=cargo_messages(metadata, shard.root, command))
+            if prebuilt:
+                assert main(["--build"]) == 0
+                shard.tool.reset_mock()
+                arguments = [*arguments, "--prebuilt"]
+            if prepare is not None:
+                prepare(shard)
+
             def run(command, **options):
                 self.environments.append(dict(options["env"]))
                 return script.get(shard.run.call_count - 1, ended())
@@ -829,6 +895,7 @@ class Shard:
                 self.status = f"stopped with {stopped.code}"
             self.calls = [call.args[0] for call in shard.run.call_args_list]
             self.options = [call.kwargs for call in shard.run.call_args_list]
+            self.tools = [call.args[0] for call in shard.tool.call_args_list]
             self.printed = shard.output.getvalue()
             self.lines = self.printed.splitlines()
             written = summary and shard.summary.exists()
@@ -1124,6 +1191,273 @@ class RetryTests(unittest.TestCase):
                          "qbit-prism-server::qbit_prism_server::ledger::tests::one")
         self.assertEqual(runner.gate_id(("qbit-prism-server", "bin", "qbit-prism-server"), "tests::one"),
                          "qbit-prism-server::qbit_prism_server::tests::one")
+
+
+class PrebuiltTests(unittest.TestCase):
+    GATE = {"PRISM_TEST_REQUIRE_INTEGRATION": "1", "PRISM_TEST_GATE_MANIFEST": "/tmp/gate/manifest-3.txt",
+            "PRISM_TEST_LOG": "/tmp/gate/tests-3.log", "PRISM_TEST_DATABASE_URL": "postgresql://example/prism_test",
+            "PRISM_TEST_PG_BIN_DIR": "/usr/lib/postgresql/16/bin", "GITHUB_JOB": "prism-native-postgres"}
+
+    def test_the_build_builds_what_the_shards_run_and_records_each_commands_binary(self):
+        metadata = fixture_metadata()
+        builds = build_commands(metadata)
+        with shard_environment(metadata, durations=durations_document(), summary=True) as shard:
+            shard.tool.side_effect = lambda command, **options: mock.Mock(
+                returncode=0, stdout=cargo_messages(metadata, shard.root, command))
+            self.assertEqual(main(["--build", "--dry-run"]), 0)
+            self.assertEqual(shard.tool.call_count, 0)
+            self.assertEqual(shard.output.getvalue().splitlines(), [shlex.join(command) for command in builds])
+            self.assertEqual(main(["--build"]), 0)
+            self.assertEqual([call.args[0] for call in shard.tool.call_args_list], builds)
+            self.assertEqual(shard.run.call_count, 0)
+            record = json.loads(runner.PREBUILT_PATH.read_text(encoding="utf-8"))
+            summary = shard.summary.read_text(encoding="utf-8").splitlines()
+            root = shard.root
+            identity = runner.checkout_identity()
+        # A build of each package, one at a time as the shards' commands select
+        # them, then the commands whose build differs, then what tests build.
+        self.assertEqual(builds[:2], [
+            ["cargo", "test", "--locked", "-p", package, "--all-targets", "--no-run",
+             "--message-format=json-render-diagnostics"] for package in ("core", "qbit-prism-server")])
+        self.assertEqual(builds[2], ["cargo", "test", "--locked", "-p", "qbit-prism-server", "--test",
+                                     "compact_runtime_scale", "--profile", "scale-test", "--no-run",
+                                     "--message-format=json-render-diagnostics"])
+        self.assertEqual(builds[3:], TEST_TIME_BUILDS)
+        # Every command of every shard has a binary in the record, or none to have.
+        every = target_commands(workspace_targets(metadata))
+        self.assertEqual(sorted(record["binaries"]), sorted(f"{key(target)} {run}" for target, run, _ in every))
+        binaries = record["binaries"]
+        deps = "target/debug/deps"
+        self.assertEqual(binaries["core::lib::lib ordinary"], f"{deps}/lib-lib0123456789abcdef")
+        # A binary's unit tests, not the program; an example, which has none, is the program.
+        self.assertEqual(binaries["qbit-prism-server::bin::qbit-prism-server ordinary"],
+                         f"{deps}/qbit_prism_server-bin0123456789abcdef")
+        self.assertEqual(binaries["core::example::example ordinary"], "target/debug/examples/example")
+        # The scale test's two commands run two binaries: its profile's and the ordinary one.
+        scale = key(COMPACT_SCALE)
+        self.assertEqual(binaries[f"{scale} ordinary"], f"{deps}/compact_runtime_scale-test0123456789abcdef")
+        self.assertEqual(binaries[f"{scale} ignored"], "target/scale-test/deps/compact_runtime_scale-test0123456789abcdef")
+        # The other explicit selections run their target's ordinary binary.
+        self.assertEqual(binaries["qbit-prism-server::test::observability_database ignored"],
+                         binaries["qbit-prism-server::test::observability_database ordinary"])
+        # What the binaries are tied to.
+        self.assertEqual({name: record[name] for name in runner.PREBUILT_IDENTITY}, identity)
+        self.assertEqual((record["workspace"], record["tree"], record["compiler"]), (str(root), FIXTURE_TREE, FIXTURE_COMPILER))
+        self.assertIn("| `" + shlex.join(builds[0]) + "` | 0 | built |", summary)
+        # Twelve targets and the scale profile's second binary; four more commands select ignored tests.
+        self.assertTrue(summary[-2].startswith("built 13 binaries for 16 commands in "), summary[-2])
+
+    def test_a_build_that_fails_stops_there_and_leaves_no_record(self):
+        metadata = fixture_metadata()
+        builds = build_commands(metadata)
+        for failing, status, exit_status in [(0, 101, 101), (1, 101, 101), (len(builds) - 1, 2, 2), (1, -9, 1)]:
+            with self.subTest(failing=failing), shard_environment(metadata, durations=durations_document(), summary=True) as shard:
+                # A record an earlier build left must not outlive a failed one.
+                runner.PREBUILT_PATH.parent.mkdir()
+                runner.PREBUILT_PATH.write_text("{}", encoding="utf-8")
+                shard.tool.side_effect = lambda command, **options: mock.Mock(
+                    returncode=status if shard.tool.call_count - 1 == failing else 0,
+                    stdout=cargo_messages(metadata, shard.root, command))
+                self.assertEqual(main(["--build"]), exit_status)
+                # Once: the builds after it did not run.
+                self.assertEqual([call.args[0] for call in shard.tool.call_args_list], builds[:failing + 1])
+                self.assertFalse(runner.PREBUILT_PATH.exists())
+                printed = shard.output.getvalue().splitlines()
+                self.assertEqual(printed[-1], f"rust-test-shard: the build failed with status {status}:"
+                                              f" {shlex.join(builds[failing])}; nothing was recorded, and no shard can run")
+                self.assertIn(f"| `{shlex.join(builds[failing])}` | 0 | failed |",
+                              shard.summary.read_text(encoding="utf-8").splitlines())
+        # A build that succeeds and reports no binary for a command's target is no build to run on.
+        with shard_environment(metadata, durations=durations_document()) as shard:
+            shard.tool.return_value = mock.Mock(returncode=0, stdout=b"")
+            self.assertEqual(main(["--build"]), 1)
+            self.assertFalse(runner.PREBUILT_PATH.exists())
+            self.assertIn("cargo reported no test binary for: core::bench::bench ordinary", shard.output.getvalue())
+
+    def test_fanned_out_binaries_run_with_the_gates_environment(self):
+        script = {CONTRACT: ended(101, libtest_failure(NAME)), COUNT: ended(0, libtest_pass())}
+        plain = Shard(script, environment=self.GATE)
+        seen = {}
+
+        def look(command, environment):
+            # While the shard runs: the wrapper is there to be run, and every
+            # entry of target/ has one modification time.
+            wrapper = Path(environment["RUSTC_WRAPPER"])
+            seen["wrapper"] = os.access(wrapper, os.X_OK) and wrapper.read_text(encoding="utf-8")
+            target = Path(environment["CHECKOUT"]) / "target"
+            seen["times"] = {path.lstat().st_mtime_ns for path in [target, *target.rglob("*")]}
+            seen["entries"] = 1 + len(list(target.rglob("*")))
+
+        def age(shard):
+            # As a checkout made after the build finds them: older than the sources, and not all of one age.
+            for number, path in enumerate(sorted((shard.root / "target").rglob("*"))):
+                os.utime(path, (1_600_000_000 + number, 1_600_000_000 + number))
+            os.environ["CHECKOUT"] = str(shard.root)
+
+        prebuilt = Shard(script | {0: ended(0, "", look)}, environment=self.GATE, prebuilt=True, prepare=age)
+        # The same commands, the retry among them, with or without --prebuilt: cargo starts each binary.
+        self.assertEqual(prebuilt.calls, plain.calls)
+        self.assertEqual((prebuilt.status, plain.status, len(prebuilt.calls)), (0, 0, COUNT + 1))
+        for shard in (plain, prebuilt):
+            for environment in shard.environments[:COUNT]:
+                # Every variable the gate reads reaches every command as the job set it.
+                self.assertEqual({name: environment.get(name) for name in self.GATE}, self.GATE)
+                self.assertEqual(environment["GITHUB_RUN_ID"], "77")
+            # The retry differs in one variable: its gate lines go to a file of its own.
+            retry = shard.environments[COUNT]
+            self.assertEqual({name: retry.get(name) for name in self.GATE} | {"PRISM_TEST_GATE_MANIFEST": None},
+                             self.GATE | {"PRISM_TEST_GATE_MANIFEST": None})
+            self.assertEqual(retry["PRISM_TEST_GATE_MANIFEST"], "/tmp/gate/manifest-3.txt.retry")
+        # Only --prebuilt adds to it: the wrapper that refuses to compile, and where it writes.
+        for environment in plain.environments:
+            self.assertNotIn("RUSTC_WRAPPER", environment)
+            self.assertNotIn(runner.REFUSED_VARIABLE, environment)
+        for environment in prebuilt.environments:
+            self.assertEqual(set(environment) - set(plain.environments[0]), {"RUSTC_WRAPPER", runner.REFUSED_VARIABLE, "CHECKOUT"})
+            self.assertEqual(environment["RUSTC_WRAPPER"], prebuilt.environments[0]["RUSTC_WRAPPER"])
+        self.assertEqual(seen["wrapper"], runner.REFUSER)
+        self.assertEqual(len(seen["times"]), 1)
+        self.assertGreater(seen["entries"], 13)
+        # The dependencies' sources are fetched before target/ is given its
+        # time, and before the first command; nothing else is asked of cargo.
+        self.assertEqual(prebuilt.tools, [["cargo", "fetch", "--locked", "--target", "x86_64-unknown-linux-gnu"]])
+        self.assertEqual(plain.tools, [])
+        self.assertLess(prebuilt.printed.index("cargo fetch --locked"), prebuilt.printed.index("share one modification time"))
+        self.assertLess(prebuilt.printed.index("share one modification time"), prebuilt.printed.index(shlex.join(prebuilt.calls[0])))
+        # The scratch directory with the wrapper does not outlive the shard.
+        self.assertFalse(Path(prebuilt.environments[0]["RUSTC_WRAPPER"]).parent.exists())
+
+    def test_a_missing_prebuilt_binary_fails_the_shard(self):
+        scale = "target/scale-test/deps/compact_runtime_scale-test0123456789abcdef"
+
+        def without(binary: str):
+            return lambda shard: (shard.root / binary).unlink()
+
+        def unrecorded(shard):
+            record = json.loads(runner.PREBUILT_PATH.read_text(encoding="utf-8"))
+            del record["binaries"]["core::lib::lib ordinary"]
+            runner.PREBUILT_PATH.write_text(json.dumps(record), encoding="utf-8")
+
+        cases = {
+            "a binary is gone": (without("target/debug/deps/lib-lib0123456789abcdef"), "core::lib::lib ordinary"),
+            "the scale profile's binary is gone": (without(scale), f"{key(COMPACT_SCALE)} ignored ({scale})"),
+            "a command is not in the record": (unrecorded, "core::lib::lib ordinary (not in the record)"),
+            "there is no record": (lambda shard: runner.PREBUILT_PATH.unlink(), "cannot read the record"),
+            "the record is not JSON": (lambda shard: runner.PREBUILT_PATH.write_text("{", encoding="utf-8"), "is not JSON"),
+            "the record names no binaries": (lambda shard: runner.PREBUILT_PATH.write_text("[]", encoding="utf-8"),
+                                             "names no binaries"),
+        }
+        for name, (prepare, message) in cases.items():
+            for arguments in ([], ["--dry-run"]):
+                with self.subTest(case=name, arguments=arguments):
+                    shard = Shard({}, arguments=arguments, prebuilt=True, prepare=prepare)
+                    # Not built, not left out: nothing runs, and nothing is fetched to build with.
+                    self.assertEqual((shard.status, shard.calls, shard.tools), ("stopped with 2", [], []))
+        # A binary cargo finds not fresh: it asks its compiler wrapper, which
+        # is run here as cargo runs it. The shard stops at that command.
+        refusals = {}
+
+        def wrapped(environment, *arguments):
+            # As cargo runs its compiler wrapper: the compiler, then the compiler's
+            # arguments. The compiler here prints its arguments and compiles nothing.
+            compiler = [sys.executable, "-c", "import sys; print(' '.join(sys.argv[1:]))"]
+            process = REAL_POPEN([environment["RUSTC_WRAPPER"], *compiler, *arguments], env=environment,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            printed, errors = process.communicate()
+            return process.returncode, printed, errors
+
+        def compile_asked(command, environment):
+            refusals["question"] = wrapped(environment, "-vV")
+            refusals["probe"] = wrapped(environment, "-", "--crate-name", "___", "--print=file-names")
+            for crate in ("qbit_prism_server", "new_contract", "qbit_prism_server"):
+                refusals[crate] = wrapped(environment, "--crate-name", crate, "--edition=2021", "src/lib.rs",
+                                          "--crate-type", "lib")
+
+        shard = Shard({CONTRACT: ended(101, libtest_failure(NAME), compile_asked), COUNT: ended(0, libtest_pass())},
+                      prebuilt=True)
+        # Cargo's questions about the compiler are answered; a compile is refused and nothing is run for it.
+        self.assertEqual(refusals["question"], (0, "-vV\n", ""))
+        self.assertEqual(refusals["probe"], (0, "- --crate-name ___ --print=file-names\n", ""))
+        self.assertEqual(refusals["new_contract"], (1, "", "rust-test-shard: refused to compile new_contract: this shard"
+                                                    " runs test binaries built once and compiles nothing\n"))
+        self.assertEqual(shard.calls, shard.expected[:CONTRACT + 1])
+        self.assertEqual(shard.status, 101)
+        self.assertEqual(len(shard.said(
+            f"stopped after {shlex.join(shard.expected[CONTRACT])}: cargo asked to compile qbit_prism_server, new_contract,"
+            f" and a shard that runs prebuilt test binaries compiles nothing; {COUNT - CONTRACT - 1} of {COUNT}"
+            " commands were not run.")), 1)
+        # Not run is not passed and not failed, and a test of the stopped shard is not run again.
+        # The summary's rows after the build's: the shard's own table.
+        table = shard.summary[shard.summary.index("| Command | Seconds | Result |"):]
+        rows = [line for line in table if line.startswith("| `cargo ")]
+        self.assertEqual([re.search(r"\| ([a-z ]+) \|$", row)[1] for row in rows],
+                         ["passed"] * CONTRACT + ["failed"] + ["not run"] * (COUNT - CONTRACT - 1))
+        self.assertEqual(len(shard.said(f"NOT RETRIED {NAME} of {CONTRACT_KEY} (ordinary run): failed in the shard's run,"
+                                        " and the shard stopped before its end")), 1)
+        self.assertEqual(shard.lines[-1], "rust-test-shard: the shard fails: 2 failures stand")
+        # A command that passed although a build inside it was refused still stops the shard.
+        shard = Shard({2: ended(0, "", lambda command, environment: Path(environment[runner.REFUSED_VARIABLE]).write_text("ring\n"))},
+                      prebuilt=True)
+        self.assertEqual((shard.calls, shard.status), (shard.expected[:3], 1))
+        # The fetch failing is a failure too, before anything runs.
+        with shard_environment(fixture_metadata(), durations=durations_document()) as environment:
+            environment.tool.side_effect = lambda command, **options: mock.Mock(
+                returncode=0 if command[1] != "fetch" else 101, stdout=cargo_messages(fixture_metadata(), environment.root, command))
+            self.assertEqual(main(["--build"]), 0)
+            self.assertEqual(main(["--shard-index", "0", "--shard-count", "1", "--prebuilt"]), 101)
+            self.assertEqual(environment.run.call_count, 0)
+
+    def test_prebuilt_binaries_of_another_tree_path_compiler_or_host_are_refused(self):
+        def changed(name: str):
+            def prepare(shard):
+                record = json.loads(runner.PREBUILT_PATH.read_text(encoding="utf-8"))
+                record[name] = record[name] + " "
+                runner.PREBUILT_PATH.write_text(json.dumps(record), encoding="utf-8")
+            return prepare
+
+        self.assertEqual(sorted(runner.PREBUILT_IDENTITY), ["compiler", "host", "tree", "workspace"])
+        for name in runner.PREBUILT_IDENTITY:
+            with self.subTest(differs=name):
+                shard = Shard({}, prebuilt=True, prepare=changed(name))
+                self.assertEqual((shard.status, shard.calls, shard.tools), ("stopped with 2", [], []))
+        # Its own record is accepted, and the modes do not mix.
+        self.assertEqual(Shard({}, prebuilt=True).status, 0)
+        for arguments in (["--build", "--prebuilt"], ["--build", "--shard-index", "0"], ["--build", "--time-limit-minutes", "5"],
+                          ["--refresh-durations", "log", "--build"], ["--prebuilt"],
+                          ["--refresh-durations", "log", "--prebuilt"]):
+            with self.subTest(arguments=arguments), shard_environment(fixture_metadata()) as shard:
+                with self.assertRaises(SystemExit) as stopped:
+                    main(arguments)
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertEqual((shard.run.call_count, shard.tool.call_count), (0, 0))
+
+    def test_every_build_a_test_starts_is_built_before_the_shards_run(self):
+        # A test that starts cargo itself finds its build done in a shard only
+        # if --build ran the same command. Read them out of the test sources.
+        started = re.compile(r'Command::new\(env!\("CARGO"\)\).*?\.args\(\[(.*?)\]\)', flags=re.DOTALL)
+        found: dict[tuple[str, ...], list[str]] = {}
+        for path in sorted((ROOT / "crates").glob("*/tests/**/*.rs")):
+            for arguments in started.findall(path.read_text(encoding="utf-8")):
+                found.setdefault(("cargo", *re.findall(r'"([^"]*)"', arguments)), []).append(path.name)
+        self.assertEqual(set(found), {tuple(command) for command in TEST_TIME_BUILDS}, found)
+        self.assertGreaterEqual(sum(map(len, found.values())), 7)
+        for command in TEST_TIME_BUILDS:
+            self.assertIn(command, build_commands(fixture_metadata()))
+            self.assertEqual(command[:3], ["cargo", "build", "--locked"])
+
+    def test_freshen_gives_everything_one_time_not_before_now(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "target"
+            (root / "debug" / "deps").mkdir(parents=True)
+            for number, name in enumerate(["debug/deps/old", "debug/deps/new", "debug/future", "record.json"]):
+                (root / name).write_text("x", encoding="utf-8")
+                os.utime(root / name, (1_000_000_000 + number * 10**9, 1_000_000_000 + number * 10**9))
+            os.symlink(root / "absent", root / "debug" / "dangling")
+            before = time.time()
+            self.assertEqual(freshen(root), 8)
+            times = {path.lstat().st_mtime for path in [root, *root.rglob("*")]}
+            self.assertEqual(len(times), 1)
+            self.assertGreaterEqual(times.pop(), before - 1)
 
 
 if __name__ == "__main__":

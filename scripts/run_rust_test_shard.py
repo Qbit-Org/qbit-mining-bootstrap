@@ -19,10 +19,10 @@ states. The numbers are true of those runs only. To renew them, download the
     python3 scripts/run_rust_test_shard.py --refresh-durations <log> [<log> ...]
 
 Each command prints one `rust-test-shard-duration:` line, which the shard log
-keeps. A command's seconds include whatever it had to build first, and a
-shard runs its targets by name: the build the shard's targets share lands on
-the first of them, so a weight can hold a build that another target pays
-after the next refresh.
+keeps. Without --prebuilt a command's seconds include whatever it had to build
+first, and a shard runs its targets by name: the build the shard's targets
+share lands on the first of them, so a weight can hold a build that another
+target pays after the next refresh. With --prebuilt they hold no build.
 
 Failures. Every command of the shard runs. The failures are printed together
 at the end. Unless every failed test then passes when it is run again (next
@@ -40,6 +40,17 @@ when more tests failed in the shard than RETRY_LIMIT: those failures stand.
 The first run's output stays in the log above the retry's. A gated test's
 retry writes its gate lines to a file of its own, which is then folded into
 the shard's manifest (fold_retry_manifest).
+
+Build once. `--build` builds every test binary the shards run, and what the
+tests build themselves, into target/, and writes target/prism-test-binaries.json:
+the tree, the checkout's path, the compiler and the host they were built on,
+and each command's binary. It stops at the first build that fails. A shard run
+with `--prebuilt` builds nothing: it refuses a record made of another tree,
+path, compiler or host, or one of whose binaries is missing, then runs the
+same `cargo test` commands with a compiler wrapper that refuses to compile.
+Cargo starts each binary itself, so it has the directory and the variables
+`cargo test` gives it. A command that makes cargo ask for a compile stops the
+shard there: the commands after it are reported as not run.
 """
 
 from __future__ import annotations
@@ -51,6 +62,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
 import shutil
@@ -111,6 +123,18 @@ RETRY_MARGIN_SECONDS = 60
 CARGO_TEST_FAILED = 101
 SHARD_PREFIX = "rust-test-shard:"
 
+# What --build writes and --prebuilt reads.
+PREBUILT_PATH = ROOT / "target" / "prism-test-binaries.json"
+# Builds that tests start themselves, with the cargo that built them, and
+# expect to find done: build_server() in crates/qbit-prism-load/tests (seven
+# files, one command). --build runs each, so a shard that compiles nothing
+# still finds it fresh; tests/test_run_rust_test_shard.py reads the commands
+# out of the test sources and fails when one is not listed here.
+TEST_TIME_BUILDS = [
+    ["cargo", "build", "--locked", "-p", "qbit-prism-load", "-p", "qbit-prism-server", "--bin", "qbit-prism-server"],
+]
+# The file a --prebuilt shard's compiler wrapper writes each refusal to.
+REFUSED_VARIABLE = "RUST_TEST_SHARD_REFUSED_COMPILES"
 # The gate's manifest (crates/qbit-prism-test-gate); a retry gets its own.
 GATE_MANIFEST_VARIABLE = "PRISM_TEST_GATE_MANIFEST"
 
@@ -560,6 +584,14 @@ def fold_retry_manifest(manifest: Path, retry: Path, test_id: str, passed: bool)
     return removed
 
 
+def refused_crates(path: Path) -> list[str]:
+    """The crates a --prebuilt shard's compiler wrapper refused to compile so far, each once."""
+    try:
+        return list(dict.fromkeys(path.read_text(encoding="utf-8", errors="replace").split()))
+    except FileNotFoundError:
+        return []
+
+
 @dataclass
 class Failure:
     """A command of the shard that failed."""
@@ -574,13 +606,16 @@ class Failure:
 
 
 def run_shard(
-    plan: Plan, index: int, summary: str | None, environment: dict[str, str], deadline: float | None = None,
+    plan: Plan, index: int, summary: str | None, environment: dict[str, str],
+    refused: Path | None = None, deadline: float | None = None,
 ) -> int:
     """Run every command of the shard, then each failed test once more, alone;
     return the shard's exit status.
 
-    `deadline` is the time.monotonic() by which the shard must have ended: no
-    retry starts with less than its margin left, and none runs past it.
+    `refused` is the file a --prebuilt shard's compiler wrapper writes to: the
+    shard stops at the command that made cargo ask for a compile. `deadline`
+    is the time.monotonic() by which the shard must have ended: no retry
+    starts with less than its margin left, and none runs past it.
     """
     commands = target_commands(plan.shards[index])
 
@@ -594,10 +629,13 @@ def run_shard(
 
     note("| Command | Seconds | Result |\n| --- | ---: | --- |\n")
     failures: list[Failure] = []
+    stopped: list[str] = []
+    ran = 0
     started_shard = time.monotonic()
     for target, run, command in commands:
         print(shlex.join(command), flush=True)
         outcome = run_command(command, environment)
+        ran += 1
         result = "passed" if outcome.status == 0 else "failed"
         if outcome.status != 0:
             tests = failed_tests(outcome.output) if outcome.status == CARGO_TEST_FAILED else None
@@ -606,6 +644,13 @@ def run_shard(
         # early, so the refresh never takes them as a weight.
         print(f"{DURATION_PREFIX} {result} {outcome.seconds:.1f} {key(target)} {run}", flush=True)
         note(f"| `{shlex.join(command)}` | {outcome.seconds:.0f} | {result} |\n")
+        if refused is not None:
+            stopped = refused_crates(refused)
+            if stopped:
+                break
+    # Not run is its own result: neither passed nor failed.
+    for _, _, command in commands[ran:]:
+        note(f"| `{shlex.join(command)}` | | not run |\n")
 
     # The record: one line for each test that was run again and for each
     # failure that was not, the same in the log and in the summary.
@@ -621,6 +666,9 @@ def run_shard(
             )
     for failure, test in again:
         name = f"{test} of {key(failure.target)} ({failure.run} run)"
+        if stopped:
+            standing.append(f"NOT RETRIED {name}: failed in the shard's run, and the shard stopped before its end")
+            continue
         if len(again) > RETRY_LIMIT:
             standing.append(
                 f"NOT RETRIED {name}: failed in the shard's run, in which {len(again)} tests failed, more than the"
@@ -673,32 +721,304 @@ def run_shard(
 
     total = time.monotonic() - started_shard
     closing = [
-        f"shard {index} took {total:.0f} s for {len(commands)} commands, predicted {plan.loads[index]:.0f} s;"
+        f"shard {index} took {total:.0f} s for {ran} commands, predicted {plan.loads[index]:.0f} s;"
         f" {len(failures)} failed"
     ]
     closing.extend(f"failed with status {failure.status}: {shlex.join(failure.command)}" for failure in failures)
+    if stopped:
+        closing.append(
+            f"stopped after {shlex.join(commands[ran - 1][2])}: cargo asked to compile {', '.join(stopped)}, and a"
+            f" shard that runs prebuilt test binaries compiles nothing; {len(commands) - ran} of {len(commands)}"
+            " commands were not run. The binaries --build left are not fresh for this checkout, or a test built"
+            " something --build does not (TEST_TIME_BUILDS)"
+        )
     closing.extend(flaky + standing)
-    failed = bool(standing)
+    failed = bool(standing or stopped)
     if failures and not failed:
         closing.append(
             f"the shard passes: each of the {len(flaky)} tests that failed passed when run again alone, and is"
             " recorded as FLAKY above"
         )
     elif failed:
-        closing.append(f"the shard fails: {len(standing)} failures stand")
+        closing.append(f"the shard fails: {len(standing) + bool(stopped)} failures stand")
     for line in closing:
         say(line)
-    note("\n" + "".join(f"{line}\n\n" for line in closing[:1 + len(failures)]))
+    note("\n" + "".join(f"{line}\n\n" for line in closing[:1 + len(failures) + bool(stopped)]))
     if flaky:
         note("### FLAKY: failed in the shard's run, passed when run again alone\n\n")
         note("".join(f"- {line}\n" for line in flaky) + "\n")
     if standing:
         note("### Failures that stand\n\n" + "".join(f"- {line}\n" for line in standing) + "\n")
-    if failures:
+    if failures or stopped:
         note(f"{closing[-1]}\n\n")
     if not failed:
         return 0
-    return failures[0].status if failures[0].status > 0 else 1
+    first = failures[0].status if failures else 1
+    return first if first > 0 else 1
+
+
+# A --prebuilt shard's compiler wrapper. Cargo asks the compiler what it is
+# before it reads its fingerprints, so those questions are answered; any other
+# call is a compile, which is written down and refused.
+REFUSER = f"""#!/bin/sh
+for argument in "$@"; do
+  case "$argument" in
+    -vV|-V|--version|--print|--print=*) exec "$@" ;;
+  esac
+done
+crate=unknown
+previous=
+for argument in "$@"; do
+  if [ "$previous" = --crate-name ]; then crate="$argument"; fi
+  previous="$argument"
+done
+printf '%s\\n' "$crate" >> "${{{REFUSED_VARIABLE}}}"
+echo "{SHARD_PREFIX} refused to compile $crate: this shard runs test binaries built once and compiles nothing" >&2
+exit 1
+"""
+
+# What a prebuilt binary is tied to, and how a difference is worded.
+PREBUILT_IDENTITY = {
+    "tree": "the tree they were built from",
+    "workspace": "the path of the checkout they were built in, which the binaries hold",
+    "compiler": "the compiler that built them",
+    "host": "the system they were built on",
+}
+
+
+def checkout_identity() -> dict[str, str]:
+    """This checkout and host, as PREBUILT_IDENTITY names them.
+
+    The tree is that of the commit checked out: --prebuilt is for a clean
+    checkout, as CI's is. The binaries hold the checkout's path (env!
+    ("CARGO_MANIFEST_DIR"), env!("CARGO_BIN_EXE_...")) and link the system's
+    C library, so neither may differ.
+    """
+    def output(command: list[str]) -> str:
+        return subprocess.check_output(command, cwd=ROOT, text=True).strip()
+
+    try:
+        release = platform.freedesktop_os_release()
+        system = f"{release.get('ID', '')} {release.get('VERSION_ID', '')}".strip()
+    except OSError:
+        system = platform.system()
+    return {
+        "tree": output(["git", "rev-parse", "HEAD^{tree}"]),
+        "workspace": str(ROOT),
+        "compiler": output(["rustc", "-vV"]),
+        "host": " ".join([system, platform.machine(), *platform.libc_ver()]).strip(),
+    }
+
+
+# What turns a `cargo test` command into its build: build and do not run,
+# and name what was built in JSON messages on standard output, with the
+# compiler's own messages still readable on standard error.
+BUILD_ONLY = ["--no-run", "--message-format=json-render-diagnostics"]
+
+
+def package_build(package: str) -> list[str]:
+    """The `cargo test` command that selects every target of one package."""
+    return ["cargo", "test", "--locked", "-p", package, "--all-targets"]
+
+
+def build_commands(metadata: dict) -> list[list[str]]:
+    """What --build runs, in order.
+
+    Each package's targets in one command, so cargo builds them side by side;
+    selecting one package at a time resolves its dependencies' features as
+    the shards' commands do, each of which names one package. Then every
+    command of the shards whose cargo arguments differ from its target's
+    ordinary ones (the scale test's profile), then what the tests build
+    themselves. --no-run builds a test binary without running it.
+    """
+    targets = workspace_targets(metadata)
+    commands = [package_build(package) + BUILD_ONLY for package in sorted({package for package, _, _ in targets})]
+    for target, run, command in target_commands(targets):
+        if run == "ignored" and target in IGNORED_CARGO_ARGUMENTS:
+            commands.append(command[:command.index("--")] + BUILD_ONLY)
+    return commands + [list(command) for command in TEST_TIME_BUILDS]
+
+
+def built_binaries(messages: str, package_id: str) -> dict[tuple[str, str], str]:
+    """The executable cargo's JSON messages report for each (kind, name)
+    target of one package: its test binary where cargo built one, else the
+    program itself (an example, or a binary that is not tested)."""
+    found: dict[tuple[str, str], tuple[bool, str]] = {}
+    for line in messages.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if message.get("reason") != "compiler-artifact" or message.get("package_id") != package_id:
+            continue
+        kinds = message.get("target", {}).get("kind", [])
+        if not message.get("executable") or len(kinds) != 1:
+            continue
+        name = (kinds[0], message["target"]["name"])
+        harness = bool(message.get("profile", {}).get("test"))
+        if name not in found or (harness and not found[name][0]):
+            found[name] = (harness, message["executable"])
+    return {name: executable for name, (_, executable) in found.items()}
+
+
+def build_prebuilt(metadata: dict, identity: dict[str, str], path: Path, summary: str | None) -> int:
+    """Build what the shards run and write the record of it; return the
+    status of the first build that failed, and stop there.
+
+    A build failure is printed once, by the compiler, in this job; no record
+    is written, so no shard can run on what an earlier build left.
+    """
+    path.unlink(missing_ok=True)
+    package_ids = {package["name"]: package["id"] for package in metadata["packages"]}
+    builds = build_commands(metadata)
+    # What each `cargo test` build reported, by the command without BUILD_ONLY.
+    built_by: dict[tuple[str, ...], dict[tuple[str, str], str]] = {}
+    rows = []
+    started_all = time.monotonic()
+    for command in builds:
+        print(shlex.join(command), flush=True)
+        started = time.monotonic()
+        # Cargo's progress and the compiler's messages go to the log; its
+        # JSON messages, which name the binaries, are read here.
+        finished = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, check=False)
+        seconds = time.monotonic() - started
+        rows.append(f"| `{shlex.join(command)}` | {seconds:.0f} | {'built' if finished.returncode == 0 else 'failed'} |\n")
+        if finished.returncode != 0:
+            print(
+                f"{SHARD_PREFIX} the build failed with status {finished.returncode}: {shlex.join(command)};"
+                " nothing was recorded, and no shard can run", flush=True,
+            )
+            if summary:
+                with open(summary, "a", encoding="utf-8") as handle:
+                    handle.write("| Build | Seconds | Result |\n| --- | ---: | --- |\n" + "".join(rows))
+            return finished.returncode if finished.returncode > 0 else 1
+        print(f"{SHARD_PREFIX} built in {seconds:.1f} s: {shlex.join(command)}", flush=True)
+        if command[-len(BUILD_ONLY):] == BUILD_ONLY:
+            messages = finished.stdout.decode("utf-8", errors="replace") if isinstance(finished.stdout, bytes) else ""
+            package = command[command.index("-p") + 1]
+            built_by[tuple(command[:-len(BUILD_ONLY)])] = built_binaries(messages, package_ids[package])
+
+    tested = {
+        (package["name"], target["kind"][0], target["name"]):
+            target["kind"][0] in ("bin", "example") or target.get("test", True)
+        for package in metadata["packages"] if package["id"] in metadata["workspace_members"]
+        for target in package["targets"] if target["kind"] != ["custom-build"]
+    }
+    record: dict[str, str | None] = {}
+    missing = []
+    for target, run, command in target_commands(workspace_targets(metadata)):
+        package, kind, name = target
+        # The command's own build when --build ran one, else its package's.
+        own = tuple(command[:command.index("--")])
+        built = built_by.get(own, built_by.get(tuple(package_build(package)), {})).get((kind, name))
+        if built is None:
+            if tested[target]:
+                missing.append(f"{key(target)} {run}")
+            record[f"{key(target)} {run}"] = None
+            continue
+        relative = os.path.relpath(built, ROOT)
+        if relative.startswith(".."):
+            raise ValueError(f"cargo built {built}, outside this checkout {ROOT}")
+        record[f"{key(target)} {run}"] = relative
+    if missing:
+        print(f"{SHARD_PREFIX} cargo reported no test binary for: {', '.join(missing)}; nothing was recorded", flush=True)
+        return 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "about": (
+            "The test binaries `python3 scripts/run_rust_test_shard.py --build` built, for shards run with"
+            " --prebuilt: each command's binary, and what the binaries are tied to."
+        ),
+        **identity,
+        "binaries": dict(sorted(record.items())),
+    }, indent=2) + "\n", encoding="utf-8")
+    files = {ROOT / relative for relative in record.values() if relative is not None}
+    megabytes = sum(file.stat().st_size for file in files if file.is_file()) / 1e6
+    total = time.monotonic() - started_all
+    closing = (
+        f"built {len(files)} binaries for {len(record)} commands in {total:.0f} s; the binaries hold"
+        f" {megabytes:.0f} MB; recorded in {shown(path)}"
+    )
+    print(f"{SHARD_PREFIX} {closing}", flush=True)
+    if summary:
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write("| Build | Seconds | Result |\n| --- | ---: | --- |\n" + "".join(rows) + f"\n{closing}\n\n")
+    return 0
+
+
+def read_prebuilt(path: Path, identity: dict[str, str], commands: list[tuple[Target, str, list[str]]]) -> None:
+    """Refuse a record of prebuilt binaries that is not this checkout's or
+    does not hold every binary these commands run.
+
+    Each difference is an error, never a reason to build or to leave a
+    command out. Cargo itself would not notice a tree that differs: the
+    shard gives everything under target/ one modification time (freshen),
+    after which cargo's own comparison of sources with what it built says
+    nothing.
+    """
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as error:
+        raise ValueError(
+            f"cannot read the record of the prebuilt test binaries, {shown(path)}: {error.strerror or error};"
+            " --build writes it, and a shard run with --prebuilt builds nothing"
+        ) from None
+    except ValueError:
+        raise ValueError(f"the record of the prebuilt test binaries, {shown(path)}, is not JSON") from None
+    if not isinstance(record, dict) or not isinstance(record.get("binaries"), dict):
+        raise ValueError(f"the record of the prebuilt test binaries, {shown(path)}, names no binaries")
+    for name, what in PREBUILT_IDENTITY.items():
+        if record.get(name) != identity[name]:
+            raise ValueError(
+                f"the prebuilt test binaries are not this checkout's: {what} is {record.get(name)!r}, and here it"
+                f" is {identity[name]!r}"
+            )
+    missing = []
+    for target, run, _ in commands:
+        name = f"{key(target)} {run}"
+        if name not in record["binaries"]:
+            missing.append(f"{name} (not in the record)")
+        elif record["binaries"][name] is not None and not (ROOT / str(record["binaries"][name])).is_file():
+            missing.append(f"{name} ({record['binaries'][name]})")
+    if missing:
+        raise ValueError(
+            "prebuilt test binaries are missing: " + ", ".join(missing)
+            + "; a shard run with --prebuilt builds nothing"
+        )
+
+
+def freshen(directory: Path) -> int:
+    """Give everything under `directory` one modification time, now; return how many entries that was.
+
+    Cargo rebuilds what looks older than its sources. A checkout made after
+    the build has newer sources than an unpacked target/, and cargo would
+    build everything again; with one time on all of target/, not before any
+    source, nothing in it is older than a source or than another part of it.
+    The compiler wrapper turns anything cargo still wants to build into an
+    error. The registry sources must be in place first (cargo fetch): they
+    are unpacked with the time of the unpacking.
+    """
+    stamp = time.time()
+    count = 0
+    for parent, _, files in os.walk(directory):
+        for name in [parent] + [os.path.join(parent, file) for file in files]:
+            os.utime(name, (stamp, stamp), follow_symlinks=False)
+            count += 1
+    return count
+
+
+def prebuilt_environment(directory: Path, environment: dict[str, str]) -> tuple[dict[str, str], Path]:
+    """The environment of a --prebuilt shard's commands, and the file its
+    compiler wrapper writes refusals to: the given environment, the gate's
+    variables among them, with cargo's compiler wrapper set."""
+    wrapper = directory / "refuse-to-compile"
+    wrapper.write_text(REFUSER, encoding="utf-8")
+    wrapper.chmod(0o755)
+    refused = directory / "refused-compiles"
+    refused.write_text("", encoding="utf-8")
+    return {**environment, "RUSTC_WRAPPER": str(wrapper), REFUSED_VARIABLE: str(refused)}, refused
 
 
 def refresh_durations(logs: list[Path], metadata: dict, path: Path) -> list[str]:
@@ -826,15 +1146,27 @@ def main(argv: list[str] | None = None) -> int:
         help=f"rewrite {shown(DURATIONS_PATH)} from these shard logs instead of running a shard",
     )
     parser.add_argument(
+        "--build", action="store_true",
+        help=f"build every test binary the shards run, without running one, and record them in {shown(PREBUILT_PATH)}",
+    )
+    parser.add_argument(
+        "--prebuilt", action="store_true",
+        help="run the shard on the binaries --build left in target/ and compile nothing",
+    )
+    parser.add_argument(
         "--time-limit-minutes", type=float, metavar="MINUTES",
         help="the minutes this run may take in all: no failed test is run again past them",
     )
     args = parser.parse_args(argv)
     refresh = args.refresh_durations is not None
     coordinates = [args.shard_index is not None, args.shard_count is not None]
-    limited = args.time_limit_minutes is not None
-    if (refresh and (any(coordinates) or args.dry_run or limited)) or (not refresh and not all(coordinates)):
-        parser.error("give --shard-index and --shard-count, or --refresh-durations alone")
+    shard_only = args.prebuilt or args.time_limit_minutes is not None
+    if (
+        (refresh and (any(coordinates) or args.dry_run or args.build or shard_only))
+        or (args.build and (any(coordinates) or shard_only))
+        or (not refresh and not args.build and not all(coordinates))
+    ):
+        parser.error("give --shard-index and --shard-count, or --build alone, or --refresh-durations alone")
     if args.time_limit_minutes is not None and not args.time_limit_minutes > 0:
         parser.error("--time-limit-minutes must be more than zero")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -847,9 +1179,19 @@ def main(argv: list[str] | None = None) -> int:
             for line in refresh_durations(args.refresh_durations, metadata, DURATIONS_PATH):
                 print(line)
             return 0
+        if args.build:
+            if args.dry_run:
+                for command in build_commands(metadata):
+                    print(shlex.join(command))
+                return 0
+            return build_prebuilt(metadata, checkout_identity(), PREBUILT_PATH, summary)
         plan = plan_shards(metadata, args.shard_count, load_durations(DURATIONS_PATH), gated_binaries(GATED_LIST_PATH))
         commands = shard_commands(plan, args.shard_index)
         description = describe_plan(plan, args.shard_index, DURATIONS_PATH)
+        identity = None
+        if args.prebuilt:
+            identity = checkout_identity()
+            read_prebuilt(PREBUILT_PATH, identity, target_commands(plan.shards[args.shard_index]))
         if args.dry_run:
             for line in description:
                 print(f"# {line}")
@@ -866,7 +1208,30 @@ def main(argv: list[str] | None = None) -> int:
             with open(summary, "a", encoding="utf-8") as handle:
                 handle.write("```\n" + "\n".join(description) + "\n```\n\n")
         deadline = None if args.time_limit_minutes is None else started + args.time_limit_minutes * 60
-        return run_shard(plan, args.shard_index, summary, dict(os.environ), deadline)
+        if identity is None:
+            return run_shard(plan, args.shard_index, summary, dict(os.environ), deadline=deadline)
+        # The registry's sources first, then one time on all of target/, then
+        # the commands: see freshen(). The fetch is the download every
+        # `cargo test` makes on a new runner, for this host's target only.
+        host = next(line.split(": ", 1)[1] for line in identity["compiler"].splitlines() if line.startswith("host: "))
+        fetch = ["cargo", "fetch", "--locked", "--target", host]
+        print(shlex.join(fetch), flush=True)
+        status = subprocess.run(fetch, cwd=ROOT, check=False).returncode
+        if status != 0:
+            print(f"{SHARD_PREFIX} cannot fetch the dependencies' sources (status {status}); nothing was run", flush=True)
+            return status if status > 0 else 1
+        scratch = tempfile.mkdtemp(prefix="rust-test-shard-prebuilt-")
+        try:
+            entries = freshen(PREBUILT_PATH.parent)
+            environment, refused = prebuilt_environment(Path(scratch), dict(os.environ))
+            print(
+                f"{SHARD_PREFIX} running the test binaries recorded in {shown(PREBUILT_PATH)}, built from tree"
+                f" {identity['tree']}; {entries} entries of {shown(PREBUILT_PATH.parent)} share one modification"
+                " time, and nothing is compiled in this shard", flush=True,
+            )
+            return run_shard(plan, args.shard_index, summary, environment, refused, deadline)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
     except ValueError as error:
         parser.error(str(error))
     except subprocess.CalledProcessError as error:

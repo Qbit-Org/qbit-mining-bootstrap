@@ -233,7 +233,7 @@ GitHub documents. GitHub's cache for this repository held no entries on
 | Check | In a run the marker skipped |
 |---|---|
 | Look up this tree's pass marker | success |
-| Lint, compile, and Compose validation; Rust tests; Rust formatting; Rust lints; Dependency audit; Dockerfile lint; Rust PRISM dual-writer scenarios (fast lane); Prove every Rust PRISM gated test executed; ckpool rejects observability live suite; Build lightweight Docker images; Build and smoke real qbitd image | skipped (a job-level `if`) |
+| Lint, compile, and Compose validation; Rust tests; Rust formatting; Rust lints; Dependency audit; Dockerfile lint; Rust PRISM dual-writer scenarios (fast lane); Build the Rust PRISM contracts' test binaries once; Prove every Rust PRISM gated test executed; ckpool rejects observability live suite; Build lightweight Docker images; Build and smoke real qbitd image | skipped (a job-level `if`) |
 | Python unit tests (shard 0 to 3); Rust PRISM PostgreSQL and multi-instance contracts (shard 0 to 3) | success, on a GitHub-hosted runner, every step skipped and no PostgreSQL service started |
 | Lint, compile, and test | success |
 | Deleted-test map names only open issues as gap owners (advisory) | runs as always |
@@ -262,7 +262,9 @@ skipped, and every other job it needs succeeded. A failure, a cancellation or
 any other skip fails it. When the marker did not skip the run, it requires
 every job to succeed, as it always has. The proof job reports skipped rather
 than proving anything, because the shards uploaded no gate manifest in that
-run: the proof is the run the marker names.
+run: the proof is the run the marker names. The job that builds the shards'
+test binaries is skipped at job level too: shards that skip every step need
+none.
 
 `squash-sign merge` reads each required context's check run on the head
 commit and accepts `success`, `neutral` or `skipped`, so it sees the same

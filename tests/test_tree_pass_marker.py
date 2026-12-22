@@ -1915,7 +1915,8 @@ class GateTests(unittest.TestCase):
     def all_jobs(self, results: dict[str, str] | None = None, skip: str = "false",
                  marker_result: str = "success") -> dict:
         names = ["lint-compile-compose", "python-tests", "rust-tests", "rust-fmt", "rust-clippy", "cargo-deny",
-                 "dockerfile-lint", "prism-dual-writer", "prism-native-postgres", "prism-integration-proof"]
+                 "dockerfile-lint", "prism-dual-writer", "prism-native-build", "prism-native-postgres",
+                 "prism-integration-proof"]
         value = {"tree-marker": {"result": marker_result, "outputs": {"skip": skip}}}
         value.update({name: {"result": "success", "outputs": {}} for name in names})
         for name, result in (results or {}).items():
@@ -1930,6 +1931,8 @@ class GateTests(unittest.TestCase):
         for result in ["failure", "cancelled", "skipped"]:
             with self.subTest(result=result):
                 self.assertEqual(self.gate(self.all_jobs({"rust-tests": result})), 1)
+                # The job that builds the shards' test binaries counts as any other.
+                self.assertEqual(self.gate(self.all_jobs({"prism-native-build": result})), 1)
 
     def test_a_skipped_marker_job_is_a_push_or_a_fork_and_everything_must_succeed(self) -> None:
         self.assertEqual(self.gate(self.all_jobs(marker_result="skipped", skip="")), 0)
@@ -1940,7 +1943,8 @@ class GateTests(unittest.TestCase):
 
     def test_a_marker_skip_still_fails_on_a_failure_a_cancellation_or_an_unexpected_skip(self) -> None:
         for extra in [{"python-tests": "skipped"}, {"prism-native-postgres": "skipped"},
-                      {"python-tests": "failure"}, {"rust-tests": "failure"}, {"rust-tests": "cancelled"}]:
+                      {"python-tests": "failure"}, {"rust-tests": "failure"}, {"rust-tests": "cancelled"},
+                      {"prism-native-build": "failure"}, {"prism-native-build": "cancelled"}]:
             with self.subTest(extra=extra):
                 self.assertEqual(self.gate(self.all_jobs({**self.marked(), **extra}, skip="true")), 1)
 
@@ -2037,6 +2041,12 @@ class CiWorkflowTests(unittest.TestCase):
         rest = set(self.jobs) - job_level - step_level - {"tree-marker", "tree-marker-save", "tree-marker-fail",
                                                           "checks"}
         self.assertEqual(rest, self.ADVISORY)
+        # The job that builds the shards' test binaries is skipped whole, at
+        # job level: under a marker skip the shards skip every step and need
+        # no binaries. The shards wait for it and still start when it is skipped.
+        self.assertIn("prism-native-build", job_level)
+        self.assertEqual(needs_of(self.jobs["prism-native-build"]), ["tree-marker"])
+        self.assertEqual(needs_of(self.jobs["prism-native-postgres"]), ["tree-marker", "prism-native-build"])
         for name in job_level:
             with self.subTest(job=name):
                 self.assertIn("tree-marker", needs_of(self.jobs[name]))
@@ -2200,11 +2210,73 @@ class CiWorkflowTests(unittest.TestCase):
         skippable = set(re.findall(r'"([a-z0-9-]+)"', re.search(r"\[([^\]]*)\] as \$skippable", program).group(1)))
         self.assertEqual(skippable, set(gate_needs) & job_level)
         self.assertFalse(skippable & step_level)
+        # The check counts every job that a job it counts waits for: the
+        # shards run only what prism-native-build built, and the proof reads
+        # only what the shards ran. A job left out of `needs` is not in
+        # toJSON(needs), and the rule above would pass without it.
+        for name in gate_needs[1:]:
+            with self.subTest(job=name):
+                self.assertLessEqual(set(needs_of(self.jobs[name])), set(gate_needs))
+        self.assertLessEqual({"prism-native-build", "prism-native-postgres", "prism-integration-proof"}, set(gate_needs))
+        self.assertIn("prism-native-build", skippable)
+
+    def test_the_shards_run_only_the_binaries_the_build_job_built(self) -> None:
+        build, shards = self.jobs["prism-native-build"], self.jobs["prism-native-postgres"]
+        # One image and one checkout path for both: the binaries hold the
+        # path and link the image's C library.
+        image = r"^blacksmith-\d+vcpu-ubuntu-2404$"
+        self.assertRegex(field(build, "runs-on"), image)
+        self.assertRegex(re.search(r"\|\| '([^']+)' \}\}$", folded_field(shards, "runs-on")).group(1), image)
+        for job in (build, shards):
+            self.assertEqual(step_with(step_named(job, "Check out repository")), [])
+        # Cargo holds what it built to the settings it was built with.
+        settings = [re.findall(r"^      (CARGO_[A-Z_]+: .*)$", job.split("\n    steps:\n")[0], flags=re.MULTILINE)
+                    for job in (build, shards)]
+        self.assertEqual(settings, [['CARGO_INCREMENTAL: "0"']] * 2)
+        # The build job builds with the shards' own script, and uploads one file.
+        names = [step.splitlines()[0].split("- name: ", 1)[1] for step in steps_of(build)]
+        self.assertEqual(names, ["Check out repository", "Set up Rust", "Build every test binary the shards run",
+                                 "Pack target/", "Upload the packed target/"])
+        self.assertIn("        run: python3 scripts/run_rust_test_shard.py --build\n",
+                      step_named(build, "Build every test binary the shards run"))
+        packed = "${{ runner.temp }}/prism-native-test-binaries.tar.zst"
+        self.assertIn('-o "${RUNNER_TEMP}/prism-native-test-binaries.tar.zst"', step_named(build, "Pack target/"))
+        upload = step_named(build, "Upload the packed target/")
+        self.assertIn("        uses: actions/upload-artifact@v7\n", upload)
+        self.assertEqual(step_with(upload), ["name: prism-native-test-binaries", "overwrite: true", "retention-days: 1",
+                                             "compression-level: 0", f"path: {packed}", "if-no-files-found: error"])
+        # A shard's first step fails it unless the build succeeded.
+        first = steps_of(shards)[0]
+        self.assertTrue(first.startswith("      - name: Require the build of the test binaries\n"), first)
+        self.assertEqual(step_env(first), {"BUILD_RESULT": "${{ needs.prism-native-build.result }}"})
+        # It fetches the same artifact, unpacks it, and runs with --prebuilt.
+        names = [step.splitlines()[0].split("- name: ", 1)[1] for step in steps_of(shards)]
+        fetch, unpack, run = (names.index(name) for name in [
+            "Download the test binaries built once", "Unpack the test binaries into target/",
+            "Run workspace test shard in required integration mode"])
+        self.assertEqual((unpack, run), (fetch + 1, fetch + 2))
+        self.assertLess(names.index("Set up Rust"), fetch)
+        download = steps_of(shards)[fetch]
+        self.assertIn("        uses: actions/download-artifact@v8\n", download)
+        self.assertEqual(step_with(download), ["name: prism-native-test-binaries", "path: ${{ runner.temp }}"])
+        self.assertIn('"${RUNNER_TEMP}/prism-native-test-binaries.tar.zst" | tar -xf -', steps_of(shards)[unpack])
+        command = steps_of(shards)[run]
+        self.assertIn("python3 scripts/run_rust_test_shard.py \\\n", command)
+        self.assertIn(" --prebuilt ", command)
+        # Retries end before the job's own limit, with time left for the uploads.
+        limit = int(re.search(r" --time-limit-minutes (\d+) ", command).group(1))
+        self.assertLessEqual(limit, int(field(shards, "timeout-minutes")) - 10)
+        self.assertGreater(limit, 0)
+        # Nothing in a shard asks cargo for anything but through that script.
+        scripts = "\n".join(line for step in steps_of(shards) for line in step.splitlines()
+                            if not line.lstrip().startswith("#"))
+        self.assertNotRegex(scripts, r"\bcargo\b")
 
     def test_the_save_job_needs_every_job_the_marker_stands_for_and_their_success(self) -> None:
         job = self.jobs["tree-marker-save"]
         job_level, step_level = self.classify()
         self.assertEqual(set(needs_of(job)), {"tree-marker", "checks"} | job_level | step_level)
+        self.assertIn("prism-native-build", needs_of(job))
         self.assertEqual(field(job, "name"), SAVE_JOB)
         self.assertEqual(field(job, "if"),
                          "needs.tree-marker.outputs.save == 'true' && needs.tree-marker.outputs.skip == 'false'")
@@ -2252,7 +2324,8 @@ class CiWorkflowTests(unittest.TestCase):
         counted = json.loads(re.search(r"(\[[^\]]*\]) as \$counted", check).group(1))
         self.assertEqual(set(counted), set(needs_of(job)) - {"tree-marker"})
         self.assertEqual(len(counted), len(set(counted)))
-        for outside in ["ckpool-rejects-observability", "docker-builds", "qbit-runtime-image", "checks"]:
+        for outside in ["ckpool-rejects-observability", "docker-builds", "qbit-runtime-image", "checks",
+                        "prism-native-build"]:
             self.assertIn(outside, counted)
         self.assertIn('if [[ "${MARKER_RESULT}" == success && "${MARKER_FAIL_KEY}" =~ ^tree-fail-v1-', check)
         self.assertIn('tree="$(git rev-parse "${GITHUB_SHA}^{tree}")"', check)
@@ -2750,8 +2823,9 @@ class WorkflowStepTests(unittest.TestCase):
     def marker_needs(self, skip: str, results: dict[str, str] | None = None, marker_result: str = "success",
                      prefix: str = "", save: str = "true", fail_key: str = "") -> dict:
         names = ["lint-compile-compose", "python-tests", "rust-tests", "rust-fmt", "rust-clippy", "cargo-deny",
-                 "dockerfile-lint", "prism-dual-writer", "prism-native-postgres", "prism-integration-proof",
-                 "checks", "ckpool-rejects-observability", "docker-builds", "qbit-runtime-image"]
+                 "dockerfile-lint", "prism-dual-writer", "prism-native-build", "prism-native-postgres",
+                 "prism-integration-proof", "checks", "ckpool-rejects-observability", "docker-builds",
+                 "qbit-runtime-image"]
         value = {"tree-marker": {"result": marker_result, "outputs": {
             "skip": skip, "prefix": prefix, "save": save, "fail_key": fail_key}}}
         value.update({name: {"result": "success", "outputs": {}} for name in names})
@@ -2766,13 +2840,15 @@ class WorkflowStepTests(unittest.TestCase):
             self.skipTest("jq is not installed")
         marked = {name: "skipped" for name in ["lint-compile-compose", "rust-tests", "rust-fmt", "rust-clippy",
                                                "cargo-deny", "dockerfile-lint", "prism-dual-writer",
-                                               "prism-integration-proof"]}
+                                               "prism-native-build", "prism-integration-proof"]}
         for name, needs_, expected in [
             ("marker skip", self.marker_needs("true", marked), 0),
             ("skip=true from a failed marker job", self.marker_needs("true", marked, marker_result="failure"), 1),
             ("marker skip with a matrix job skipped", self.marker_needs("true", {**marked, "python-tests": "skipped"}), 1),
             ("full run", self.marker_needs("false"), 0),
             ("full run with a skip", self.marker_needs("false", {"rust-tests": "skipped"}), 1),
+            ("full run with the test binaries' build failed", self.marker_needs("false", {"prism-native-build": "failure"}), 1),
+            ("full run with the test binaries' build skipped", self.marker_needs("false", {"prism-native-build": "skipped"}), 1),
             ("push: marker job skipped", self.marker_needs("", marker_result="skipped"), 0),
         ]:
             with self.subTest(name):
@@ -2781,6 +2857,22 @@ class WorkflowStepTests(unittest.TestCase):
                 code, _, log = self.step(self.ci, "checks", "Require every check to pass",
                                          {"toJSON(needs)": json.dumps(gate_needs)})
                 self.assertEqual(code != 0, expected == 1, log)
+
+    def test_a_shard_fails_at_once_unless_the_test_binaries_were_built(self) -> None:
+        for result, expected in [("success", 0), ("failure", 1), ("cancelled", 1), ("skipped", 1), ("", 1)]:
+            with self.subTest(result=result):
+                code, _, log = self.step(self.ci, "prism-native-postgres", "Require the build of the test binaries",
+                                         {"needs.prism-native-build.result": result})
+                self.assertEqual(code, expected, log)
+                self.assertEqual(f"::error::The job that builds the test binaries ended '{result}'" in log,
+                                 bool(expected), log)
+        # The admission gate's step builds nothing either: without the server
+        # the build job left, it fails before it runs a test.
+        code, _, log = self.step(self.ci, "prism-native-postgres",
+                                 "Test the import admission gate's SQL against a migrated schema", {})
+        self.assertEqual(code, 1, log)
+        self.assertIn("target/debug/qbit-prism-server is missing: prism-native-build builds it", log)
+        self.assertNotIn("Ran ", log)
 
     def ci_save(self, needs_: dict, event: str = "pull_request") -> tuple[dict[str, str], dict | None]:
         outputs = needs_["tree-marker"]["outputs"]
@@ -2801,6 +2893,8 @@ class WorkflowStepTests(unittest.TestCase):
         for name, needs_, event in [
             ("skipped run", self.marker_needs("true", prefix=here), "pull_request"),
             ("a marked job failed", self.marker_needs("false", {"docker-builds": "failure"}, prefix=here), "pull_request"),
+            ("the test binaries' build failed", self.marker_needs("false", {"prism-native-build": "failure"}, prefix=here),
+             "pull_request"),
             ("another tree's prefix", self.marker_needs("false", prefix=prefix(tree=OTHER_TREE)), "pull_request"),
             ("push", self.marker_needs("false", prefix=here), "push"),
         ]:
@@ -2832,6 +2926,10 @@ class WorkflowStepTests(unittest.TestCase):
             ("a timed-out shard (cancelled)", self.marker_needs("false", {"prism-native-postgres": "cancelled"},
                                                                  **marker_key_), True),
             ("a job outside checks", self.marker_needs("false", {"qbit-runtime-image": "failure"}, **marker_key_), True),
+            ("the test binaries' build failed", self.marker_needs("false", {"prism-native-build": "failure"}, **marker_key_),
+             True),
+            ("the test binaries' build timed out (cancelled)",
+             self.marker_needs("false", {"prism-native-build": "cancelled"}, **marker_key_), True),
             # Finding 3: the marker job's key needs no checkout here.
             ("the marker job's key, no checkout", self.marker_needs("false", {"rust-tests": "failure"}, **marker_key_),
              False),

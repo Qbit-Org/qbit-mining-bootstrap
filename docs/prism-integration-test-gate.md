@@ -216,6 +216,40 @@ workflow from its merge with this pull request's base branch, so a workflow
 changed on that base branch could have uploaded the artifact without running
 the shards; see that document's "What remains possible".
 
+### The test binaries are built once
+
+The shards build nothing. The `prism-native-build` job runs
+`python3 scripts/run_rust_test_shard.py --build`: every test binary of every
+shard, one package at a time as the shards' commands select them, then the
+scale test's second binary, then the server that the load harness's tests
+build for themselves. It stops at the first build that fails. It writes
+`target/prism-test-binaries.json` (the tree, the checkout's path, the compiler
+and the system the binaries were built on, and each command's binary) and
+uploads `target/` as the `prism-native-test-binaries` artifact, kept one day.
+Each shard downloads and unpacks it and runs with `--prebuilt`, which
+
+- refuses, before anything runs, a record of another tree, path, compiler or
+  system, and a record one of whose binaries is missing;
+- fetches the dependencies' sources, then gives everything under `target/`
+  one modification time, so that cargo finds nothing in it older than a
+  source (a checkout made after the build has newer files than an unpacked
+  `target/`, and cargo would otherwise build everything again);
+- runs the same `cargo test` commands as a shard that builds, so cargo still
+  starts each test binary in its package directory, with its own variables
+  and the job's;
+- sets cargo's compiler wrapper to a script that refuses to compile. A
+  command that makes cargo ask for a compile stops the shard at that command,
+  and the commands after it are reported as not run.
+
+A build failure is therefore printed once, in the build job, and each shard
+then fails in its first step. The binaries hold the checkout's path, so the
+build job and the shards run on the same runner image. Re-running one failed
+shard uses the artifact of the run's first attempt while it is kept; after
+that, re-run all jobs. A test that starts a build of its own (`build_server`
+in the load harness's tests) finds it done only when `TEST_TIME_BUILDS` in the
+script lists its command: a unit test reads the commands out of the test
+sources and fails when one is not listed.
+
 ### A failed test is run once more
 
 When a command fails and its test binary ran to its end and listed the tests
@@ -235,7 +269,7 @@ Nothing is run again when
   change that broke something, not a timing-sensitive test;
 - the shard is out of time (`--time-limit-minutes`, set below the job's
   timeout so the log is still uploaded);
-- the shard runs under `--dry-run`.
+- the shard stopped early, or runs under `--dry-run`.
 
 Those failures stand, each with a `NOT RETRIED` line that says why. A retry
 writes its gate lines to a file of its own, which is then appended to the
