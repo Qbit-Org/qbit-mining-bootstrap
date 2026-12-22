@@ -714,8 +714,10 @@ jobs:
     needs: tree-marker
     if: ${{ !cancelled() && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
-    # Not yet measured on this runner: set from the first runs of this job.
-    timeout-minutes: 30
+    # About three times its first runs: 6.2 min in run 51133944838, and 8.7
+    # with full debug information in 51125332652. A job that reaches its
+    # timeout fails the tree, so this stays well above an honest run.
+    timeout-minutes: 20
     env:
       # Both the same in the shards: cargo holds what it built to the settings
       # it was built with. Line tables in place of full debug information:
