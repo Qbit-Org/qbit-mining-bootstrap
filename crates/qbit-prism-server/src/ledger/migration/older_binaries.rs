@@ -130,6 +130,10 @@ pub(super) const OLDER_BINARIES: &[(i32, OlderBinaries)] = &[
 ];
 
 #[cfg(test)]
+#[path = "older_binaries_postgres_tests.rs"]
+mod postgres_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::{
         native_migration, DECLARED_ELSEWHERE, NATIVE_CAPABILITIES, NATIVE_MIGRATIONS,
