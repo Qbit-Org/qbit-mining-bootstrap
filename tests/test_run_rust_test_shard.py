@@ -226,6 +226,17 @@ class RustTestShardTests(unittest.TestCase):
                 "tests/by_commented_module/helper.rs": clean,
                 "tests/by_commented_module/other.rs": gated,
             },
+            # Block comments nest, and a comment opener inside a literal is not one.
+            "by_nested_comment": {
+                "tests/by_nested_comment.rs": 'include /* outer /* inner */ outer */ !("support/nested.rs");\n',
+                "tests/support/nested.rs": gated,
+            },
+            "by_comment_after_a_literal": {
+                "tests/by_comment_after_a_literal/main.rs":
+                    'const OPENER: &str = "/*";\nconst QUOTE: char = \'"\';\nmod /* note */ helper;\n',
+                "tests/by_comment_after_a_literal/helper.rs": gated,
+            },
+            "unterminated_comment": {"tests/unterminated_comment.rs": "fn passes() {}\n/* never closed\n"},
             "by_include": {
                 "tests/by_include.rs": 'include!("support/included.rs");\n',
                 "tests/support/included.rs": gated,
@@ -303,7 +314,8 @@ class RustTestShardTests(unittest.TestCase):
         ])
         reasons = {name: selection.reasons[package, kind, name] for package, kind, name in selection.reasons}
         for name in ("direct", "by_path", "by_raw_path", "by_module", "by_inline_module", "by_path_from_a_module",
-                     "by_commented_module", "by_include", "by_rename", "dev_only"):
+                     "by_commented_module", "by_nested_comment", "by_comment_after_a_literal", "by_include",
+                     "by_rename", "dev_only"):
             self.assertEqual(reasons[name], "its sources name the gate crate", name)
         self.assertEqual(reasons["by_carrier"], "its sources name carrier, which hands the gate crate on")
         self.assertEqual(reasons["by_second_carrier"], "its sources name relay, which hands the gate crate on")
@@ -316,13 +328,14 @@ class RustTestShardTests(unittest.TestCase):
             ("missing_module", "module nowhere of"), ("unreadable", "could not be read"),
             ("escaped_path", "has a path literal with an escape"), ("path_to_nowhere", "module helper of"),
             ("one_path_two_modules", "module first of"),
+            ("unterminated_comment", "has a comment or a literal that does not end"),
         ]:
             self.assertTrue(reasons[name].startswith("not proven: "), name)
             self.assertIn(why, reasons[name])
         self.assertEqual(ran(shards), Counter(
             (package, kind, "" if kind == "lib" else name) for package, kind, name in selection.reasons
         ))
-        self.assertEqual(len(selection.reasons), 22)
+        self.assertEqual(len(selection.reasons), 25)
 
     def test_a_workspace_without_the_gate_crate_proves_nothing(self):
         with tempfile.TemporaryDirectory() as directory:

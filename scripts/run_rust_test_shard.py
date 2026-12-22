@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 import datetime
+import functools
 import json
 import math
 import os
@@ -96,7 +97,7 @@ TARGET_KEY = re.compile(r"([A-Za-z0-9_-]+)::(" + "|".join(KINDS) + r")::([A-Za-z
 # may stand between the tokens of a declaration. In that second reading every
 # `mod` must be a plain declaration (or the `mod.rs` of a path); one that is
 # not, such as `mod $name` in a macro, leaves the target unproven.
-COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.DOTALL)
+LEXEME = re.compile(r'''//|/\*|"|'|(?<![A-Za-z0-9_])[bc]?r#*"''')
 MODULE = re.compile(r"\bmod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*([;{])")
 STRAY_MODULE = re.compile(r"(?<![A-Za-z0-9_#.])mod\b(?!\.rs\b)(?!\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*\s*[;{])")
 PATH_LITERAL = re.compile(r'\bpath\s*=\s*(?:"([^"]*)"|r(#*)"(.*?)"\2)')
@@ -221,8 +222,9 @@ def target_sources(root_file: Path) -> tuple[dict[Path, str], list[str]]:
     A superset of the real module tree: every `mod name;` is looked up beside
     the file and under each inline module of that file, every `path = "..."`
     literal that names a file is read, and so is every literal `include!`.
-    The second value lists what the walk could not follow: a `mod` that is
-    not a plain declaration, a computed `include!`, a `path` literal with an escape, a
+    The second value lists what the walk could not follow: a comment or
+    literal that does not end, a `mod` that is not a plain declaration, a
+    computed `include!`, a `path` literal with an escape, a
     file it could not read, a declared module with neither a file of its name
     nor a `path` literal that led to one. A target with any such entry is not
     proven free of gated tests.
@@ -250,7 +252,10 @@ def target_sources(root_file: Path) -> tuple[dict[Path, str], list[str]]:
             except (OSError, UnicodeDecodeError) as error:
                 unproven.append(f"{shown(path)} could not be read: {error.strerror if isinstance(error, OSError) else 'not UTF-8'}")
                 continue
-        blanked = COMMENT.sub(" ", texts[path])
+        blanked = blank_comments(texts[path])
+        if blanked is None:
+            unproven.append(f"{shown(path)} has a comment or a literal that does not end")
+            blanked = ""
         if STRAY_MODULE.search(blanked):
             unproven.append(f"{shown(path)} has a `mod` that is not a plain declaration")
         text = texts[path] + "\n" + blanked
@@ -303,6 +308,60 @@ def target_sources(root_file: Path) -> tuple[dict[Path, str], list[str]]:
     for path, names in sorted(missing.items()):
         unproven.extend(f"module {name} of {shown(path)} has no file" for name in sorted(names))
     return texts, unproven
+
+
+@functools.lru_cache(maxsize=None)
+def blank_comments(text: str) -> str | None:
+    """Rust source with each comment replaced by a space, or None when a
+    comment or a literal does not end.
+
+    Block comments nest, and a comment opener inside a string or character
+    literal is not one, so literals are stepped over whole and kept.
+    """
+    parts = []
+    cursor = 0
+    while matched := LEXEME.search(text, cursor):
+        start, end = matched.span()
+        parts.append(text[cursor:start])
+        opener = matched.group()
+        if opener == "//":
+            end = text.find("\n", end)
+            end = len(text) if end < 0 else end
+            parts.append(" ")
+        elif opener == "/*":
+            depth = 1
+            while depth:
+                closing, nested = text.find("*/", end), text.find("/*", end)
+                if closing < 0:
+                    return None
+                depth += 1 if 0 <= nested < closing else -1
+                end = (nested if 0 <= nested < closing else closing) + 2
+            parts.append(" ")
+        elif opener == "'":
+            # A character literal, or a lifetime, which has no closing quote.
+            if text[end:end + 1] == "\\":
+                end = text.find("'", end + 2)
+                if end < 0:
+                    return None
+                end += 1
+            elif text[end + 1:end + 2] == "'":
+                end += 2
+            parts.append(text[start:end])
+        else:
+            if opener == '"':
+                while end < len(text) and text[end] != '"':
+                    end += 2 if text[end] == "\\" else 1
+                end = end + 1 if end < len(text) else -1
+            else:
+                closing = '"' + "#" * opener.count("#")
+                end = text.find(closing, end)
+                end = end + len(closing) if end >= 0 else -1
+            if end < 0:
+                return None
+            parts.append(text[start:end])
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def mentions(texts: dict[Path, str], names: set[str]) -> bool:
