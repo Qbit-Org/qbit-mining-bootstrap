@@ -1714,11 +1714,15 @@ async fn the_binary_runs_both_subcommands() -> Result<()> {
 /// passes, and the document says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_target_that_never_serves_work_is_blocked() -> Result<()> {
-    // Bound and closed: nothing listens on it.
-    let address = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        listener.local_addr()?.to_string()
-    };
+    // Bound and kept for the whole test, never accepted on and never
+    // answered. A port that was bound, closed and only remembered by its
+    // number is a stale fact: another process can be listening on it by the
+    // time the sessions connect, and one that serves work ends the run with
+    // the ok exit code (EP-STATE). Held here, the port is this test's until
+    // it returns on any path, and a session's connection waits in the
+    // listener's queue for an answer that never comes.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?.to_string();
     let scratch = Scratch::new("blocked");
     let out = scratch.path("stats.json");
     let mut args = args(
@@ -1748,5 +1752,15 @@ async fn a_target_that_never_serves_work_is_blocked() -> Result<()> {
             >= 2
     );
     assert!(read(&out)["summary"]["rates"]["accepted_per_second"].is_null());
+    // The port was this test's through the whole run: a second listener
+    // still cannot have it. A listener dropped before the run leaves the
+    // address free, and this bind then succeeds.
+    let second = std::net::TcpListener::bind(&address);
+    assert_eq!(
+        second.as_ref().map_err(std::io::Error::kind).err(),
+        Some(std::io::ErrorKind::AddrInUse),
+        "{address} must still be held by this test's listener: {second:?}"
+    );
+    drop(listener);
     Ok(())
 }
