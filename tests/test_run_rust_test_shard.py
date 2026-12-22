@@ -566,6 +566,12 @@ class RustTestShardTests(unittest.TestCase):
             "seconds as a list": good | {"seconds": [5]},
             "an infinite weight": json.dumps(good).replace("30", "Infinity"),
             "a weight that is not a number": json.dumps(good).replace("30", "NaN"),
+            "a spread that is a list": good | {"spread": []},
+            "a spread of an unweighed target": good | {"spread": {"core::lib::lib": {"fastest": 1, "slowest": 90, "samples": 3}}},
+            "a spread without its samples": good | {"spread": {"core::test::test": {"fastest": 1, "slowest": 90}}},
+            "a spread of one sample": good | {"spread": {"core::test::test": {"fastest": 1, "slowest": 90, "samples": 1}}},
+            "a spread with a text sample": good | {"spread": {"core::test::test": {"fastest": "1", "slowest": 90, "samples": 3}}},
+            "a weight outside its spread": good | {"spread": {"core::test::test": {"fastest": 40, "slowest": 90, "samples": 3}}},
             "a repeated key": json.dumps(good).replace('"core::test::test": 30', '"core::test::test": 30, "core::test::test": 31'),
         }
         for name, document in cases.items():
@@ -587,6 +593,10 @@ class RustTestShardTests(unittest.TestCase):
         self.assertEqual(loaded.weight(("core", "test", "test")), 0)
         self.assertEqual(loaded.weight(("core", "lib", "lib")), 20)
         self.assertEqual((loaded.runs, loaded.first, loaded.last), (("1",), "2026-12-01", "2026-12-02"))
+        self.assertEqual(loaded.spread, {})
+        spread = {"core::test::test": {"fastest": 12, "slowest": 95, "samples": 4}}
+        with shard_environment(fixture_metadata(), durations=good | {"spread": spread}) as shard:
+            self.assertEqual(load_durations(shard.durations).spread, {("core", "test", "test"): (12, 95, 4)})
 
     def test_the_checked_in_durations_name_their_runs(self):
         durations = load_durations(DURATIONS_PATH)
@@ -596,6 +606,13 @@ class RustTestShardTests(unittest.TestCase):
         self.assertEqual(document["measured"]["runs"], sorted(document["measured"]["runs"]))
         for target in IGNORED:
             self.assertIn(target, durations.seconds)
+        # The refresh writes the spread; the loader accepts what it wrote.
+        self.assertEqual(
+            {key(target): {"fastest": low, "slowest": high, "samples": count}
+             for target, (low, high, count) in durations.spread.items()},
+            document["spread"],
+        )
+        self.assertIn(("qbit-prism-server", "test", "live_regtest"), durations.spread)
 
     def refresh(self, logs: dict[str, list[str]], metadata=None):
         with tempfile.TemporaryDirectory() as directory:

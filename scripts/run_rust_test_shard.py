@@ -192,15 +192,28 @@ def load_durations(path: Path) -> Durations:
             if matched is None:
                 raise ValueError(f"{name!r} is not a <package>::<kind>::<name> target")
             seconds[matched.groups()] = _seconds(value, name)
+        # Optional: a file written before the refresh recorded it has none.
+        if not isinstance(data.get("spread", {}), dict):
+            raise ValueError("'spread' must be an object")
+        spread = {}
+        for name, entry in data.get("spread", {}).items():
+            matched = TARGET_KEY.fullmatch(name)
+            if matched is None or matched.groups() not in seconds:
+                raise ValueError(f"'spread' names {name!r}, which 'seconds' does not hold")
+            if not isinstance(entry, dict) or set(entry) != {"fastest", "slowest", "samples"}:
+                raise ValueError(f"the spread of {name} must give fastest, slowest and samples")
+            fastest = _seconds(entry["fastest"], f"the fastest sample of {name}")
+            slowest = _seconds(entry["slowest"], f"the slowest sample of {name}")
+            samples = entry["samples"]
+            if isinstance(samples, bool) or not isinstance(samples, int) or samples < 2:
+                raise ValueError(f"the spread of {name} must count at least two samples, not {samples!r}")
+            if not fastest <= seconds[matched.groups()] <= slowest:
+                raise ValueError(f"the weight of {name} must lie between its fastest and its slowest sample")
+            spread[matched.groups()] = (fastest, slowest, samples)
     except OSError as error:
         raise ValueError(f"cannot read the shard durations {path}: {error.strerror or error}") from None
     except ValueError as error:  # includes json.JSONDecodeError and UnicodeDecodeError
         raise ValueError(f"shard durations {path}: {error}") from None
-    spread = {}
-    for name, entry in (data.get("spread") or {}).items():
-        matched = TARGET_KEY.fullmatch(name)
-        if matched and isinstance(entry, dict) and {"fastest", "slowest", "samples"} <= set(entry):
-            spread[matched.groups()] = (entry["fastest"], entry["slowest"], entry["samples"])
     return Durations(default, seconds, tuple(runs), measured["first"], measured["last"], spread)
 
 
