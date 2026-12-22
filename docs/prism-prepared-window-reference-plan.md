@@ -236,9 +236,14 @@ overlapping batches:
    key selection preserves the outer `clock_timestamp()` expiry recheck after
    a concurrent renewal's row-lock wait. No additional retention grace is added.
    This statement commits and releases all row locks before blob GC starts.
-2. `prune_unreferenced_blobs` starts a fresh five-second deadline and acquires
+2. `prune_unreferenced_blobs` starts a fresh five-second deadline and first
+   reads its page, at most 256 keys from each blob table, with the shared
+   writable fence and without any lock, and asks whether any key is
+   unreferenced. A page with none is passed: no lock is taken, and the cursor
+   advances as after a sweep that deleted nothing. Otherwise it acquires
    `SETTLEMENT_LOCK` **then `ORDER_LOCK`**, checks the shared writable fence,
-   and pages at most 256 keys from each blob table before filtering references.
+   and pages at most 256 keys from each blob table again before filtering
+   references; nothing from the unlocked read is used.
    Separate DELETE statements remove selected templates without any surviving
    job reference, and selected balances without any surviving job **or candidate**
    reference. Claim expiry does not affect retention, and unexpected terminal

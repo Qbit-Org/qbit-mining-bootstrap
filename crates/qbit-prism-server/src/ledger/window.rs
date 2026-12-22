@@ -572,6 +572,30 @@ impl Ledger {
         let mut tx = self.begin().await?;
         self.lock(&mut tx, SETTLEMENT_LOCK).await?;
         writable(&mut tx).await?;
+        {
+            // The accepted tip observed again, which is every poll between
+            // tips, writes nothing, so it takes no row lock: `FOR UPDATE`
+            // here would wait for each issued-job cohort's `FOR KEY SHARE`,
+            // and stop a fenced share append, which holds ORDER_LOCK, at its
+            // `FOR SHARE`. Every writer of these columns and of the revision
+            // holds SETTLEMENT_LOCK, as this transaction does, so the row
+            // read here is the one a locked read would return. Anything but
+            // the same work, tip and height goes on to the locked read
+            // below, and nothing read here reaches a check there.
+            let seen = sqlx::query("SELECT payout_revision,best_chainwork=$1::text::numeric AS same_work,best_tip_hash,best_tip_height FROM qbit_prism_cluster WHERE singleton")
+                .bind(&work).fetch_one(&mut *tx).await?;
+            if seen.try_get::<bool, _>("same_work")?
+                && seen
+                    .try_get::<Option<String>, _>("best_tip_hash")?
+                    .as_deref()
+                    == Some(&tip)
+                && seen.try_get::<Option<i64>, _>("best_tip_height")? == Some(height)
+            {
+                let revision: i64 = seen.try_get("payout_revision")?;
+                tx.commit().await?;
+                return Ok(revision);
+            }
+        }
         let row=sqlx::query("SELECT payout_revision,chain_epoch,best_chainwork=$1::text::numeric AS same_work,best_chainwork<$1::text::numeric AS more_work,best_tip_hash,best_tip_height FROM qbit_prism_cluster WHERE singleton FOR UPDATE")
             .bind(&work).fetch_one(&mut *tx).await?;
         let same: bool = row.try_get("same_work")?;
@@ -1473,47 +1497,51 @@ impl Ledger {
         // revision under SETTLEMENT_LOCK, which the gate's fencing bump and a
         // release also take (`carry.rs`).
         let prior_sql = self.job_prior_balance_sql_in(&mut tx).await?;
-        let rows = prior_balance_rows(&mut tx, prior_sql).await?;
+        // Owned with the build admission from here on: a refresh cancelled at
+        // the COMMIT drops these rows on a blocking thread, as a decode does.
+        let rows = completion.own(prior_balance_rows(&mut tx, prior_sql).await?);
+        // #478: the carry-forward debt gauge is set here, while
+        // SETTLEMENT_LOCK is still held, from the rows read under it. Every
+        // balance change takes that lock and sets the gauge once it has
+        // committed (`divergence.rs`), so none can set a newer debt before
+        // this one; set after the decode below, which holds no lock, this
+        // older debt could replace a confirmation's until the next refresh.
+        // It is a reading of committed balances whether or not the COMMIT,
+        // the decode or the window read then succeeds. Carry-free work
+        // reads no balances, so it says nothing about the debt; the gauge is
+        // read from canonical balances only.
+        if prior_sql == PRIOR_BALANCE_SQL {
+            let debt = balance_rows_debt(&rows)?;
+            if let Some(metrics) = self.metrics.as_deref() {
+                metrics.record_carry_forward_debt(debt);
+            }
+        }
+        // The anchor ends here. Nothing below reads the database before the
+        // window read's own transaction: the balances are decoded from the
+        // rows read above, under both locks and after the revision, so they
+        // and the revision are the anchor's whatever commits meanwhile, and
+        // appends do not wait behind ORDER_LOCK for a decode that grows with
+        // the number of accounts. The ledger clock's advance is committed
+        // whether or not the decode, or the window read after it, then
+        // succeeds: an anchor no snapshot uses only raises the floor of later
+        // stamps by the millisecond every anchor adds (migration 032).
+        tx.commit().await?;
+        drop(order);
         #[cfg(test)]
         let decode_hook = self.snapshot_decode_hook.lock().unwrap().clone();
-        // #478: every account's debt, summed on the decoding thread, for the
-        // carry-forward debt gauge.
-        let debt = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
-        let debt_sum = debt.clone();
-        let prior_balances = completion
-            .own(rows)
+        let prior_balances = rows
             .map_anyhow(move |rows| {
                 #[cfg(test)]
                 if let Some(hook) = decode_hook {
                     hook("balances");
                 }
-                let balances = decode_prior_balances(rows)?;
-                let sum: i128 = balances
-                    .iter()
-                    .map(|balance| (-balance.balance_sats).max(0))
-                    .sum();
-                debt_sum.store(
-                    u64::try_from(sum).unwrap_or(u64::MAX - 1),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                Ok(balances)
+                decode_prior_balances(rows)
             })
             .await?;
-        tx.commit().await?;
-        drop(order);
-        let debt = debt.load(std::sync::atomic::Ordering::Relaxed);
-        // Carry-free work reads no balances, so it says nothing about the
-        // debt; the gauge is read from canonical balances only.
-        if let Some(metrics) = self
-            .metrics
-            .as_deref()
-            .filter(|_| debt != u64::MAX && prior_sql == PRIOR_BALANCE_SQL)
-        {
-            metrics.record_carry_forward_debt(debt);
-        }
         // Ledger rows are immutable and later commits receive a timestamp
-        // strictly greater than this anchor. Release the ordering barrier
-        // before scanning a potentially large payout window.
+        // strictly greater than this anchor. The ordering barrier was
+        // released above, before the decode and before scanning a potentially
+        // large payout window.
         let mut tx = self.begin().await?;
         // The tag names the writer whose history the rows below are read
         // from, so it is read in this transaction, never the anchor's (#619).
@@ -1717,6 +1745,26 @@ async fn prior_balance_rows(
     sql: &'static str,
 ) -> Result<Vec<PgRow>, sqlx::Error> {
     sqlx::query(sql).fetch_all(&mut **tx).await
+}
+
+/// Every account's debt (#478), summed from the balance rows as read, for
+/// the anchor, which holds its locks while this runs. A balance arrives as
+/// text and only a negative one owes, so this looks at one column of each
+/// row and parses only the balances in debt; the rest of the decode waits
+/// until the locks are released.
+fn balance_rows_debt(rows: &[PgRow]) -> Result<u64> {
+    let Some(first) = rows.first() else {
+        return Ok(0);
+    };
+    let balance = sqlx::Column::ordinal(first.try_column("balance")?);
+    let mut debt = 0u128;
+    for row in rows {
+        let text: &str = row.try_get(balance)?;
+        if text.starts_with('-') {
+            debt = debt.saturating_add(text.parse::<i128>()?.unsigned_abs());
+        }
+    }
+    Ok(u64::try_from(debt).unwrap_or(u64::MAX))
 }
 
 fn decode_prior_balances(rows: Vec<PgRow>) -> Result<Vec<CarryForwardBalance>> {
@@ -2261,6 +2309,10 @@ impl WindowRead {
 #[cfg(test)]
 #[path = "window/reference_tests.rs"]
 mod reference_tests;
+
+#[cfg(test)]
+#[path = "window/anchor_decode_tests.rs"]
+mod anchor_decode_tests;
 
 /// Whether `error` is PostgreSQL refusing a row because the partitioned share
 /// ledger has no partition for its `share_seq`.
