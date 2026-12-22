@@ -2,8 +2,10 @@
 //! changing on an unchanged tip, the rate's validation at entry, the side
 //! report's block for it, and its place in what makes two runs one workload.
 //!
-//! The last test runs the harness end to end against a debug
-//! `qbit-prism-server` and a managed PostgreSQL 16 cluster, as
+//! Two tests need PostgreSQL 16 and are gated on `PRISM_TEST_PG_BIN_DIR`.
+//! One holds the block's own job-table reads out of a phase's database
+//! counters, against a managed primary. The other runs the harness end to
+//! end against a debug `qbit-prism-server` and a managed cluster, as
 //! `load_smoke.rs` does: one frontend and 20 sessions for 15 s, twice, once
 //! with the node churning and once without.
 
@@ -11,6 +13,7 @@ use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use qbit_prism_load::{
     cli::Args,
+    cluster::{self, ManagedPostgres, Replication},
     compare::{self, LoadedRun, Manifest},
     measure::{self, CounterDelta, JobTableReading, MetricsScrape},
     node::{
@@ -23,6 +26,7 @@ use qbit_prism_load::{
 };
 use qbit_prism_test_gate as test_gate;
 use serde_json::{json, Value};
+use sqlx::PgPool;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -188,6 +192,71 @@ async fn a_churning_node_changes_its_template_on_the_same_tip_at_the_configured_
     let tips = node.tip_changes();
     assert_eq!(tips.len(), 3);
     assert_eq!(tips[2].origin, TipOrigin::Pool);
+    Ok(())
+}
+
+#[tokio::test]
+async fn changes_counted_up_to_an_instant_do_not_move_when_later_tips_are_minted() -> Result<()> {
+    let churn = TemplateChurn::new(MAX_TEMPLATE_CHANGES_PER_MINUTE)?;
+    let period = Duration::from_millis(100);
+    let node = NodeState::with_churn(BITS, "addr", false, churn);
+    let bootstrap = node.tip_changes().pop().context("the bootstrap tip")?;
+    let from = bootstrap.monotonic;
+
+    // An interval that ends now, on the first tip.
+    tokio::time::sleep(period * 3 + Duration::from_millis(50)).await;
+    let to = Instant::now();
+    let counted = node.template_changes_between(from, to);
+    let listed = node.template_changes_until(to);
+    assert_eq!(counted, churn.changes_after(to - from));
+    assert!(counted >= 3, "three periods passed: {counted}");
+    assert_eq!(listed.len() as u64, counted);
+
+    // The node goes on: two more tips, each with changes of its own, and
+    // more changes on the first tip between `to` and the tip that replaced
+    // it. None of them belongs to the interval that ended at `to`.
+    tokio::time::sleep(period * 2 + Duration::from_millis(50)).await;
+    let second = node.mint_external_block();
+    tokio::time::sleep(period * 3 + Duration::from_millis(50)).await;
+    let third = node.mint_external_block();
+    tokio::time::sleep(period * 2 + Duration::from_millis(50)).await;
+    let now = Instant::now();
+    assert_eq!(node.template_changes_between(from, to), counted);
+    let listed_again = node.template_changes_until(to);
+    assert_eq!(listed_again.len() as u64, counted);
+    for (before, after) in listed.iter().zip(&listed_again) {
+        assert_eq!(
+            (before.count, before.on_tip, before.monotonic, &before.tip),
+            (after.count, after.on_tip, after.monotonic, &after.tip)
+        );
+        assert!(after.monotonic <= to);
+        assert_eq!(after.tip, bootstrap.hash);
+    }
+    // An interval that ended before any of this is as it was, too.
+    let early = from + period + Duration::from_millis(50);
+    assert_eq!(node.template_changes_between(from, early), 1);
+    assert_eq!(node.template_changes_until(early).len(), 1);
+    // An instant before the node existed has no change at all.
+    assert!(node
+        .template_changes_until(from - Duration::from_secs(1))
+        .is_empty());
+
+    // The later changes are counted where they fall: after `to`, on all
+    // three tips, and the whole record is the two intervals together.
+    let later = node.template_changes_between(to, now);
+    let everything = node.template_changes_until(now);
+    assert_eq!(everything.len() as u64, counted + later);
+    assert!(later >= 2 + 3 + 2 - 2, "{later} changes after the interval");
+    for tip in [&second, &third] {
+        assert!(
+            everything.iter().any(|change| change.tip == tip.hash),
+            "the tip at height {} made changes of its own",
+            tip.height
+        );
+    }
+    assert!(everything[counted as usize..]
+        .iter()
+        .all(|change| change.monotonic > to && change.monotonic <= now));
     Ok(())
 }
 
@@ -721,6 +790,191 @@ fn runs_that_differ_only_in_churn_are_different_workloads() -> Result<()> {
     assert_eq!(
         compare::setting_mismatches(&manifest, &runs, &expected_base),
         Vec::<String>::new()
+    );
+    Ok(())
+}
+
+/// Run `statements` in order on one connection and publish that backend's
+/// statistics before returning, so the WAL they wrote is in `pg_stat_wal`
+/// by the time anything reads it.
+async fn run_and_publish(pool: &PgPool, statements: &[&str]) -> Result<()> {
+    let mut connection = pool.acquire().await?;
+    for statement in statements {
+        sqlx::query(statement).execute(&mut *connection).await?;
+    }
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(&mut *connection)
+        .await?;
+    Ok(())
+}
+
+/// The WAL records between two counter reads.
+fn wal_records(from: &measure::DatabaseCounters, to: &measure::DatabaseCounters) -> Result<i64> {
+    let delta = measure::database_delta(from, to);
+    delta
+        .wal
+        .records
+        .with_context(|| format!("the WAL delta is unknown: {:?}", delta.wal))
+}
+
+/// Rows of the test's job table, in four bands of full pages: each band's
+/// dead rows are pruned by the first scan after they expire, and a pruned
+/// page is no longer full, so each step of the test needs pages no scan has
+/// pruned.
+const JOB_ROWS: i64 = 8_000;
+const BANDS: i64 = 4;
+const BAND: i64 = JOB_ROWS / BANDS;
+/// The most WAL records that may fall between a phase's two counter reads
+/// in this test without being the job-table scan's.
+///
+/// None of them is the harness's own: between the two reads it only reads
+/// statistics views. What can fall there is the server's
+/// background WAL, whatever the runner's speed: the background writer's
+/// standby snapshot (at most one every 15 s, one or two records) and, if a
+/// checkpoint completes just then, its checkpoint record and snapshot.
+/// Eight covers one of each twice over. A slower runner makes the window
+/// longer, not these records more frequent.
+const BACKGROUND_WAL_RECORDS_AT_MOST: i64 = 8;
+/// The control must clear that bound by this factor at least, or the test
+/// says so instead of passing on a margin too thin to mean anything.
+const CONTROL_MARGIN: i64 = 4;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_job_table_reads_stay_out_of_a_phases_database_counters() -> Result<()> {
+    let Some(pg_bin) = test_gate::pg_bin_dir(test_gate::site!())? else {
+        return Ok(());
+    };
+    let bin = PathBuf::from(pg_bin);
+    cluster::verify_bin_dir(&bin)?;
+    // The primary every managed run gets, with nothing else writing to it.
+    let mut managed = ManagedPostgres::start(bin, Replication::None, 20, false)
+        .await
+        .context("start the managed primary")?;
+    let pool = PgPool::connect(&managed.primary_url).await?;
+    let outcome = job_table_reads_against(&pool).await;
+    pool.close().await;
+    managed.stop();
+    outcome
+}
+
+async fn job_table_reads_against(pool: &PgPool) -> Result<()> {
+    // Autovacuum off for the table: only a scan may prune it.
+    run_and_publish(
+        pool,
+        &[
+            "CREATE TABLE qbit_prism_jobs (job_id bigint PRIMARY KEY, payload text NOT NULL) \
+             WITH (autovacuum_enabled = false)",
+            &format!(
+                "INSERT INTO qbit_prism_jobs \
+                 SELECT g, repeat('x', 400) FROM generate_series(1, {JOB_ROWS}) g"
+            ),
+        ],
+    )
+    .await?;
+    // What a pruning scan of one band writes is a count of pages, not a
+    // timing: one prune record for each full page that holds dead rows. The
+    // band's pages are read from the table itself, and half of them is the
+    // least the scan must write (a page the background writer holds at that
+    // instant is skipped, and the pages at a band's edges are shared).
+    let pages: i64 = sqlx::query_scalar(
+        "SELECT (pg_relation_size('qbit_prism_jobs') / current_setting('block_size')::bigint)::bigint",
+    )
+    .fetch_one(pool)
+    .await?;
+    let scan_wal_records_at_least = pages / BANDS / 2;
+    assert!(
+        scan_wal_records_at_least >= CONTROL_MARGIN * BACKGROUND_WAL_RECORDS_AT_MOST,
+        "{pages} pages give a control of {scan_wal_records_at_least} records, too close to the \
+         bound of {BACKGROUND_WAL_RECORDS_AT_MOST}"
+    );
+    let expire = |band: i64| {
+        format!(
+            "DELETE FROM qbit_prism_jobs WHERE job_id > {} AND job_id <= {} AND job_id % 2 = 0",
+            band * BAND,
+            (band + 1) * BAND
+        )
+    };
+
+    // The control: a scan of the job table over expired rows writes WAL, and
+    // read inside a counter window it is in that window's figures. This is
+    // what every phase of every preset would carry.
+    run_and_publish(pool, &[&expire(0)]).await?;
+    let before = measure::database_counters(pool).await;
+    let reading = measure::job_table(pool).await.map_err(anyhow::Error::msg)?;
+    let after = measure::database_counters(pool).await;
+    assert_eq!(reading.rows, JOB_ROWS - BAND / 2);
+    assert!(reading.total_relation_bytes > 0);
+    let visible = wal_records(&before, &after)?;
+    assert!(
+        visible >= scan_wal_records_at_least,
+        "a scan inside a counter window put {visible} WAL records in it, fewer than the \
+         {scan_wal_records_at_least} that pruning the band's pages writes"
+    );
+
+    // A phase's start: rows have expired since the last scan, and the scan
+    // that prunes them runs before the counters the phase starts from.
+    run_and_publish(pool, &[&expire(1)]).await?;
+    let start = measure::phase_database_start(pool).await;
+    let end = measure::phase_database_end(pool).await;
+    let expected_rows = JOB_ROWS - 2 * (BAND / 2);
+    for reading in [&start.job_table, &end.job_table] {
+        assert_eq!(reading.as_ref().map(|r| r.rows), Ok(expected_rows));
+    }
+    let in_phase = wal_records(&start.counters, &end.counters)?;
+    eprintln!(
+        "{pages} pages; a scan inside a counter window: {visible} WAL records (at least \
+         {scan_wal_records_at_least}); a phase whose start read pruned: {in_phase} (at most \
+         {BACKGROUND_WAL_RECORDS_AT_MOST})"
+    );
+    assert!(
+        in_phase <= BACKGROUND_WAL_RECORDS_AT_MOST,
+        "the start read's scan put {in_phase} WAL records in the phase's counters"
+    );
+
+    // What expiring one band costs by itself, with no scan near it: one
+    // record a row and the commit. Every band holds the same rows.
+    let before = measure::database_counters(pool).await;
+    run_and_publish(pool, &[&expire(2)]).await?;
+    let after = measure::database_counters(pool).await;
+    let expiry = wal_records(&before, &after)?;
+    assert!(
+        (expiry - (BAND / 2 + 1)).abs() <= BACKGROUND_WAL_RECORDS_AT_MOST,
+        "expiring {} rows wrote {expiry} WAL records",
+        BAND / 2
+    );
+
+    // A phase's end: rows expire during the phase, as the server's own
+    // expiry makes them, so the phase's counters hold that expiry and
+    // nothing more. The scan that prunes those rows is the phase's end
+    // read, after the counters the phase ends at. (The start read pruned
+    // the band above, before the counters the phase starts from.)
+    let start = measure::phase_database_start(pool).await;
+    run_and_publish(pool, &[&expire(3)]).await?;
+    let end = measure::phase_database_end(pool).await;
+    let in_phase = wal_records(&start.counters, &end.counters)?;
+    // The end read did prune, and its WAL is published by the time it
+    // returns: it is there for the next read, so it cannot surface inside a
+    // later phase.
+    let afterwards = measure::database_counters(pool).await;
+    let after_phase = wal_records(&end.counters, &afterwards)?;
+    eprintln!(
+        "expiring one band: {expiry} WAL records; a phase that expired one and whose end read \
+         pruned it: {in_phase} in it (the expiry, give or take \
+         {BACKGROUND_WAL_RECORDS_AT_MOST}), {after_phase} after it (at least \
+         {scan_wal_records_at_least})"
+    );
+    assert!(
+        (in_phase - expiry).abs() <= BACKGROUND_WAL_RECORDS_AT_MOST,
+        "the phase's counters hold {in_phase} WAL records where its own expiry wrote {expiry}: \
+         the end read's scan is among them"
+    );
+    assert!(
+        after_phase >= scan_wal_records_at_least,
+        "the end read's scan wrote {after_phase} WAL records after the phase's counters"
+    );
+    assert_eq!(
+        end.job_table.as_ref().map(|r| r.rows),
+        Ok(JOB_ROWS - BANDS * (BAND / 2))
     );
     Ok(())
 }
