@@ -253,6 +253,9 @@ impl CarriedColumns {
 /// What the peer says about itself, read each pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerFacts {
+    /// `pg_is_in_recovery()` on the session that answered: the database is a
+    /// standby, not the peer's writable primary.
+    pub in_recovery: bool,
     pub node: Option<NodeIndex>,
     pub config_fingerprint: Option<String>,
     pub share_seq_floor: Option<i64>,
@@ -519,12 +522,15 @@ fn compared_job_columns(columns: &str) -> String {
 pub mod peer {
     use super::*;
 
-    /// The peer's identity, fingerprint and floors. The cluster row is read
-    /// without a predicate: the table holds one row (its key is the
-    /// singleton), and the sync role may read only `config_fingerprint`.
+    /// Whether the peer's server is in recovery, and the peer's identity,
+    /// fingerprint and floors, in one statement, so all of it is one
+    /// server's answer. The cluster row is read without a predicate: the
+    /// table holds one row (its key is the singleton), and the sync role may
+    /// read only `config_fingerprint`.
     pub async fn facts(connection: &mut PgConnection) -> Result<PeerFacts> {
         let row = sqlx::query(&format!(
-            "SELECT (SELECT node_index FROM qbit_prism_node_identity WHERE singleton) AS node_index,\
+            "SELECT pg_is_in_recovery() AS in_recovery,\
+             (SELECT node_index FROM qbit_prism_node_identity WHERE singleton) AS node_index,\
              (SELECT config_fingerprint FROM qbit_prism_cluster) AS config_fingerprint,\
              (SELECT share_seq_floor FROM qbit_prism_node_lineage WHERE singleton) AS share_seq_floor,\
              (SELECT sync_seq_floor FROM qbit_prism_node_lineage WHERE singleton) AS sync_seq_floor,\
@@ -534,6 +540,7 @@ pub mod peer {
         .await?;
         let node: Option<i16> = row.try_get("node_index")?;
         Ok(PeerFacts {
+            in_recovery: row.try_get("in_recovery")?,
             node: node.and_then(|index| NodeIndex::from_index(index.into())),
             config_fingerprint: row.try_get("config_fingerprint")?,
             share_seq_floor: row.try_get("share_seq_floor")?,

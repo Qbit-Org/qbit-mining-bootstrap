@@ -13,9 +13,10 @@
 //!    `IDENTITY_RECHECK`) and hold a valid (origin_node, share_seq) index
 //!    (031, D-14), and while the own log is caught up its rollback evidence
 //!    must not have changed (D-8, D-17);
-//! 2. the peer, on the first path that answers, must be personalised as the
-//!    other node, hold a valid 031 index, run this cluster's fingerprint
-//!    (D-6), and carry the same columns of every copied table;
+//! 2. the peer, on the first path that answers, must be a writable primary
+//!    (not in recovery), personalised as the other node, hold a valid 031
+//!    index, run this cluster's fingerprint (D-6), and carry the same columns
+//!    of every copied table;
 //! 3. until the own log is caught up, this node's own shares are compared
 //!    with the peer's copy of them, from this database's own cursor over
 //!    the peer's shares or from where the two stop agreeing, whichever is
@@ -123,7 +124,8 @@ const ROLES: &str = "roles";
 pub enum Refusal {
     /// This database is not personalised as this node, or has drifted.
     LocalIdentity(String),
-    /// The peer's database is not personalised as the other node.
+    /// The peer's database is not the other node's writable primary: it is
+    /// in recovery (a standby), or not personalised as the other node.
     PeerIdentity(String),
     /// The peer runs another cluster fingerprint (D-6).
     Fingerprint,
@@ -567,7 +569,11 @@ impl PeerSync {
     ) -> Result<()> {
         let facts = bounded(peer::facts(connection)).await?;
         if let Some(refusal) = self.check_peer(connection, &facts, local_columns).await? {
-            tracing::error!(%refusal, "ALERT: the peer sync refuses this peer");
+            tracing::error!(
+                %refusal,
+                path = self.path_name(),
+                "ALERT: the peer sync refuses this peer"
+            );
             self.latch_without_peer().await?;
             report.own_log_caught_up = self.latch.caught_up;
             report.refused = Some(refusal);
@@ -634,15 +640,31 @@ impl PeerSync {
         Ok(refusal)
     }
 
-    /// The peer must be the other node, hold a valid 031 index, run this
-    /// cluster's fingerprint (D-6) and carry the same columns of every copied
-    /// table.
+    /// The peer must be a writable primary, the other node's, hold a valid
+    /// 031 index, run this cluster's fingerprint (D-6) and carry the same
+    /// columns of every copied table.
     async fn check_peer(
         &mut self,
         connection: &mut sqlx::PgConnection,
         facts: &PeerFacts,
         ours: &CarriedColumns,
     ) -> Result<Option<Refusal>> {
+        // First, whatever else it says of itself: a database in recovery is
+        // a standby, and nothing a pull reads there is safe to move a cursor
+        // by. The peer's writers hold the sync barrier's advisory lock on
+        // their primary, never on a standby, so the barrier is always free
+        // there, and a sequence's replayed `last_value` can run ahead of
+        // what the primary has handed out: a mark read there can pass rows
+        // that commit later. Either URL can name one (the fallback is "a
+        // second path to the same database" only by convention), so this is
+        // read on the path that answered, every pass.
+        if facts.in_recovery {
+            return Ok(Some(Refusal::PeerIdentity(
+                "it is in recovery (a standby): PRISM_PEER_DATABASE_URL and \
+                 PRISM_PEER_DATABASE_URL_FALLBACK must each name the peer's writable primary"
+                    .into(),
+            )));
+        }
         let peer = self.node.peer();
         match facts.node {
             Some(node) if node == peer => {}
