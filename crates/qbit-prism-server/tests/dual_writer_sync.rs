@@ -491,6 +491,1792 @@ async fn a_restored_node_recovers_its_own_log_from_the_peer() -> Result<()> {
     .await
 }
 
+/// Node A's shares that `peer` holds and `local` neither holds identically,
+/// column for column under the same share_seq, nor records as a conflict.
+async fn own_shares_left_silently_different(local: &PgPool, peer: &PgPool) -> Result<Vec<Value>> {
+    let held: BTreeMap<i64, Value> = share_rows(local, 0)
+        .await?
+        .into_iter()
+        .filter_map(|row| Some((row.get("share_seq")?.as_i64()?, row)))
+        .collect();
+    let recorded: Vec<String> = sqlx::query_scalar(
+        "SELECT row_key FROM qbit_prism_peer_sync_conflicts WHERE source_table='qbit_share_ledger' AND origin_node=0",
+    )
+    .fetch_all(local)
+    .await?;
+    let mut silent = Vec::new();
+    for row in share_rows(peer, 0).await? {
+        let share_seq = row
+            .get("share_seq")
+            .and_then(Value::as_i64)
+            .context("share_seq")?;
+        let share_id = row
+            .get("share_id")
+            .and_then(Value::as_str)
+            .context("share_id")?;
+        if held.get(&share_seq) != Some(&row) && !recorded.iter().any(|key| key == share_id) {
+            silent.push(row);
+        }
+    }
+    Ok(silent)
+}
+
+/// The value of `series` in a metrics scrape, 0 when it is absent.
+fn scraped(scrape: &str, series: &str) -> f64 {
+    scrape
+        .lines()
+        .find_map(|line| line.strip_prefix(series))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0.0)
+}
+
+const SHARE_CONFLICTS: &str = "qbit_prism_peer_sync_conflicts_total{table=\"qbit_share_ledger\"}";
+
+/// #972: a node whose database was rolled back, and which appended a share
+/// before its own-log recovery ran. The new row took a share_seq the peer
+/// holds with other content, at the highest own share held here and below
+/// the peer's cursor, so neither node's pull ever offers it. Recovery never
+/// sets the latch over that: afterwards every own share the peer holds is
+/// held here identically or recorded as a conflict, the conflict is
+/// counted, the local row is kept, and the latch stays unset on the next
+/// pass, after a restart and without the peer.
+#[tokio::test]
+async fn a_restored_node_that_appended_before_recovery_never_latches_over_a_silent_difference(
+) -> Result<()> {
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    pair(&raw, async |pair| {
+        append(&pair.a, &["e1", "e2"]).await?;
+        let (mut on_a, _) = sync(&pair.a, NodeIndex::A, &pair.b_url);
+        pass_until(&mut on_a, async |report| Ok(report.own_log_caught_up)).await?;
+        // The backup: a copy of A as it is now.
+        let backup = FixtureDatabase::open(&raw, "sync_backup_").await?;
+        let result = async {
+            pg_copy(&pair.a.pool, &backup).await?;
+            // A goes on, and B pulls everything.
+            let later = append(&pair.a, &["l1", "l2", "l3"]).await?;
+            let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+            pass_until(&mut on_b, async |_| Ok(shares_of(&pair.b.pool, 0).await?.len() == 5)).await?;
+            // A is rolled back to the backup, and appends one share before
+            // its own-log recovery has run.
+            let restored = Ledger::connect(&backup.url, "node-a".into(), 8, true).await?;
+            ensure!(shares_of(&restored.pool, 0).await?.len() == 2);
+            let overwritten = append(&restored, &["n1"]).await?[0];
+            // The new row took the share_seq of the first share B holds past
+            // the backup, with another share's content: nothing here passes
+            // because the two rows happen to agree or to lie apart.
+            let kept = (overwritten, share("n1").share_id);
+            let theirs = (later[0], share("l1").share_id);
+            ensure!(overwritten == later[0], "the new row took {overwritten}, B holds {later:?}");
+            ensure!(shares_of(&pair.b.pool, 0).await?.contains(&theirs));
+            ensure!(shares_of(&restored.pool, 0).await?.last() == Some(&kept));
+            let silent = own_shares_left_silently_different(&restored.pool, &pair.b.pool).await?;
+            ensure!(silent.len() == 3, "before recovery: {silent:?}");
+
+            // B's three shares past the backup come in two batches, the
+            // overwritten one in the first: the second is applied all the
+            // same.
+            let (mut on_restored, metrics) =
+                sync_in_batches(&restored, NodeIndex::A, &pair.b_url, 2);
+            let first = on_restored.pass().await;
+            // Every own share B holds is here as B holds it, or recorded.
+            let silent = own_shares_left_silently_different(&restored.pool, &pair.b.pool).await?;
+            ensure!(
+                silent.is_empty(),
+                "recovery ({first:?}) left own shares the peer holds different here with nothing recorded: {silent:?}"
+            );
+            // The overwritten one cannot be put back: it is recorded, under
+            // the share B holds, and the local row is kept, not written over.
+            let recorded: Vec<(String, i16)> = sqlx::query_as(
+                "SELECT row_key,origin_node FROM qbit_prism_peer_sync_conflicts WHERE source_table='qbit_share_ledger'",
+            )
+            .fetch_all(&restored.pool)
+            .await?;
+            ensure!(recorded == [(theirs.1.clone(), 0)], "{recorded:?}");
+            let held = shares_of(&restored.pool, 0).await?;
+            ensure!(held.contains(&kept) && !held.contains(&theirs), "{held:?}");
+            // The two B holds above it came back as B holds them.
+            ensure!(
+                held.iter().map(|(seq, _)| *seq).collect::<Vec<_>>()[2..] == later[..],
+                "{held:?}"
+            );
+            // Counted, and the latch unset.
+            let scrape = metrics.render();
+            ensure!(scraped(&scrape, SHARE_CONFLICTS) >= 1.0, "{scrape}");
+            ensure!(scrape.contains("qbit_prism_peer_sync_own_log_caught_up 0"), "{scrape}");
+            ensure!(
+                first.as_ref().is_err_and(|error| format!("{error:#}").contains("diverged")),
+                "{first:?}"
+            );
+            ensure!(!on_restored.subscribe().borrow().own_log_caught_up);
+            ensure!(
+                restored.node_lineage().await?.and_then(|lineage| lineage.verified).is_none(),
+                "the verification outlived a diverged own log"
+            );
+            // It stays unset: the next pass, which finds the two shares above
+            // the overwritten one held already, meets the difference again.
+            let sightings = scraped(&metrics.render(), SHARE_CONFLICTS);
+            let again = on_restored.pass().await;
+            ensure!(
+                again.as_ref().is_err_and(|error| format!("{error:#}").contains("diverged")),
+                "{again:?}"
+            );
+            let scrape = metrics.render();
+            ensure!(scraped(&scrape, SHARE_CONFLICTS) > sightings, "{scrape}");
+            ensure!(scrape.contains("qbit_prism_peer_sync_own_log_caught_up 0"), "{scrape}");
+            // So does a restart, with the peer and without it.
+            let (mut restarted, metrics) = sync(&restored, NodeIndex::A, &pair.b_url);
+            let refused = restarted.pass().await;
+            ensure!(
+                refused.as_ref().is_err_and(|error| format!("{error:#}").contains("diverged")),
+                "{refused:?}"
+            );
+            ensure!(metrics
+                .render()
+                .contains("qbit_prism_peer_sync_own_log_caught_up 0"));
+            let (mut cut_off, _) = sync(&restored, NodeIndex::A, &dead_url(&pair.b_url)?);
+            ensure!(!cut_off.pass().await?.own_log_caught_up);
+            ensure!(
+                own_shares_left_silently_different(&restored.pool, &pair.b.pool).await?.is_empty()
+            );
+            let seen: i64 = sqlx::query_scalar(
+                "SELECT seen_count FROM qbit_prism_peer_sync_conflicts WHERE row_key=$1",
+            )
+            .bind(&theirs.1)
+            .fetch_one(&restored.pool)
+            .await?;
+            ensure!(seen >= 3, "each pass that met the difference counts it: {seen}");
+            restored.pool.close().await;
+            Ok(())
+        }
+        .await;
+        backup.close(result).await
+    })
+    .await
+}
+
+/// A pool of one connection to `url`: each statement on it runs on that
+/// connection, so a transaction opened on it stays open across them.
+async fn one_connection(url: &str) -> Result<PgPool> {
+    Ok(sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(url)
+        .await?)
+}
+
+/// `pool`'s node's cursor over the peer's shares and its refused mark.
+async fn share_cursor(pool: &PgPool) -> Result<(i64, Option<i64>)> {
+    Ok(sqlx::query_as(
+        "SELECT scanned_through,ingested_through FROM qbit_prism_peer_sync_cursors WHERE stream='shares'",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+/// The conflicts `pool`'s database records for shares node A originated.
+async fn own_share_conflicts(pool: &PgPool) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT row_key FROM qbit_prism_peer_sync_conflicts WHERE source_table='qbit_share_ledger' \
+         AND origin_node=0 ORDER BY row_key",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+/// [`sync`], reading the peer's shares `rows` at a time.
+fn sync_in_batches(
+    ledger: &Ledger,
+    node: NodeIndex,
+    peer: &str,
+    rows: u32,
+) -> (PeerSync, Arc<Metrics>) {
+    let metrics = Arc::new(Metrics::default());
+    let config = DualWriterConfig {
+        peer_sync_batch_rows: rows,
+        ..config(node, peer, None)
+    };
+    let (sync, _) = PeerSync::new(ledger.clone(), &config, Some(metrics.clone()));
+    (sync, metrics)
+}
+
+/// #972, the other way round: the restored node's new share takes a
+/// share_seq at which the peer holds nothing, at or below the peer's cursor
+/// over this node's shares. No row the peer holds differs here once the
+/// lost ones are back, yet the peer reads this node's shares upward from
+/// its cursor only and never takes the new one, so the two ledgers would
+/// differ for good. Recovery records it as a conflict, under the share held
+/// here, and the latch stays unset on the next pass and after a restart.
+///
+/// The first recovery here fails to record it, as one that crashed at that
+/// point would. It must not have kept the lost shares above the new one by
+/// then: with those back, the highest own share held agrees with the peer's,
+/// and nothing would lead the next recovery to the share below them. And it
+/// must have forgotten the last verification by then, which the backup
+/// still shows: the latch would set from it.
+///
+/// Once recorded, the share keeps the latch unset whatever the peer's
+/// refused mark does: at the end the mark moves past it.
+#[tokio::test]
+async fn a_restored_node_whose_new_share_the_peer_will_never_read_never_latches() -> Result<()> {
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    pair(&raw, async |pair| {
+        append(&pair.a, &["e1", "e2"]).await?;
+        let (mut on_a, _) = sync(&pair.a, NodeIndex::A, &pair.b_url);
+        pass_until(&mut on_a, async |report| Ok(report.own_log_caught_up)).await?;
+        let backup = FixtureDatabase::open(&raw, "sync_backup_").await?;
+        let result = async {
+            pg_copy(&pair.a.pool, &backup).await?;
+            // A draws a share_seq it never commits, as an append that rolls
+            // back does, so the shares it appends next leave it empty.
+            let skipped: i64 =
+                sqlx::query_scalar("SELECT nextval('qbit_share_ledger_share_seq_seq')")
+                    .fetch_one(&pair.a.pool)
+                    .await?;
+            let later = append(&pair.a, &["l1", "l2", "l3"]).await?;
+            let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+            pass_until(&mut on_b, async |_| {
+                Ok(shares_of(&pair.b.pool, 0).await?.len() == 5)
+            })
+            .await?;
+            let (cursor, refused) = share_cursor(&pair.b.pool).await?;
+            // A is rolled back to the backup and appends one share before
+            // its own-log recovery has run: at the position B holds nothing
+            // at, below the shares B holds and below B's cursor.
+            let restored = Ledger::connect(&backup.url, "node-a".into(), 8, true).await?;
+            let ours = (append(&restored, &["n1"]).await?[0], share("n1").share_id);
+            ensure!(
+                ours.0 == skipped && ours.0 < later[0] && ours.0 <= cursor && refused.is_none(),
+                "the new row took {}; B holds {later:?}, cursor {cursor}, refused {refused:?}",
+                ours.0
+            );
+            ensure!(shares_of(&pair.b.pool, 0)
+                .await?
+                .iter()
+                .all(|(seq, _)| *seq != ours.0));
+
+            // Recording a conflict fails, for the first recovery only.
+            sqlx::raw_sql(
+                "CREATE FUNCTION fail_record() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                 RAISE EXCEPTION 'recording the conflict fails'; END $$; \
+                 CREATE TRIGGER fail_record BEFORE INSERT ON qbit_prism_peer_sync_conflicts \
+                 FOR EACH ROW EXECUTE FUNCTION fail_record();",
+            )
+            .execute(&restored.pool)
+            .await?;
+            let (mut stopped, metrics) = sync(&restored, NodeIndex::A, &pair.b_url);
+            let cut_short = stopped.pass().await;
+            ensure!(
+                cut_short.as_ref().is_err_and(|error| {
+                    let error = format!("{error:#}");
+                    error.contains("recording the conflict fails") && !error.contains("diverged")
+                }),
+                "{cut_short:?}"
+            );
+            // Nothing above the new share was taken back before it was
+            // recorded, and the latch is unset.
+            let kept = shares_of(&restored.pool, 0).await?;
+            ensure!(
+                kept.len() == 3 && kept.contains(&ours),
+                "a recovery that failed to record the share the peer never reads kept {kept:?}"
+            );
+            ensure!(own_share_conflicts(&restored.pool).await?.is_empty());
+            // The backup shows the evidence of its last verification, as a
+            // restore that kept the timeline does. Recovery forgot it before
+            // it tried to record the share, so neither the failed pass nor a
+            // start without the peer sets the latch from it.
+            ensure!(
+                metrics
+                    .render()
+                    .contains("qbit_prism_peer_sync_own_log_caught_up 0"),
+                "the recovery that failed to record the share set the latch"
+            );
+            ensure!(
+                restored
+                    .node_lineage()
+                    .await?
+                    .and_then(|lineage| lineage.verified)
+                    .is_none(),
+                "the verification outlived a share the peer never reads"
+            );
+            let (mut cut_off, _) = sync(&restored, NodeIndex::A, &dead_url(&pair.b_url)?);
+            ensure!(!cut_off.pass().await?.own_log_caught_up);
+            sqlx::raw_sql("DROP TRIGGER fail_record ON qbit_prism_peer_sync_conflicts")
+                .execute(&restored.pool)
+                .await?;
+
+            // The node starts again: the share is found, as it would have
+            // been the first time.
+            let (mut on_restored, metrics) = sync(&restored, NodeIndex::A, &pair.b_url);
+            let first = on_restored.pass().await;
+            // The shares B holds are back as B holds them: no row B holds
+            // differs here, and none is recorded.
+            ensure!(share_rows(&restored.pool, 0).await?.len() == 6);
+            ensure!(
+                own_shares_left_silently_different(&restored.pool, &pair.b.pool)
+                    .await?
+                    .is_empty()
+            );
+            // The share B will never read is recorded, and kept.
+            let recorded = own_share_conflicts(&restored.pool).await?;
+            ensure!(
+                recorded == [ours.1.as_str()],
+                "recovery ({first:?}) recorded {recorded:?} for the share the peer never reads"
+            );
+            ensure!(shares_of(&restored.pool, 0).await?.contains(&ours));
+            let scrape = metrics.render();
+            ensure!(scraped(&scrape, SHARE_CONFLICTS) >= 1.0, "{scrape}");
+            ensure!(
+                scrape.contains("qbit_prism_peer_sync_own_log_caught_up 0"),
+                "{scrape}"
+            );
+            ensure!(
+                first
+                    .as_ref()
+                    .is_err_and(|error| format!("{error:#}").contains("diverged")),
+                "{first:?}"
+            );
+            ensure!(
+                restored
+                    .node_lineage()
+                    .await?
+                    .and_then(|lineage| lineage.verified)
+                    .is_none(),
+                "the verification outlived a diverged own log"
+            );
+            // It stays unset on the next pass and after a restart, with the
+            // peer and without it, and each sighting is counted.
+            let sightings = scraped(&metrics.render(), SHARE_CONFLICTS);
+            let again = on_restored.pass().await;
+            ensure!(
+                again
+                    .as_ref()
+                    .is_err_and(|error| format!("{error:#}").contains("diverged")),
+                "{again:?}"
+            );
+            ensure!(scraped(&metrics.render(), SHARE_CONFLICTS) > sightings);
+            let (mut restarted, metrics) = sync(&restored, NodeIndex::A, &pair.b_url);
+            let refused = restarted.pass().await;
+            ensure!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| format!("{error:#}").contains("diverged")),
+                "{refused:?}"
+            );
+            ensure!(metrics
+                .render()
+                .contains("qbit_prism_peer_sync_own_log_caught_up 0"));
+            let (mut cut_off, _) = sync(&restored, NodeIndex::A, &dead_url(&pair.b_url)?);
+            ensure!(!cut_off.pass().await?.own_log_caught_up);
+            ensure!(own_share_conflicts(&restored.pool).await? == [ours.1.as_str()]);
+            // And B, pulling from the restored node, never takes it.
+            let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &backup.url);
+            for _ in 0..3 {
+                on_b.pass().await?;
+            }
+            let theirs = shares_of(&pair.b.pool, 0).await?;
+            ensure!(theirs.len() == 5 && !theirs.contains(&ours), "{theirs:?}");
+            // B's refused mark moves past the recorded share, as it does when
+            // B refuses a later share of this node's. The share is recorded:
+            // it keeps the latch unset until it is resolved, wherever the
+            // mark stands.
+            sqlx::query(
+                "UPDATE qbit_prism_peer_sync_cursors SET ingested_through=$1 WHERE stream='shares'",
+            )
+            .bind(later[2])
+            .execute(&pair.b.pool)
+            .await?;
+            let (cursor, refused) = share_cursor(&pair.b.pool).await?;
+            ensure!(
+                refused.is_some_and(|refused| ours.0 < refused && refused <= cursor),
+                "{ours:?} {refused:?} {cursor}"
+            );
+            let (mut past_the_mark, metrics) = sync(&restored, NodeIndex::A, &pair.b_url);
+            let refused = past_the_mark.pass().await;
+            ensure!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| format!("{error:#}").contains("diverged")),
+                "with the peer's refused mark past the recorded share: {refused:?}"
+            );
+            ensure!(metrics
+                .render()
+                .contains("qbit_prism_peer_sync_own_log_caught_up 0"));
+            restored.pool.close().await;
+            Ok(())
+        }
+        .await;
+        backup.close(result).await
+    })
+    .await
+}
+
+/// Start an own-log recovery of A and stop it at its read of the batch of
+/// its own shares B holds, after it has read the ranges B's ledger has a
+/// partition attached for, or, with `before_it`, at the single-row read
+/// that precedes that: the recovery's task, the connection to B whose
+/// transaction holds it there (roll it back to let the read go), and the
+/// recovery's backend on B.
+///
+/// It is stopped at each of its reads of B's rows in turn, on the header
+/// mappings every one of them reads, until it stands at the read of the
+/// batch: the next request for the mappings waits behind the read it lets
+/// through, and is granted when that ends.
+async fn recovery_at_its_batch_read(
+    pair: &Pair,
+    before_it: bool,
+) -> Result<(tokio::task::JoinHandle<Result<PassReport>>, PgPool, i32)> {
+    let batch_read = "WITH picked AS MATERIALIZED (SELECT s.* FROM qbit_share_ledger s \
+                      WHERE s.origin_node BETWEEN $1 AND $1 AND s.share_seq>$2";
+    ensure!(peer::shares_of_sql().starts_with(batch_read));
+    let mappings = "LOCK TABLE qbit_prism_share_hashes IN ACCESS EXCLUSIVE MODE";
+    let mut holder = one_connection(&pair.b_url).await?;
+    let mut holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&holder)
+        .await?;
+    sqlx::raw_sql(&format!("BEGIN; {mappings}"))
+        .execute(&holder)
+        .await?;
+    let recovery = tokio::spawn({
+        let (mut restarted, _) = sync(&pair.a, NodeIndex::A, &pair.b_url);
+        async move { restarted.pass().await }
+    });
+    // Three waits stand before the batch's: the read of the highest own
+    // share B holds waits when it is prepared and again when it runs, and
+    // the read at A's own cursor, which is the lower since A has appended
+    // since it last pulled, runs the statement already prepared.
+    let mut single_rows = 0;
+    loop {
+        let waiting = blocked_by(&pair.b.pool, holder_pid, "WITH picked AS MATERIALIZED").await?;
+        let read: String = sqlx::query_scalar("SELECT query FROM pg_stat_activity WHERE pid=$1")
+            .bind(waiting)
+            .fetch_one(&pair.b.pool)
+            .await?;
+        if read.starts_with(batch_read) {
+            ensure!(!before_it, "no single-row read stood before the batch's");
+            return Ok((recovery, holder, waiting));
+        }
+        single_rows += 1;
+        if before_it && single_rows == 3 {
+            return Ok((recovery, holder, waiting));
+        }
+        let next = one_connection(&pair.b_url).await?;
+        let next_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&next)
+            .await?;
+        sqlx::raw_sql("BEGIN").execute(&next).await?;
+        let queued = tokio::spawn({
+            let next = next.clone();
+            async move { sqlx::raw_sql(mappings).execute(&next).await }
+        });
+        blocked_by(&pair.b.pool, holder_pid, mappings).await?;
+        sqlx::raw_sql("ROLLBACK").execute(&holder).await?;
+        holder.close().await;
+        queued.await??;
+        (holder, holder_pid) = (next, next_pid);
+    }
+}
+
+/// #972: a restart with nothing lost records no conflict and sets the
+/// latch, whatever the peer has yet to take or has refused. Each case is an
+/// own share held here that the peer does not hold, and each fails one
+/// bound of the rule for a share the peer will never read: one below every
+/// share the peer holds (its retention dropped what this node keeps), an
+/// accepted one the peer refused (at or below its refused mark), a rejected
+/// one it refused (which leaves no mark), and those above its cursor, which
+/// it has yet to read. Two cases are the read order: a pull that lands
+/// after recovery read the peer's cursor and before it reads the peer's
+/// rows, and one that lands after it read the peer's rows and before the
+/// peer's cursor is read again. The last four are about the peer's
+/// partitions: one it had detached when its rows were read and has attached
+/// again since, a share in one it has archived and detached while it keeps
+/// an older one, one it starts to detach between the recovery's read of its
+/// attached ranges and its read of its rows, and one whose detach commits
+/// just before those two reads.
+#[tokio::test]
+async fn a_restart_with_nothing_lost_never_takes_the_peers_backlog_or_refusals_for_a_rollback(
+) -> Result<()> {
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    pair(&raw, async |pair| {
+        // A restart of A: caught up in one pass, and no conflict for a share
+        // A originated, in the table or in the pass.
+        let restart = async |case: &str| -> Result<()> {
+            let (mut restarted, _) = sync(&pair.a, NodeIndex::A, &pair.b_url);
+            let report = restarted.pass().await;
+            let recorded = own_share_conflicts(&pair.a.pool).await?;
+            ensure!(recorded.is_empty(), "{case}: {recorded:?} after {report:?}");
+            ensure!(
+                report.as_ref().is_ok_and(|report| report.own_log_caught_up),
+                "{case}: {report:?}"
+            );
+            ensure!(
+                pair.a.node_lineage().await?.and_then(|lineage| lineage.verified).is_some(),
+                "{case}: no verification"
+            );
+            Ok(())
+        };
+        // 1. An own share B never held, below every one it holds: B's
+        //    cursor starts above it.
+        let old = append(&pair.a, &["old"]).await?[0];
+        sqlx::query("INSERT INTO qbit_prism_peer_sync_cursors(stream,peer_node,scanned_through) VALUES('shares',0,$1)")
+            .bind(old)
+            .execute(&pair.b.pool)
+            .await?;
+        let held = (append(&pair.a, &["held"]).await?[0], share("held").share_id);
+        let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+        pass_until(&mut on_b, async |_| Ok(shares_of(&pair.b.pool, 0).await? == std::slice::from_ref(&held))).await?;
+        let (cursor, refused) = share_cursor(&pair.b.pool).await?;
+        ensure!(old < held.0 && held.0 <= cursor && refused.is_none(), "{old} {cursor} {refused:?}");
+        restart("a share below every one the peer holds").await?;
+        // 2. An accepted share B refuses, crediting its header to another
+        //    share, and a rejected one B refuses, holding its ID as a
+        //    rejected share of its own.
+        let contested = append(&pair.a, &["contested"]).await?[0];
+        let rejected_twice = format!("worker:{}", hex("rejected twice"));
+        for pool in [&pair.a.pool, &pair.b.pool] {
+            sqlx::query("INSERT INTO qbit_share_ledger(share_id,miner_id,payout_order_key,p2mr_program,share_difficulty,network_difficulty,template_height,job_id,job_issued_at,ntime,accepted_at,accepted,reject_reason,writer_id,writer_epoch) VALUES($1,'miner','miner',decode(repeat('11',32),'hex'),1,100,100,'job',to_timestamp(0.001),1,clock_timestamp(),false,'stale-job','writer',0)")
+                .bind(&rejected_twice).execute(pool).await?;
+        }
+        let rejected: i64 = sqlx::query_scalar("SELECT share_seq FROM qbit_share_ledger WHERE share_id=$1")
+            .bind(&rejected_twice)
+            .fetch_one(&pair.a.pool)
+            .await?;
+        let header = hex("contested");
+        let mut tx = pair.b.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(ORDER_LOCK).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO qbit_share_ledger(share_id,miner_id,payout_order_key,p2mr_program,share_difficulty,network_difficulty,template_height,job_id,job_issued_at,ntime,accepted_at,writer_id,writer_epoch) VALUES($1,'miner','miner',decode(repeat('11',32),'hex'),1,100,100,'job',to_timestamp(0.001),1,clock_timestamp(),'node-b',0)")
+            .bind(format!("other:{header}")).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO qbit_prism_share_hashes(header_hash,share_id) VALUES($1,$2)")
+            .bind(&header).bind(format!("other:{header}")).execute(&mut *tx).await?;
+        tx.commit().await?;
+        pass_until(&mut on_b, async |_| {
+            Ok(count(&pair.b.pool, "SELECT count(*) FROM qbit_prism_peer_sync_conflicts WHERE source_table='qbit_share_ledger' AND origin_node=0").await? == 2)
+        })
+        .await?;
+        let (cursor, refused) = share_cursor(&pair.b.pool).await?;
+        ensure!(
+            contested < rejected && rejected <= cursor && refused == Some(contested),
+            "{contested} {rejected} {cursor} {refused:?}"
+        );
+        ensure!(shares_of(&pair.b.pool, 0).await? == std::slice::from_ref(&held));
+        // 3. Shares B has yet to read: above its cursor.
+        let ahead = append(&pair.a, &["ahead1", "ahead2"]).await?;
+        ensure!(ahead[0] > cursor);
+        restart("shares the peer refused, and shares above its cursor").await?;
+        // 4. B pulls those two after A's recovery has read B's cursor and
+        //    before it reads any row B holds: the recovery waits at its
+        //    first statement after the cursor, on a table only A reads.
+        let mut lock = pair.a.pool.begin().await?;
+        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *lock)
+            .await?;
+        sqlx::raw_sql("LOCK TABLE qbit_prism_peer_sync_conflicts IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await?;
+        let recovery = tokio::spawn({
+            let (mut restarted, _) = sync(&pair.a, NodeIndex::A, &pair.b_url);
+            async move { restarted.pass().await }
+        });
+        blocked_by(&pair.a.pool, blocker, "SELECT row_key FROM qbit_prism_peer_sync_conflicts").await?;
+        pass_until(&mut on_b, async |_| Ok(shares_of(&pair.b.pool, 0).await?.len() == 3)).await?;
+        let (moved, _) = share_cursor(&pair.b.pool).await?;
+        ensure!(moved >= ahead[1] && moved > cursor, "{cursor} {moved}");
+        lock.rollback().await?;
+        let report = recovery.await?;
+        let recorded = own_share_conflicts(&pair.a.pool).await?;
+        ensure!(recorded.is_empty(), "a pull between the two reads: {recorded:?} after {report:?}");
+        ensure!(
+            report.as_ref().is_ok_and(|report| report.own_log_caught_up),
+            "a pull between the two reads: {report:?}"
+        );
+        // 5. The other side of the read order: a pull that lands after the
+        //    recovery has read the rows B holds, and before B's cursor is
+        //    read again. The cursor the rule uses is the one read before
+        //    those rows; one read after them has passed a share they lack.
+        //    B's pull stops before its commit, the share inserted and its
+        //    cursor moved, and neither visible yet.
+        let late = (append(&pair.a, &["late"]).await?[0], share("late").share_id);
+        gate_on(
+            &pair.b.pool,
+            "AFTER INSERT OR UPDATE ON qbit_prism_peer_sync_cursors FOR EACH ROW WHEN (NEW.stream='shares')",
+        )
+        .await?;
+        let mut gate = pair.b.pool.acquire().await?;
+        let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *gate)
+            .await?;
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(BLOB_GATE)
+            .execute(&mut *gate)
+            .await?;
+        let pull = tokio::spawn(async move { on_b.pass().await });
+        let pull_pid = blocked_by(
+            &pair.b.pool,
+            gate_pid,
+            "INSERT INTO qbit_prism_peer_sync_cursors",
+        )
+        .await?;
+        ensure!(shares_of(&pair.b.pool, 0).await?.len() == 3);
+        // The recovery reads B's cursor, which the pull has yet to move,
+        // and waits at its first statement after it, as in 4.
+        let mut lock = pair.a.pool.begin().await?;
+        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *lock)
+            .await?;
+        sqlx::raw_sql("LOCK TABLE qbit_prism_peer_sync_conflicts IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await?;
+        let recovery = tokio::spawn({
+            let (mut restarted, _) = sync(&pair.a, NodeIndex::A, &pair.b_url);
+            async move { restarted.pass().await }
+        });
+        blocked_by(&pair.a.pool, blocker, "SELECT row_key FROM qbit_prism_peer_sync_conflicts").await?;
+        // From here B's cursor cannot be read before the pull has
+        // committed: a request for the table waits behind the pull's own
+        // lock on it, and every later read of the table waits behind that
+        // request.
+        let queue = one_connection(&pair.b_url).await?;
+        let queue_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&queue)
+            .await?;
+        sqlx::raw_sql("BEGIN").execute(&queue).await?;
+        let queued = tokio::spawn({
+            let queue = queue.clone();
+            async move {
+                sqlx::raw_sql("LOCK TABLE qbit_prism_peer_sync_cursors IN ACCESS EXCLUSIVE MODE")
+                    .execute(&queue)
+                    .await?;
+                sqlx::raw_sql("ROLLBACK").execute(&queue).await?;
+                anyhow::Ok(())
+            }
+        });
+        blocked_by(&pair.b.pool, pull_pid, "LOCK TABLE qbit_prism_peer_sync_cursors").await?;
+        // The recovery goes on: it reads the rows B holds, without the
+        // share the pull has yet to commit, and waits at its next read of
+        // B's cursor.
+        lock.rollback().await?;
+        blocked_by(
+            &pair.b.pool,
+            queue_pid,
+            "SELECT stream,scanned_through,ingested_through FROM qbit_prism_peer_sync_cursors",
+        )
+        .await?;
+        ensure!(shares_of(&pair.b.pool, 0).await?.len() == 3);
+        // The pull lands, and then B's cursor can be read.
+        sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(BLOB_GATE)
+            .execute(&mut *gate)
+            .await?;
+        queued.await??;
+        queue.close().await;
+        pull.await??;
+        let report = recovery.await?;
+        ensure!(shares_of(&pair.b.pool, 0).await?.contains(&late));
+        ensure!(share_cursor(&pair.b.pool).await?.0 >= late.0);
+        let recorded = own_share_conflicts(&pair.a.pool).await?;
+        ensure!(
+            recorded.is_empty(),
+            "a pull after the peer's rows were read: {recorded:?} after {report:?}"
+        );
+        ensure!(
+            report.as_ref().is_ok_and(|report| report.own_log_caught_up),
+            "a pull after the peer's rows were read: {report:?}"
+        );
+        // 6. A partition B has detached when the recovery reads B's rows,
+        //    and has attached again (an archive restored) before the
+        //    recovery looks for the shares those rows lack. A's share in it
+        //    is one B holds: the rows were read without it only because its
+        //    range was not attached while they were.
+        let bounds: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT lower_seq,upper_seq FROM qbit_prism_share_partitions WHERE state='attached' \
+             AND lower_seq>$1 ORDER BY lower_seq LIMIT 3",
+        )
+        .bind(late.0)
+        .fetch_all(&pair.a.pool)
+        .await?;
+        ensure!(bounds.len() == 3, "{bounds:?}");
+        sqlx::query("SELECT setval('qbit_share_ledger_share_seq_seq',$1,true)")
+            .bind(bounds[0].0 + 10)
+            .execute(&pair.a.pool)
+            .await?;
+        let back = (append(&pair.a, &["back"]).await?[0], share("back").share_id);
+        ensure!(bounds[0].0 < back.0 && back.0 < bounds[0].1, "{back:?} {bounds:?}");
+        let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+        pass_until(&mut on_b, async |_| {
+            Ok(shares_of(&pair.b.pool, 0).await?.contains(&back))
+        })
+        .await?;
+        let partition: String = sqlx::query_scalar(
+            "SELECT partition_name FROM qbit_prism_share_partitions WHERE lower_seq<=$1 AND upper_seq>$1",
+        )
+        .bind(back.0)
+        .fetch_one(&pair.b.pool)
+        .await?;
+        sqlx::raw_sql(&format!(
+            "ALTER TABLE qbit_share_ledger DETACH PARTITION {partition}"
+        ))
+        .execute(&pair.b.pool)
+        .await?;
+        ensure!(!shares_of(&pair.b.pool, 0).await?.contains(&back));
+        ensure!(share_cursor(&pair.b.pool).await?.0 >= back.0);
+        let (recovery, holder, _) = recovery_at_its_batch_read(pair, false).await?;
+        // A's own ledger is taken before the batch is read, so the recovery
+        // stops again at its first read of it afterwards: the one that looks
+        // for the own shares the batch lacks.
+        let mut own = pair.a.pool.begin().await?;
+        let own_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *own)
+            .await?;
+        sqlx::raw_sql("LOCK TABLE qbit_share_ledger IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *own)
+            .await?;
+        sqlx::raw_sql("ROLLBACK").execute(&holder).await?;
+        holder.close().await;
+        blocked_by(
+            &pair.a.pool,
+            own_pid,
+            "SELECT l.share_seq,l.share_id FROM qbit_share_ledger l",
+        )
+        .await?;
+        sqlx::raw_sql(&format!(
+            "ALTER TABLE qbit_share_ledger ATTACH PARTITION {partition} FOR VALUES FROM ({}) TO ({})",
+            bounds[0].0, bounds[0].1
+        ))
+        .execute(&pair.b.pool)
+        .await?;
+        ensure!(shares_of(&pair.b.pool, 0).await?.contains(&back));
+        own.rollback().await?;
+        let report = recovery.await?;
+        let recorded = own_share_conflicts(&pair.a.pool).await?;
+        ensure!(
+            recorded.is_empty(),
+            "a partition the peer attached again during the pass: {recorded:?} after {report:?}"
+        );
+        ensure!(
+            report.as_ref().is_ok_and(|report| report.own_log_caught_up),
+            "a partition the peer attached again during the pass: {report:?}"
+        );
+        // 7. A share in a range B has archived and detached, above an older
+        //    one B keeps. B detaches a partition on its own conditions,
+        //    whatever older ones stay attached, so the older rows B holds
+        //    say nothing of this one.
+        let bounds = bounds[1..].to_vec();
+        let mut beyond = Vec::new();
+        for (lower, upper) in &bounds {
+            sqlx::query("SELECT setval('qbit_share_ledger_share_seq_seq',$1,true)")
+                .bind(lower + 10)
+                .execute(&pair.a.pool)
+                .await?;
+            let at = append(&pair.a, &[&format!("in the partition from {lower}")]).await?[0];
+            ensure!(*lower < at && at < *upper, "{at} in {lower}..{upper}");
+            beyond.push(at);
+        }
+        let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+        pass_until(&mut on_b, async |_| {
+            let held: Vec<i64> = shares_of(&pair.b.pool, 0)
+                .await?
+                .into_iter()
+                .map(|(seq, _)| seq)
+                .collect();
+            Ok(beyond.iter().all(|at| held.contains(at)))
+        })
+        .await?;
+        let partition: String = sqlx::query_scalar(
+            "SELECT partition_name FROM qbit_prism_share_partitions WHERE lower_seq<=$1 AND upper_seq>$1",
+        )
+        .bind(beyond[0])
+        .fetch_one(&pair.b.pool)
+        .await?;
+        sqlx::raw_sql(&format!(
+            "ALTER TABLE qbit_share_ledger DETACH PARTITION {partition}"
+        ))
+        .execute(&pair.b.pool)
+        .await?;
+        let held: Vec<i64> = shares_of(&pair.b.pool, 0)
+            .await?
+            .into_iter()
+            .map(|(seq, _)| seq)
+            .collect();
+        ensure!(
+            !held.contains(&beyond[0]) && held.contains(&beyond[1]) && held.contains(&late.0),
+            "{held:?} {beyond:?}"
+        );
+        ensure!(share_cursor(&pair.b.pool).await?.0 >= beyond[1]);
+        restart("a share in a range the peer has detached, above one it keeps").await?;
+        // 8. A partition B starts to detach after the recovery has read the
+        //    ranges B has attached and before it reads B's rows. The two
+        //    reads are one: the detach marks its partition, which the rows'
+        //    read still sees, and finishes only when the recovery's
+        //    transaction is over.
+        let (lower, upper): (i64, i64) = sqlx::query_as(
+            "SELECT lower_seq,upper_seq FROM qbit_prism_share_partitions WHERE state='attached' \
+             AND lower_seq>$1 ORDER BY lower_seq LIMIT 1",
+        )
+        .bind(beyond[1])
+        .fetch_one(&pair.a.pool)
+        .await?;
+        sqlx::query("SELECT setval('qbit_share_ledger_share_seq_seq',$1,true)")
+            .bind(lower + 10)
+            .execute(&pair.a.pool)
+            .await?;
+        let leaving = (append(&pair.a, &["leaving"]).await?[0], share("leaving").share_id);
+        ensure!(lower < leaving.0 && leaving.0 < upper, "{leaving:?} in {lower}..{upper}");
+        pass_until(&mut on_b, async |_| {
+            Ok(shares_of(&pair.b.pool, 0).await?.contains(&leaving))
+        })
+        .await?;
+        let partition: String = sqlx::query_scalar(
+            "SELECT partition_name FROM qbit_prism_share_partitions WHERE lower_seq<=$1 AND upper_seq>$1",
+        )
+        .bind(leaving.0)
+        .fetch_one(&pair.b.pool)
+        .await?;
+        let (recovery, holder, reader) = recovery_at_its_batch_read(pair, false).await?;
+        let detach = tokio::spawn({
+            let pool = pair.b.pool.clone();
+            let statement = format!(
+                "ALTER TABLE qbit_share_ledger DETACH PARTITION {partition} CONCURRENTLY"
+            );
+            async move { sqlx::raw_sql(&statement).execute(&pool).await }
+        });
+        // The detach has marked the partition and waits for the recovery's
+        // transaction, which holds the parent table.
+        blocked_by(&pair.b.pool, reader, "ALTER TABLE qbit_share_ledger DETACH PARTITION").await?;
+        ensure!(
+            count(
+                &pair.b.pool,
+                &format!(
+                    "SELECT count(*) FROM pg_inherits WHERE inhrelid='{partition}'::regclass AND inhdetachpending"
+                )
+            )
+            .await?
+                == 1
+        );
+        ensure!(!shares_of(&pair.b.pool, 0).await?.contains(&leaving));
+        sqlx::raw_sql("ROLLBACK").execute(&holder).await?;
+        holder.close().await;
+        let report = recovery.await?;
+        detach.await??;
+        let recorded = own_share_conflicts(&pair.a.pool).await?;
+        ensure!(
+            recorded.is_empty(),
+            "a partition the peer began to detach between the two reads: {recorded:?} after {report:?}"
+        );
+        ensure!(
+            report.as_ref().is_ok_and(|report| report.own_log_caught_up),
+            "a partition the peer began to detach between the two reads: {report:?}"
+        );
+        // 9. A plain detach that commits after the recovery's last read
+        //    before the batch's transaction. It waits for that read, runs
+        //    when it ends, and stays uncommitted until the recovery waits
+        //    for it: at the lock on the parent table that its transaction
+        //    takes before either read. Had it read the ranges first, they
+        //    would name a partition the rows' read no longer finds.
+        // The next partition up, which A attaches as its sequence nears it.
+        let (lower, upper) = (upper, upper + (upper - lower));
+        sqlx::query("SELECT setval('qbit_share_ledger_share_seq_seq',$1,true)")
+            .bind(lower + 10)
+            .execute(&pair.a.pool)
+            .await?;
+        sqlx::raw_sql("SELECT qbit_prism_share_partition_ensure()")
+            .execute(&pair.a.pool)
+            .await?;
+        let gone = (append(&pair.a, &["gone"]).await?[0], share("gone").share_id);
+        ensure!(lower < gone.0 && gone.0 < upper, "{gone:?} in {lower}..{upper}");
+        pass_until(&mut on_b, async |_| {
+            Ok(shares_of(&pair.b.pool, 0).await?.contains(&gone))
+        })
+        .await?;
+        let partition: String = sqlx::query_scalar(
+            "SELECT partition_name FROM qbit_prism_share_partitions WHERE lower_seq<=$1 AND upper_seq>$1",
+        )
+        .bind(gone.0)
+        .fetch_one(&pair.b.pool)
+        .await?;
+        let (recovery, holder, reader) = recovery_at_its_batch_read(pair, true).await?;
+        let detaching = one_connection(&pair.b_url).await?;
+        let detaching_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&detaching)
+            .await?;
+        sqlx::raw_sql("BEGIN").execute(&detaching).await?;
+        let detach = tokio::spawn({
+            let detaching = detaching.clone();
+            let statement = format!("ALTER TABLE qbit_share_ledger DETACH PARTITION {partition}");
+            async move { sqlx::raw_sql(&statement).execute(&detaching).await }
+        });
+        blocked_by(&pair.b.pool, reader, "ALTER TABLE qbit_share_ledger DETACH PARTITION").await?;
+        sqlx::raw_sql("ROLLBACK").execute(&holder).await?;
+        holder.close().await;
+        detach.await??;
+        // The detach has run and holds the parent table; the recovery waits
+        // for it.
+        blocked_by(&pair.b.pool, detaching_pid, "").await?;
+        sqlx::raw_sql("COMMIT").execute(&detaching).await?;
+        detaching.close().await;
+        let report = recovery.await?;
+        ensure!(!shares_of(&pair.b.pool, 0).await?.contains(&gone));
+        let recorded = own_share_conflicts(&pair.a.pool).await?;
+        ensure!(
+            recorded.is_empty(),
+            "a partition the peer detached before the batch's transaction: {recorded:?} after {report:?}"
+        );
+        ensure!(
+            report.as_ref().is_ok_and(|report| report.own_log_caught_up),
+            "a partition the peer detached before the batch's transaction: {report:?}"
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// #972: the shares a rolled-back node lost can lie below the ones it has
+/// appended since, where a read of the peer's rows above the highest one
+/// held here never reaches. Here the restored node's sequence was raised
+/// above the peer's cursor before it appended, as its pulls of the peer's
+/// rows raise it, so its new share collides with nothing and the peer will
+/// read it. Recovery finds where the two copies stop agreeing and takes the
+/// lost shares back from there upward, in batches.
+///
+/// Twice. First the peer has yet to read the new share, and the restored
+/// database's own cursor over the peer's shares lies above the lost ones,
+/// as a frontend that went on running its passes after the rollback leaves
+/// it: the highest own share the peer holds at or below the highest held
+/// here is a lost one, and the search down from it finds the end of the
+/// agreement. A pass whose first statement after that comparison fails
+/// leaves the latch unset although the database still shows its last
+/// verification; a batch that fails stops the pass with the latch unset and
+/// the batches before it kept; the next pass finds the new end of the
+/// agreement and takes back the rest.
+///
+/// Then the peer has read the new share before the recovery runs, so the
+/// highest own share held here is one the peer holds alike, and proves
+/// nothing about the ones below it. The restored database's own cursor over
+/// the peer's shares is the backup's, below everything appended since, and
+/// recovery compares from there.
+#[tokio::test]
+async fn a_restored_node_takes_back_the_own_shares_below_the_ones_it_appended_since() -> Result<()>
+{
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    takes_back_the_own_shares_below_the_ones_appended_since(&raw, false).await?;
+    takes_back_the_own_shares_below_the_ones_appended_since(&raw, true).await
+}
+
+/// [`a_restored_node_takes_back_the_own_shares_below_the_ones_it_appended_since`],
+/// with the peer having read the restored node's new share before the
+/// recovery runs, or not.
+async fn takes_back_the_own_shares_below_the_ones_appended_since(
+    raw: &str,
+    the_peer_read_the_new_share: bool,
+) -> Result<()> {
+    pair(raw, async |pair| {
+        let early = append(&pair.a, &["e1", "e2"]).await?;
+        let (mut on_a, _) = sync(&pair.a, NodeIndex::A, &pair.b_url);
+        pass_until(&mut on_a, async |report| Ok(report.own_log_caught_up)).await?;
+        let backup = FixtureDatabase::open(raw, "sync_backup_").await?;
+        let result = async {
+            pg_copy(&pair.a.pool, &backup).await?;
+            let names: Vec<String> = (1..=11).map(|n| format!("lost{n}")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let lost = append(&pair.a, &names).await?;
+            let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+            pass_until(&mut on_b, async |_| {
+                Ok(shares_of(&pair.b.pool, 0).await?.len() == 13)
+            })
+            .await?;
+            let (cursor, _) = share_cursor(&pair.b.pool).await?;
+            let restored = Ledger::connect(&backup.url, "node-a".into(), 8, true).await?;
+            sqlx::query("SELECT setval('qbit_share_ledger_share_seq_seq',$1,true)")
+                .bind(cursor + cursor % 2 + 10)
+                .execute(&restored.pool)
+                .await?;
+            let fresh = (append(&restored, &["n1"]).await?[0], share("n1").share_id);
+            ensure!(
+                fresh.0 > cursor && fresh.0 > lost[10],
+                "{fresh:?} {cursor} {lost:?}"
+            );
+            let positions = async |pool: &PgPool| -> Result<Vec<i64>> {
+                Ok(shares_of(pool, 0)
+                    .await?
+                    .into_iter()
+                    .map(|(seq, _)| seq)
+                    .collect())
+            };
+            // The backup shows the evidence of its last verification, on the
+            // server it is restored on: a restore that kept the timeline.
+            ensure!(restored
+                .node_lineage()
+                .await?
+                .and_then(|lineage| lineage.verified)
+                .is_some());
+            let (mut on_restored, metrics) =
+                sync_in_batches(&restored, NodeIndex::A, &pair.b_url, 4);
+            if the_peer_read_the_new_share {
+                // B reads the new share from the restored node before its
+                // recovery runs: the highest own share held here is then one
+                // B holds alike, above the eleven B holds and this database
+                // lacks.
+                let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &backup.url);
+                pass_until(&mut on_b, async |_| {
+                    Ok(shares_of(&pair.b.pool, 0).await?.contains(&fresh))
+                })
+                .await?;
+                ensure!(share_cursor(&pair.b.pool).await?.0 >= fresh.0);
+                let own_cursor = restored.peer_sync_cursor("shares").await?;
+                ensure!(
+                    own_cursor.is_none_or(|(scanned, _)| scanned < lost[0]),
+                    "the restored database's cursor over the peer's shares: {own_cursor:?}"
+                );
+                let report = on_restored.pass().await;
+                ensure!(
+                    positions(&restored.pool).await? == [&early[..], &lost[..], &[fresh.0]].concat(),
+                    "after {report:?} the restored node holds {:?}",
+                    positions(&restored.pool).await?
+                );
+                ensure!(
+                    report.as_ref().is_ok_and(|report| report.own_log_caught_up),
+                    "{report:?}"
+                );
+            } else {
+                // A frontend that went on running its passes after the
+                // rollback has scanned the peer's ledger past the lost shares.
+                sqlx::query(
+                    "INSERT INTO qbit_prism_peer_sync_cursors(stream,peer_node,scanned_through) \
+                     VALUES('shares',1,$1) ON CONFLICT(stream) DO UPDATE SET \
+                     scanned_through=EXCLUDED.scanned_through",
+                )
+                .bind(lost[10])
+                .execute(&restored.pool)
+                .await?;
+                // Forgetting the verification fails, once: the first
+                // statement after the comparison that found a lost share.
+                // Putting the seventh lost share back fails, once.
+                sqlx::raw_sql(&format!(
+                    "CREATE FUNCTION fail_forget() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                     RAISE EXCEPTION 'forgetting the verification fails'; END $$; \
+                     CREATE TRIGGER fail_forget BEFORE UPDATE ON qbit_prism_node_lineage FOR EACH ROW \
+                     WHEN (OLD.verified_at IS NOT NULL AND NEW.verified_at IS NULL) \
+                     EXECUTE FUNCTION fail_forget(); \
+                     CREATE FUNCTION fail_put_back() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+                     RAISE EXCEPTION 'putting the lost share back fails'; END $$; \
+                     CREATE TRIGGER fail_put_back BEFORE INSERT ON qbit_share_ledger FOR EACH ROW \
+                     WHEN (NEW.share_id='{}') EXECUTE FUNCTION fail_put_back();",
+                    share("lost7").share_id
+                ))
+                .execute(&restored.pool)
+                .await?;
+                let unforgotten = on_restored.pass().await;
+                ensure!(
+                    unforgotten.as_ref().is_err_and(|error| {
+                        let error = format!("{error:#}");
+                        error.contains("forgetting the verification fails")
+                            && !error.contains("diverged")
+                    }),
+                    "{unforgotten:?}"
+                );
+                // The database still shows the verification, and the pass
+                // that knew of a lost share did not set the latch from it.
+                ensure!(restored
+                    .node_lineage()
+                    .await?
+                    .and_then(|lineage| lineage.verified)
+                    .is_some());
+                ensure!(
+                    metrics
+                        .render()
+                        .contains("qbit_prism_peer_sync_own_log_caught_up 0"),
+                    "a pass that found a lost own share and failed at its next statement set the latch"
+                );
+                ensure!(
+                    positions(&restored.pool).await? == [&early[..], &[fresh.0]].concat()
+                );
+                sqlx::raw_sql("DROP TRIGGER fail_forget ON qbit_prism_node_lineage")
+                    .execute(&restored.pool)
+                    .await?;
+                let cut_short = on_restored.pass().await;
+                ensure!(
+                    cut_short.as_ref().is_err_and(|error| {
+                        let error = format!("{error:#}");
+                        error.contains("putting the lost share back fails")
+                            && !error.contains("diverged")
+                    }),
+                    "{cut_short:?}"
+                );
+                // The first batch is back, below the share appended since,
+                // and nothing above it; the latch is unset, with the peer and
+                // without it.
+                ensure!(
+                    positions(&restored.pool).await?
+                        == [&early[..], &lost[..4], &[fresh.0]].concat(),
+                    "{:?}",
+                    positions(&restored.pool).await?
+                );
+                ensure!(metrics
+                    .render()
+                    .contains("qbit_prism_peer_sync_own_log_caught_up 0"));
+                ensure!(
+                    restored
+                        .node_lineage()
+                        .await?
+                        .and_then(|lineage| lineage.verified)
+                        .is_none(),
+                    "the verification outlived missing own rows"
+                );
+                let (mut cut_off, _) = sync(&restored, NodeIndex::A, &dead_url(&pair.b_url)?);
+                ensure!(!cut_off.pass().await?.own_log_caught_up);
+                sqlx::raw_sql("DROP TRIGGER fail_put_back ON qbit_share_ledger")
+                    .execute(&restored.pool)
+                    .await?;
+                // The next pass takes back the rest, and the latch is set.
+                let report = on_restored.pass().await?;
+                ensure!(report.own_log_caught_up, "{report:?}");
+                ensure!(
+                    positions(&restored.pool).await?
+                        == [&early[..], &lost[..], &[fresh.0]].concat()
+                );
+            }
+            // Every share B holds is here as B holds it, and nothing is
+            // recorded.
+            ensure!(
+                share_rows(&restored.pool, 0).await?[..13]
+                    == share_rows(&pair.b.pool, 0).await?[..13]
+            );
+            ensure!(
+                count(
+                    &restored.pool,
+                    "SELECT count(*) FROM qbit_prism_peer_sync_conflicts"
+                )
+                .await?
+                    == 0
+            );
+            ensure!(scraped(&metrics.render(), SHARE_CONFLICTS) == 0.0);
+            // B reads the share appended since, if it had not: it lies above
+            // B's cursor.
+            let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &backup.url);
+            pass_until(&mut on_b, async |_| {
+                Ok(shares_of(&pair.b.pool, 0).await?.contains(&fresh))
+            })
+            .await?;
+            ensure!(share_rows(&pair.b.pool, 0).await? == share_rows(&restored.pool, 0).await?);
+            ensure!(
+                count(
+                    &pair.b.pool,
+                    "SELECT count(*) FROM qbit_prism_peer_sync_conflicts"
+                )
+                .await?
+                    == 0
+            );
+            restored.pool.close().await;
+            Ok(())
+        }
+        .await;
+        backup.close(result).await
+    })
+    .await
+}
+
+/// Detach the partition of `ledger`'s share ledger that holds `share_seq`,
+/// as share-archive does once the partition is archived and verified: the
+/// table leaves the parent, and the catalog records it detached.
+async fn detach_the_partition_of(ledger: &Ledger, share_seq: i64) -> Result<String> {
+    let partition: String = sqlx::query_scalar(
+        "SELECT partition_name FROM qbit_prism_share_partitions WHERE state='attached' \
+         AND (lower_seq IS NULL OR lower_seq<=$1) AND upper_seq>$1",
+    )
+    .bind(share_seq)
+    .fetch_one(&ledger.pool)
+    .await?;
+    sqlx::raw_sql(&format!(
+        "ALTER TABLE qbit_share_ledger DETACH PARTITION {partition}"
+    ))
+    .execute(&ledger.pool)
+    .await?;
+    sqlx::query(
+        "UPDATE qbit_prism_share_partitions SET state='detached',sealed_at=clock_timestamp(),\
+         archive_uri='file:///archived',archive_manifest_sha256=repeat('0',64),\
+         archived_at=clock_timestamp(),archive_verified_at=clock_timestamp(),\
+         detached_at=clock_timestamp() WHERE partition_name=$1",
+    )
+    .bind(&partition)
+    .execute(&ledger.pool)
+    .await?;
+    Ok(partition)
+}
+
+/// #972: ordinary archiving, on either node, never stops a healthy node from
+/// latching. Share-archive detaches one partition at a time, each on its own
+/// conditions, which look neither at the conflicts table nor at what the
+/// other node keeps. Every restart here must set the latch, record nothing
+/// new, and find nothing that differs: a trigger fails the statement that
+/// forgets the verification, which a recovery runs the moment it takes
+/// anything for a difference.
+///
+/// First with rows an operator kept in the conflicts table for shares that
+/// are alike on both nodes again: one whose partition this node then
+/// detaches (the peer still returns its copy, and this database holds
+/// nothing to compare it with), and one whose partition the peer then
+/// detaches (the share is held here, and the peer's ledger no longer finds
+/// it). Then with no own share left in this node's attached partitions,
+/// while the peer keeps its copies: below every attached partition, and in a
+/// detached range above an attached one; and with one new share above that
+/// range, which the peer has yet to read.
+#[tokio::test]
+async fn archiving_on_either_node_never_keeps_a_healthy_nodes_latch_unset() -> Result<()> {
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    // A restart of A: caught up in one pass, with what the conflicts table
+    // holds for A's shares unchanged.
+    async fn restart(pair: &Pair, kept: (i64, i64), case: &str) -> Result<()> {
+        let (mut restarted, _) = sync(&pair.a, NodeIndex::A, &pair.b_url);
+        let report = restarted.pass().await;
+        let recorded: (i64, i64) = sqlx::query_as(
+            "SELECT count(*),COALESCE(sum(seen_count),0)::bigint FROM qbit_prism_peer_sync_conflicts \
+             WHERE source_table='qbit_share_ledger' AND origin_node=0",
+        )
+        .fetch_one(&pair.a.pool)
+        .await?;
+        ensure!(
+            recorded == kept,
+            "{case}: the conflicts table holds {recorded:?} (rows, sightings) after {report:?}"
+        );
+        ensure!(
+            report.as_ref().is_ok_and(|report| report.own_log_caught_up),
+            "{case}: {report:?}"
+        );
+        Ok(())
+    }
+    let never_forget =
+        "CREATE FUNCTION never_forget() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         RAISE EXCEPTION 'a start with nothing lost forgot its verification'; END $$; \
+         CREATE TRIGGER never_forget BEFORE UPDATE ON qbit_prism_node_lineage FOR EACH ROW \
+         WHEN (OLD.verified_at IS NOT NULL AND NEW.verified_at IS NULL) \
+         EXECUTE FUNCTION never_forget();";
+    // A share of A's in each of the partitions from `lower` on, which B reads.
+    async fn share_in(
+        pair: &Pair,
+        on_b: &mut PeerSync,
+        lower: i64,
+        id: &str,
+    ) -> Result<(i64, String)> {
+        sqlx::query("SELECT setval('qbit_share_ledger_share_seq_seq',$1,true)")
+            .bind(lower + 10)
+            .execute(&pair.a.pool)
+            .await?;
+        sqlx::raw_sql("SELECT qbit_prism_share_partition_ensure()")
+            .execute(&pair.a.pool)
+            .await?;
+        let held = (append(&pair.a, &[id]).await?[0], share(id).share_id);
+        pass_until(on_b, async |_| {
+            Ok(shares_of(&pair.b.pool, 0).await?.contains(&held))
+        })
+        .await?;
+        Ok(held)
+    }
+    async fn partitions_above(pair: &Pair, share_seq: i64) -> Result<Vec<i64>> {
+        Ok(sqlx::query_scalar(
+            "SELECT lower_seq FROM qbit_prism_share_partitions WHERE state='attached' AND lower_seq>$1 \
+             ORDER BY lower_seq LIMIT 3",
+        )
+        .bind(share_seq)
+        .fetch_all(&pair.a.pool)
+        .await?)
+    }
+
+    // Rows kept in the conflicts table for shares that are alike again.
+    pair(&raw, async |pair| {
+        let first = append(&pair.a, &["first"]).await?[0];
+        let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+        let lowers = partitions_above(pair, first).await?;
+        ensure!(lowers.len() == 3, "{lowers:?}");
+        let here = share_in(pair, &mut on_b, lowers[0], "archived here").await?;
+        let there = share_in(pair, &mut on_b, lowers[1], "archived there").await?;
+        share_in(pair, &mut on_b, lowers[2], "newest").await?;
+        sqlx::query(
+            "INSERT INTO qbit_prism_peer_sync_conflicts(source_table,row_key,origin_node,detail) \
+             SELECT 'qbit_share_ledger',id,0,'kept by the operator' FROM unnest($1::text[]) id",
+        )
+        .bind(vec![here.1.clone(), there.1.clone()])
+        .execute(&pair.a.pool)
+        .await?;
+        sqlx::raw_sql(never_forget).execute(&pair.a.pool).await?;
+        restart(pair, (2, 2), "kept rows for shares that are alike").await?;
+        // This node archives and detaches the partition of one.
+        detach_the_partition_of(&pair.a, here.0).await?;
+        ensure!(!shares_of(&pair.a.pool, 0).await?.contains(&here));
+        ensure!(shares_of(&pair.b.pool, 0).await?.contains(&here));
+        restart(
+            pair,
+            (2, 2),
+            "a kept row for a share this node has archived",
+        )
+        .await?;
+        // And the apply itself leaves such a row out, where a batch holds one
+        // beside rows that are missing here.
+        let to_b = one_connection(&pair.b_url).await?;
+        let batch = peer::shares_with_ids(
+            &mut *to_b.acquire().await?,
+            NodeIndex::A,
+            std::slice::from_ref(&here.1),
+        )
+        .await?;
+        to_b.close().await;
+        ensure!(batch.row_count == 1);
+        let applied = pair
+            .a
+            .apply_share_batch(NodeIndex::A, NodeIndex::A, &batch, None, Some(here.0), None)
+            .await?;
+        ensure!(
+            applied.inserted.values().all(|rows| *rows == 0) && applied.total_conflicts() == 0,
+            "{applied:?}"
+        );
+        // The peer archives and detaches the partition of the other.
+        detach_the_partition_of(&pair.b, there.0).await?;
+        ensure!(shares_of(&pair.a.pool, 0).await?.contains(&there));
+        ensure!(!shares_of(&pair.b.pool, 0).await?.contains(&there));
+        restart(pair, (2, 2), "a kept row for a share the peer has archived").await?;
+        Ok(())
+    })
+    .await?;
+
+    // No own share left in an attached partition.
+    pair(&raw, async |pair| {
+        let lowest = append(&pair.a, &["o1", "o2"]).await?;
+        let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+        pass_until(&mut on_b, async |_| {
+            Ok(shares_of(&pair.b.pool, 0).await?.len() == 2)
+        })
+        .await?;
+        let (mut on_a, _) = sync(&pair.a, NodeIndex::A, &pair.b_url);
+        pass_until(&mut on_a, async |report| Ok(report.own_log_caught_up)).await?;
+        sqlx::raw_sql(never_forget).execute(&pair.a.pool).await?;
+        // Every partition that held one is detached, from the bottom: B's
+        // copies lie below every partition A has attached.
+        let lowers = partitions_above(pair, lowest[1]).await?;
+        ensure!(lowers.len() == 3, "{lowers:?}");
+        detach_the_partition_of(&pair.a, lowest[0]).await?;
+        ensure!(shares_of(&pair.a.pool, 0).await?.is_empty());
+        ensure!(shares_of(&pair.b.pool, 0).await?.len() == 2);
+        restart(
+            pair,
+            (0, 0),
+            "no own share held, the peer's copies below every attached partition",
+        )
+        .await?;
+        // A share above an attached partition, whose partition A detaches
+        // while the one below it stays: B's copy lies above A's floor, in a
+        // range A no longer keeps.
+        let above = share_in(pair, &mut on_b, lowers[1], "above").await?;
+        restart(
+            pair,
+            (0, 0),
+            "an own share in a partition above an attached one",
+        )
+        .await?;
+        detach_the_partition_of(&pair.a, above.0).await?;
+        ensure!(shares_of(&pair.a.pool, 0).await?.is_empty());
+        ensure!(shares_of(&pair.b.pool, 0).await?.contains(&above));
+        restart(
+            pair,
+            (0, 0),
+            "no own share held, the peer's copy in a range detached above an attached one",
+        )
+        .await?;
+        // A share B has yet to read. The highest own share B holds at or
+        // below it is the one A has archived: the first row a recovery
+        // compares.
+        sqlx::query("SELECT setval('qbit_share_ledger_share_seq_seq',$1,true)")
+            .bind(lowers[2] + 10)
+            .execute(&pair.a.pool)
+            .await?;
+        sqlx::raw_sql("SELECT qbit_prism_share_partition_ensure()")
+            .execute(&pair.a.pool)
+            .await?;
+        let unread = append(&pair.a, &["unread"]).await?[0];
+        ensure!(unread > above.0 && unread > share_cursor(&pair.b.pool).await?.0);
+        restart(
+            pair,
+            (0, 0),
+            "the highest own share the peer holds lies in a range this node has archived",
+        )
+        .await?;
+        Ok(())
+    })
+    .await
+}
+
+/// What one own-log recovery of a copy of `golden` did, its statements run
+/// through `through` with the one at `fails` cut off: the statements seen,
+/// how the pass ended, whether the latch is set after it, and how the next
+/// pass of the same frontend ended, with nothing failing.
+struct Recovered {
+    seen: Vec<String>,
+    pass: Result<PassReport>,
+    latched: bool,
+    next: Result<PassReport>,
+}
+
+async fn recover_a_copy(
+    raw: &str,
+    pair: &Pair,
+    golden: &FixtureDatabase,
+    through: &Arc<Statements>,
+    batch_rows: u32,
+    fails: Option<usize>,
+) -> Result<Recovered> {
+    let copy = golden.copy(raw).await?;
+    let result = async {
+        let restored = Ledger::connect(
+            &relay(&copy.url, through.clone()).await?,
+            "node-a".into(),
+            8,
+            true,
+        )
+        .await?;
+        // The connections a pass takes, open before it starts: a statement a
+        // new connection runs as it opens is retried by the pool, where the
+        // pass's own are not.
+        let mut open = Vec::new();
+        for _ in 0..4 {
+            open.push(restored.pool.acquire().await?);
+        }
+        drop(open);
+        let (mut frontend, metrics) = sync_in_batches(
+            &restored,
+            NodeIndex::A,
+            &relay(&pair.b_url, through.clone()).await?,
+            batch_rows,
+        );
+        through.start(fails);
+        let pass = frontend.pass().await;
+        let seen = through.stop();
+        let latched = !metrics
+            .render()
+            .contains("qbit_prism_peer_sync_own_log_caught_up 0");
+        let next = frontend.pass().await;
+        restored.pool.close().await;
+        Ok(Recovered {
+            seen,
+            pass,
+            latched,
+            next,
+        })
+    }
+    .await;
+    match result {
+        Ok(recovered) => copy.close(Ok(())).await.map(|()| recovered),
+        Err(error) => Err(copy.abandon(error).await),
+    }
+}
+
+/// #972, the rule the latch rests on: from the moment an own-log recovery
+/// has seen an own share the peer may lack, or one of the peer's this
+/// database lacks, no statement that fails leaves the latch set. The
+/// database shows the evidence of its last verification throughout, as a
+/// restore that kept the timeline does, so a pass that errs without having
+/// noted the difference sets the latch from it.
+///
+/// Every statement the recovery runs after the one whose answer shows the
+/// difference is failed, one at a time, each on a fresh copy of the restored
+/// database: the frontend's connections to its own database and to the peer
+/// go through a relay that cuts the connection at that statement. The test
+/// names none of them, so a statement added to the recovery later is failed
+/// too. After each, the latch is unset; and the same frontend's next pass
+/// ends as an undisturbed one does, so the failure left nothing behind (an
+/// open transaction on the peer connection among other things).
+///
+/// Twice: a new share at a position the peer has scanned past and holds
+/// nothing at, found with the highest own share matching; and lost shares
+/// below a new one, found by the comparison of the highest own share.
+#[tokio::test]
+async fn a_statement_that_fails_after_recovery_saw_a_difference_never_leaves_the_latch_set(
+) -> Result<()> {
+    use qbit_prism_server::ledger::peer_sync::{HOLDS_SHARES_ALIKE_START, OWN_SHARES_ABSENT};
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    let through = Arc::new(Statements::default());
+    // Each: which statement's answer shows the difference, and how an
+    // undisturbed recovery ends.
+    for unread in [true, false] {
+        pair(&raw, async |pair| {
+            append(&pair.a, &["e1", "e2"]).await?;
+            let (mut on_a, _) = sync(&pair.a, NodeIndex::A, &pair.b_url);
+            pass_until(&mut on_a, async |report| Ok(report.own_log_caught_up)).await?;
+            let golden = FixtureDatabase::open(&raw, "sync_backup_").await?;
+            let result = async {
+                pg_copy(&pair.a.pool, &golden).await?;
+                let skipped: i64 =
+                    sqlx::query_scalar("SELECT nextval('qbit_share_ledger_share_seq_seq')")
+                        .fetch_one(&pair.a.pool)
+                        .await?;
+                let lost = append(&pair.a, &["l1", "l2"]).await?;
+                let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+                pass_until(&mut on_b, async |_| {
+                    Ok(shares_of(&pair.b.pool, 0).await?.len() == 4)
+                })
+                .await?;
+                let (cursor, _) = share_cursor(&pair.b.pool).await?;
+                {
+                    let restored = Ledger::connect(&golden.url, "node-a".into(), 8, true).await?;
+                    if !unread {
+                        // Above the peer's cursor: the peer will read it, and
+                        // the lost shares lie below it.
+                        sqlx::query("SELECT setval('qbit_share_ledger_share_seq_seq',$1,true)")
+                            .bind(cursor + cursor % 2 + 10)
+                            .execute(&restored.pool)
+                            .await?;
+                    }
+                    let new = append(&restored, &["n1"]).await?[0];
+                    ensure!(
+                        if unread {
+                            new == skipped && new < lost[0]
+                        } else {
+                            new > cursor
+                        },
+                        "{new} {skipped} {lost:?} {cursor}"
+                    );
+                    ensure!(restored
+                        .node_lineage()
+                        .await?
+                        .and_then(|lineage| lineage.verified)
+                        .is_some());
+                    restored.pool.close().await;
+                }
+                // Read in batches of three where the new share is found
+                // beside the first batch, so that a second batch is read,
+                // and with it the peer's partitions, after it is found.
+                let batch_rows = if unread { 3 } else { 5000 };
+                let whole =
+                    recover_a_copy(&raw, pair, &golden, &through, batch_rows, None).await?;
+                let position = |start: &str| {
+                    whole
+                        .seen
+                        .iter()
+                        .position(|statement| statement.starts_with(start))
+                };
+                let (shown, last) = if unread {
+                    // The read of the own shares the peer's batch lacks finds
+                    // the new one; the recovery ends on the conflict.
+                    ensure!(
+                        whole.pass.as_ref().is_err_and(|error| format!("{error:#}").contains("diverged")),
+                        "{:?}",
+                        whole.pass
+                    );
+                    (position(OWN_SHARES_ABSENT), whole.seen.len() - 1)
+                } else {
+                    // The first comparison, of the highest own share the peer
+                    // holds, finds it missing; the recovery ends when it has
+                    // recorded the verification.
+                    ensure!(
+                        whole.pass.as_ref().is_ok_and(|report| report.own_log_caught_up),
+                        "{:?}",
+                        whole.pass
+                    );
+                    (
+                        position(HOLDS_SHARES_ALIKE_START),
+                        position("UPDATE qbit_prism_node_lineage SET verified_system_identifier=$1")
+                            .context("the verification is recorded")?,
+                    )
+                };
+                let shown = shown.context("the statement that shows the difference")?;
+                ensure!(shown < last, "{shown} {last} {:#?}", whole.seen);
+                // The read of the peer's partitions is among the statements
+                // that follow, in both.
+                ensure!(
+                    whole.seen[shown + 1..=last]
+                        .iter()
+                        .any(|statement| statement == peer::ATTACHED_SHARE_RANGES),
+                    "{:#?}",
+                    whole.seen
+                );
+                for fails in shown + 1..=last {
+                    let failed =
+                        recover_a_copy(&raw, pair, &golden, &through, batch_rows, Some(fails))
+                            .await?;
+                    let statement = &whole.seen[fails];
+                    ensure!(
+                        failed.seen.len() == fails + 1 && failed.seen[..=shown] == whole.seen[..=shown],
+                        "statement {fails} ({statement}) of {last}: the recovery ran {:#?}, not {:#?}",
+                        failed.seen,
+                        whole.seen
+                    );
+                    ensure!(
+                        failed.pass.is_err(),
+                        "statement {fails} ({statement}) was cut off and the pass ended {:?}",
+                        failed.pass
+                    );
+                    ensure!(
+                        !failed.latched,
+                        "statement {fails} of {last} ({statement}) failed after the recovery saw a \
+                         difference at statement {shown}, and the latch is set: {:?}",
+                        failed.pass
+                    );
+                    ensure!(
+                        match (&whole.pass, &failed.next) {
+                            (Ok(_), Ok(next)) => next.own_log_caught_up,
+                            (Err(_), Err(next)) => format!("{next:#}").contains("diverged"),
+                            _ => false,
+                        },
+                        "after statement {fails} ({statement}) failed, the next pass ended {:?}",
+                        failed.next
+                    );
+                }
+                Ok(())
+            }
+            .await;
+            golden.close(result).await
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// The statements run through a [`relay`], in the order their clients sent
+/// them, and the one of them that is to fail.
+#[derive(Default)]
+struct Statements(std::sync::Mutex<Counted>);
+
+#[derive(Default)]
+struct Counted {
+    counting: bool,
+    seen: Vec<String>,
+    /// The position, among those seen, of the statement that never reaches
+    /// the server: its connection is cut instead.
+    fails: Option<usize>,
+}
+
+impl Statements {
+    /// Count from here, failing the statement at `fails` if one is given.
+    fn start(&self, fails: Option<usize>) {
+        *self.0.lock().unwrap() = Counted {
+            counting: true,
+            seen: Vec::new(),
+            fails,
+        };
+    }
+
+    /// Stop counting, and what was seen.
+    fn stop(&self) -> Vec<String> {
+        let mut counted = self.0.lock().unwrap();
+        counted.counting = false;
+        std::mem::take(&mut counted.seen)
+    }
+
+    /// Note `sql`, about to be sent. Whether it is the one to fail: counting
+    /// stops with it, so what its client runs after the failure passes.
+    fn fails_at(&self, sql: String) -> bool {
+        let mut counted = self.0.lock().unwrap();
+        if !counted.counting {
+            return false;
+        }
+        counted.seen.push(sql);
+        if Some(counted.seen.len() - 1) == counted.fails {
+            counted.counting = false;
+            return true;
+        }
+        false
+    }
+}
+
+/// A TCP relay in front of the PostgreSQL server of `url`: the same URL
+/// through it. It reads the frontend's messages one by one and tells
+/// `statements` of each statement executed (a simple query, or the Execute
+/// of a prepared one, under its SQL text) before it sends it on. The one
+/// that is to fail it does not send: it closes both sockets, which the
+/// client sees as its connection lost in that statement. Whatever fallible
+/// statement a client runs, now or once more are added, is one of them.
+async fn relay(url: &str, statements: Arc<Statements>) -> Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut url = url::Url::parse(url)?;
+    let upstream = (
+        url.host_str().context("the URL's host")?.to_owned(),
+        url.port().unwrap_or(5432),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    fn text(bytes: &[u8]) -> (String, &[u8]) {
+        let end = bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(bytes.len());
+        (
+            String::from_utf8_lossy(&bytes[..end]).into_owned(),
+            bytes.get(end + 1..).unwrap_or_default(),
+        )
+    }
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let (upstream, statements) = (upstream.clone(), statements.clone());
+            tokio::spawn(async move {
+                let Ok(server) = tokio::net::TcpStream::connect(upstream).await else {
+                    return;
+                };
+                // Each message goes on at once, as it would without a relay.
+                if client.set_nodelay(true).is_err() || server.set_nodelay(true).is_err() {
+                    return;
+                }
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_server, mut to_server) = server.into_split();
+                let answers = tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+                });
+                let sent = async {
+                    // The startup packet has no type byte. The URL asks for
+                    // no TLS, so nothing precedes it.
+                    let mut length = [0u8; 4];
+                    from_client.read_exact(&mut length).await?;
+                    let mut startup = vec![0u8; u32::from_be_bytes(length) as usize - 4];
+                    from_client.read_exact(&mut startup).await?;
+                    to_server
+                        .write_all(&[&length[..], &startup].concat())
+                        .await?;
+                    let mut prepared = BTreeMap::new();
+                    let mut bound = BTreeMap::new();
+                    loop {
+                        let mut head = [0u8; 5];
+                        from_client.read_exact(&mut head).await?;
+                        let length = u32::from_be_bytes([head[1], head[2], head[3], head[4]]);
+                        let mut body = vec![0u8; length as usize - 4];
+                        from_client.read_exact(&mut body).await?;
+                        let executed = match head[0] {
+                            b'Q' => Some(text(&body).0),
+                            b'P' => {
+                                let (name, rest) = text(&body);
+                                prepared.insert(name, text(rest).0);
+                                None
+                            }
+                            b'B' => {
+                                let (portal, rest) = text(&body);
+                                let sql = prepared.get(&text(rest).0).cloned();
+                                bound.insert(portal, sql.unwrap_or_default());
+                                None
+                            }
+                            b'E' => Some(bound.get(&text(&body).0).cloned().unwrap_or_default()),
+                            _ => None,
+                        };
+                        if executed.is_some_and(|sql| statements.fails_at(sql)) {
+                            return Ok(());
+                        }
+                        to_server.write_all(&[&head[..], &body].concat()).await?;
+                    }
+                };
+                let _: std::io::Result<()> = sent.await;
+                answers.abort();
+            });
+        }
+    });
+    url.set_host(Some("127.0.0.1"))?;
+    url.set_port(Some(port)).ok().context("the relay's port")?;
+    url.query_pairs_mut().append_pair("sslmode", "disable");
+    Ok(url.to_string())
+}
+
 /// Copy `source`'s database into the empty fixture `target` through
 /// pg_dump and pg_restore, the way a backup is restored.
 async fn pg_copy(source: &PgPool, target: &FixtureDatabase) -> Result<()> {
@@ -1441,6 +3227,90 @@ async fn a_block_that_fails_to_apply_for_a_passing_reason_is_retried() -> Result
     .await
 }
 
+/// #972: a pull never moves its cursor on a database that was promoted or
+/// restored inside the pass. Own-log recovery counts every share appended
+/// since the last pull as lying above that cursor, and the check that stops
+/// a frontend whose database changed under it runs once, at the top of each
+/// pass; so the pull's transaction makes it again, on the connection that
+/// commits the cursor.
+///
+/// The promotion is a timeline that changes while the pull's transaction is
+/// open: the frontend's sessions find `promoted.pg_walfile_name` before
+/// PostgreSQL's own, and it names another timeline from the moment a peer
+/// share is inserted.
+#[tokio::test]
+async fn a_pull_never_moves_its_cursor_on_a_database_promoted_inside_the_pass() -> Result<()> {
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    pair(&raw, async |pair| {
+        sqlx::raw_sql(
+            "CREATE SCHEMA promoted; \
+             CREATE TABLE promoted.since(singleton boolean PRIMARY KEY DEFAULT true); \
+             CREATE FUNCTION promoted.pg_walfile_name(pg_lsn) RETURNS text LANGUAGE sql AS $$ \
+             SELECT CASE WHEN EXISTS (SELECT 1 FROM promoted.since) \
+             THEN '7FFFFFFF'||substr(pg_catalog.pg_walfile_name($1),9) \
+             ELSE pg_catalog.pg_walfile_name($1) END $$; \
+             CREATE FUNCTION promoted.promote() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             INSERT INTO promoted.since DEFAULT VALUES ON CONFLICT DO NOTHING; RETURN NEW; END $$; \
+             CREATE TRIGGER promote BEFORE INSERT ON qbit_share_ledger FOR EACH ROW \
+             WHEN (NEW.origin_node=1) EXECUTE FUNCTION promoted.promote();",
+        )
+        .execute(&pair.a.pool)
+        .await?;
+        let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+            .fetch_one(&pair.a.pool)
+            .await?;
+        let mut url = url::Url::parse(&pair.a_url)?;
+        let kept: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(key, _)| key != "options")
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        url.query_pairs_mut()
+            .clear()
+            .extend_pairs(kept)
+            .append_pair(
+                "options",
+                &format!("-csearch_path={schema},promoted,pg_catalog"),
+            );
+        let frontend = Ledger::connect(url.as_str(), "node-a".into(), 8, true).await?;
+        let theirs = append(&pair.b, &["b1"]).await?[0];
+        let (mut on_a, _) = sync(&frontend, NodeIndex::A, &pair.b_url);
+        // The latch is set on the server the pass found; the pull that
+        // follows in the same pass inserts B's share, and the timeline is
+        // another before its transaction commits.
+        let report = on_a.pass().await?;
+        ensure!(
+            report.own_log_caught_up && report.failed_streams == ["shares"],
+            "{report:?}"
+        );
+        ensure!(shares_of(&pair.a.pool, 1).await?.is_empty());
+        let cursor = frontend.peer_sync_cursor("shares").await?;
+        ensure!(
+            cursor.is_none_or(|(scanned, _)| scanned < theirs),
+            "the pull moved the cursor to {cursor:?}, past {theirs}, on a promoted database"
+        );
+        ensure!(count(&pair.a.pool, "SELECT count(*) FROM promoted.since").await? == 0);
+        // With no promotion the same pull commits.
+        sqlx::raw_sql("DROP TRIGGER promote ON qbit_share_ledger")
+            .execute(&pair.a.pool)
+            .await?;
+        pass_until(&mut on_a, async |report| {
+            ensure!(report.failed_streams.is_empty(), "{report:?}");
+            Ok(shares_of(&pair.a.pool, 1).await?.len() == 1)
+        })
+        .await?;
+        ensure!(frontend
+            .peer_sync_cursor("shares")
+            .await?
+            .is_some_and(|(scanned, _)| scanned >= theirs));
+        frontend.pool.close().await;
+        Ok(())
+    })
+    .await
+}
+
 /// The grants of the peer's sync role on one database, exactly as
 /// docs/prism-ledger-ops.md lists them for the pair's provisioning.
 async fn grant_peer_role(ledger: &Ledger, role: &str) -> Result<()> {
@@ -1516,6 +3386,22 @@ async fn the_sync_needs_only_the_peer_roles_documented_grants() -> Result<()> {
             .await?;
             ensure!(report.own_log_caught_up && report.reached_peer, "{report:?}");
             ensure!(shares_of(&pair.b.pool, 0).await?.len() == 2);
+            // The read own-log recovery makes of the rows the peer holds and
+            // of the ranges its ledger has a partition attached for, as the
+            // role: one transaction that takes the parent table in ACCESS
+            // SHARE mode and reads the catalog. A's two shares, and at least
+            // the partition they lie in.
+            let as_peer = one_connection(&b_as_role).await?;
+            let mut session = as_peer.acquire().await?;
+            let (attached, held) =
+                peer::shares_of_attached(&mut session, 0, 5000, NodeIndex::A).await?;
+            ensure!(
+                !attached.is_empty() && held.row_count == 2,
+                "{attached:?} {}",
+                held.row_count
+            );
+            drop(session);
+            as_peer.close().await;
             // A pulls B's rows the same way.
             append(&pair.b, &["granted-b1"]).await?;
             let (mut on_a, _) = sync(&pair.a, NodeIndex::A, &b_as_role);
@@ -1934,7 +3820,7 @@ fn plan_nodes<'a>(node: &'a Value, all: &mut Vec<&'a Value>) {
 /// design, plus a probe per partition, whatever the other node's run holds.
 #[tokio::test]
 async fn the_origin_share_reads_never_walk_the_other_nodes_rows() -> Result<()> {
-    use qbit_prism_server::ledger::peer_sync::{peer, HIGHEST_SHARE};
+    use qbit_prism_server::ledger::peer_sync::{peer, HIGHEST_SHARE, OWN_SHARES_ABSENT};
     let Some(raw) = gate::database_url(gate::site!())? else {
         return Ok(());
     };
@@ -1989,10 +3875,17 @@ async fn the_origin_share_reads_never_walk_the_other_nodes_rows() -> Result<()> 
             "PREPARE highest(smallint) AS {HIGHEST_SHARE}; \
              PREPARE scanned(bigint,bigint,smallint) AS {}; \
              PREPARE shares_of(smallint,bigint,bigint) AS {}; \
-             PREPARE beyond(smallint,bigint,bigint) AS {}",
+             PREPARE beyond(smallint,bigint,bigint) AS {}; \
+             PREPARE at_or_below(smallint,bigint) AS {}; \
+             PREPARE with_ids(smallint,text[]) AS {}; \
+             PREPARE held(smallint,bigint[]) AS {}; \
+             PREPARE absent(smallint,bigint,bigint,bigint[],bigint) AS {OWN_SHARES_ABSENT}",
             peer::shares_scanned_sql(),
             peer::shares_of_sql(),
             peer::SHARES_BEYOND,
+            peer::share_at_or_below_sql(),
+            peer::shares_with_ids_sql(),
+            peer::SHARES_HELD,
         ))
         .execute(&mut conn)
         .await?;
@@ -2009,6 +3902,35 @@ async fn the_origin_share_reads_never_walk_the_other_nodes_rows() -> Result<()> 
             // 5000 rows of any origin by the primary key, and A's ten among
             // them, which the pick may read again by either index.
             (format!("scanned({},5000,0::smallint)", last_own - 10), false, 2 * 5000 + 10),
+            // Own-log recovery's comparisons (#972). A's row at or below a
+            // position: its newest under B's whole run, and one in its middle.
+            (format!("at_or_below(0::smallint,{})", base + OWN + RUN), true, 1),
+            (format!("at_or_below(0::smallint,{})", base + OWN / 2), true, 1),
+            // Three shares by their IDs, and three by their positions, one
+            // of each B's: found by those keys, the origin a filter.
+            (
+                format!("with_ids(0::smallint,ARRAY['plan-5','plan-{OWN}','plan-{}'])", OWN + 5),
+                false,
+                3,
+            ),
+            (
+                format!("held(0::smallint,ARRAY[{},{},{}]::bigint[])", base + 1, last_own, last_own + 5),
+                false,
+                3,
+            ),
+            // A's last ten rows, eight of them not among the peer's, read
+            // up to a position far into B's run: the read stops at A's last.
+            (
+                format!(
+                    "absent(0::smallint,{},{},ARRAY[{},{}]::bigint[],1000)",
+                    last_own - 10,
+                    last_own + RUN / 2,
+                    last_own - 3,
+                    last_own
+                ),
+                true,
+                10,
+            ),
         ];
         let mut walks = Vec::new();
         for cost in ["4", "1.1"] {
