@@ -1,19 +1,12 @@
 #!/usr/bin/env python3
-"""Run a deterministic shard of the workspace's gated Rust targets in required integration CI.
+"""Run a deterministic shard of workspace Rust targets in required integration CI.
 
 Keep each test binary intact so its fixtures and process-wide locks retain
 Cargo's normal semantics. Discover targets from Cargo so new suites join CI.
-
-Selection. A gated test must link the integration gate
-(crates/qbit-prism-test-gate), so a shard runs every target of every package
-that can reach the gate crate through the workspace's dependency graph, as
-`cargo metadata` gives it: the package's own dependencies, dev-dependencies
-and build-dependencies, and the ordinary dependencies of those, to a fixed
-point. A target is left to the `Rust tests` job, which runs it in full, only
-when its package cannot reach the gate crate at all. The script does not read
-Rust source: whether a target uses the gate is not asked. A target that a
-line of test/prism-gated-tests.txt names, or that is a key of IGNORED, always
-runs, and a listed test in a package that cannot reach the gate is an error.
+Every workspace target runs, in exactly one shard: a gated test can be written
+in any of them, and scripts/check_gate_manifest.py proves from what the shards
+executed that none was skipped. A line of test/prism-gated-tests.txt that
+names a binary no target builds is refused before anything runs.
 
 Balance. Targets go longest first to the lightest shard. The weights are the
 measured seconds in test/prism-rust-shard-durations.json, which also names the
@@ -57,7 +50,6 @@ else:
 ROOT = Path(__file__).resolve().parents[1]
 DURATIONS_PATH = ROOT / "test" / "prism-rust-shard-durations.json"
 GATED_LIST_PATH = ROOT / "test" / "prism-gated-tests.txt"
-GATE_PACKAGE = "qbit-prism-test-gate"
 KINDS = ("lib", "bin", "test", "bench", "example")
 COMPACT_SCALE = ("qbit-prism-server", "test", "compact_runtime_scale")
 # These ignored database contracts must be selected explicitly. Run each only
@@ -218,107 +210,35 @@ def crate_name(name: str) -> str:
     return name.replace("-", "_")
 
 
-@dataclass
-class Selection:
-    """Why each target runs in the shards, and the targets left to `Rust tests`."""
+def check_gated_list(metadata: dict, gated: set[tuple[str, str]]) -> None:
+    """Refuse a gated list that names a binary no workspace target builds.
 
-    reasons: dict[Target, str] = field(default_factory=dict)
-    left_out: list[Target] = field(default_factory=list)
-
-
-def gate_reach(metadata: dict) -> dict[str, str] | None:
-    """Each workspace package that can reach the gate crate, and through what.
-
-    A package's own code, tests and build script can call what the package
-    depends on, in any of the three kinds of dependency. Through a dependency
-    they can call only what that library links itself: its ordinary
-    dependencies, and theirs, and so on. Dependencies are taken by package
-    from `cargo metadata`, so a rename in a manifest or a re-export in source
-    changes nothing. None when the gate crate is not a workspace package.
+    Such a line is stale: its test can never execute, and the proof would say
+    so only after the shards have run.
     """
-    packages = {
-        package["name"]: package for package in metadata["packages"]
-        if package["id"] in metadata["workspace_members"]
-    }
-    if GATE_PACKAGE not in packages:
-        return None
-
-    def dependencies(package: dict, ordinary_only: bool) -> list[str]:
-        return sorted({
-            entry["name"] for entry in package.get("dependencies", [])
-            if entry["name"] in packages and not (ordinary_only and entry.get("kind") is not None)
-        })
-
-    links = {GATE_PACKAGE}
-    grown = True
-    while grown:
-        grown = False
-        for name, package in packages.items():
-            if name not in links and links.intersection(dependencies(package, ordinary_only=True)):
-                links.add(name)
-                grown = True
-
-    reach = {GATE_PACKAGE: "it is in the gate crate's package"}
-    for name, package in packages.items():
-        through = sorted(links.intersection(dependencies(package, ordinary_only=False)), key=lambda d: (d != GATE_PACKAGE, d))
-        if name != GATE_PACKAGE and through:
-            reach[name] = (
-                "its package depends on the gate crate" if through[0] == GATE_PACKAGE
-                else f"its package depends on {through[0]}, which links the gate crate"
-            )
-    return reach
-
-
-def select_targets(metadata: dict, gated: set[tuple[str, str]]) -> Selection:
-    targets = workspace_targets(metadata)
-    known = {(package, crate_name(name)) for package, _, name in targets}
+    known = {(package, crate_name(name)) for package, _, name in workspace_targets(metadata)}
     unknown = sorted(gated - known)
     if unknown:
         raise ValueError(
             "the gated list names a binary that is no workspace target: "
             + ", ".join("::".join(pair) for pair in unknown)
         )
-    reach = gate_reach(metadata)
-    # A gated test links the gate crate. A listed test in a package that
-    # cannot reach it means the list or this reading of the graph is wrong,
-    # and running the shards on that basis would prove nothing.
-    stranded = sorted({package for package, _ in gated if reach is not None and package not in reach})
-    if stranded:
-        raise ValueError(
-            "the gated list names tests in a package that cannot reach the gate crate through the"
-            " workspace's dependencies: " + ", ".join(stranded)
-        )
-
-    selection = Selection()
-    for target in targets:
-        if (target[0], crate_name(target[2])) in gated:
-            selection.reasons[target] = "the gated list names it"
-        elif target in IGNORED:
-            selection.reasons[target] = "it has an --ignored selection"
-        elif reach is None:
-            selection.reasons[target] = f"{GATE_PACKAGE} is not a workspace package, so nothing is left out"
-        elif target[0] in reach:
-            selection.reasons[target] = reach[target[0]]
-        else:
-            selection.left_out.append(target)
-    return selection
 
 
 @dataclass
 class Plan:
     shards: list[list[Target]]
     loads: list[float]
-    selection: Selection
     durations: Durations
 
 
 def plan_shards(metadata: dict, count: int, durations: Durations, gated: set[tuple[str, str]]) -> Plan:
     if count < 1:
         raise ValueError("require shard-count > 0 and 0 <= shard-index < shard-count")
-    selection = select_targets(metadata, gated)
+    check_gated_list(metadata, gated)
     loads = [0.0] * count
     shards: list[list[Target]] = [[] for _ in range(count)]
-    for target in sorted(selection.reasons, key=lambda target: (-durations.weight(target), target)):
+    for target in sorted(workspace_targets(metadata), key=lambda target: (-durations.weight(target), target)):
         lightest = min(range(count), key=lambda shard: (loads[shard], shard))
         loads[lightest] += durations.weight(target)
         shards[lightest].append(target)
@@ -328,7 +248,7 @@ def plan_shards(metadata: dict, count: int, durations: Durations, gated: set[tup
     # first in its shard and its weighted_recipients tests took their slow
     # path (about 200 s more), against 3 of 17 runs in name order. No cause
     # was found, so the order stays the one that was measured.
-    return Plan([sorted(shard) for shard in shards], loads, selection, durations)
+    return Plan([sorted(shard) for shard in shards], loads, durations)
 
 
 def target_commands(targets: list[Target]) -> list[tuple[Target, str, list[str]]]:
@@ -357,13 +277,12 @@ def shard_commands(plan: Plan, index: int) -> list[list[str]]:
 
 
 def describe_plan(plan: Plan, index: int, path: Path) -> list[str]:
-    """What the shard will run and why, for the dry run, the log and the job summary."""
+    """What the shard will run and on which weights, for the dry run, the log and the job summary."""
     durations = plan.durations
     targets = plan.shards[index]
     defaulted = [target for target in targets if target not in durations.seconds]
-    selected = [target for shard in plan.shards for target in shard]
     lines = [
-        f"shard {index} of {len(plan.shards)}: {len(targets)} of {len(selected)} selected targets,"
+        f"shard {index} of {len(plan.shards)}: {len(targets)} of {sum(map(len, plan.shards))} targets,"
         f" predicted {plan.loads[index]:.0f} s",
         "predicted seconds per shard: " + " ".join(f"{load:.0f}" for load in plan.loads)
         + f"; spread {max(plan.loads) - min(plan.loads):.0f}",
@@ -371,7 +290,7 @@ def describe_plan(plan: Plan, index: int, path: Path) -> list[str]:
         f" in runs {' '.join(durations.runs)}",
         f"{len(defaulted)} of this shard's targets have no measurement and weigh"
         f" the default {durations.default:.0f} s",
-        "this shard's targets, their seconds and why they run here:",
+        "this shard's targets and their seconds:",
     ]
     for target in targets:
         source = "measured" if target in durations.seconds else "default, not measured"
@@ -379,15 +298,7 @@ def describe_plan(plan: Plan, index: int, path: Path) -> list[str]:
             # A median of two behaviours: say how far the samples lie apart.
             fastest, slowest, samples = durations.spread[target]
             source += f", {fastest:.0f} to {slowest:.0f} s over {samples} samples"
-        lines.append(
-            f"  {key(target)}: {durations.weight(target):.0f} s ({source}); {plan.selection.reasons[target]}"
-        )
-    packages = sorted({target[0] for target in plan.selection.left_out})
-    lines.append(
-        f"left to the Rust tests job: {len(plan.selection.left_out)} targets whose package cannot reach the gate"
-        " crate through the workspace's dependencies" + (": " + ", ".join(packages) if packages else "")
-    )
-    lines.extend(f"  {key(target)}" for target in plan.selection.left_out)
+        lines.append(f"  {key(target)}: {durations.weight(target):.0f} s ({source})")
     return lines
 
 

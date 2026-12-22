@@ -137,16 +137,11 @@ count verified in a green run.
 
 The job has four shards, each with its own PostgreSQL service and qbitd.
 [scripts/run_rust_test_shard.py](../scripts/run_rust_test_shard.py) discovers
-the workspace targets from Cargo metadata. A gated test must link the gate
-crate, so the shards run every target of every package that can reach the
-gate crate through the workspace's dependency graph: the package's own
-dependencies, dev-dependencies and build-dependencies, and the ordinary
-dependencies of those. A target is left to the `rust-tests` job, which runs
-it in full, only when its package cannot reach the gate crate at all. The
-script does not read Rust source, so a new gated test that is not yet in the
-list still executes here and fails the proof, wherever in such a package it
-is written. A listed test in a package that cannot reach the gate crate is an
-error. The selected targets are assigned longest first, each to
+all workspace targets from Cargo metadata and runs each of them in exactly one
+shard, so a new gated test that is not yet in the list still executes here
+and fails the proof, wherever it is written. A line of the list that names a
+binary no target builds is refused before anything runs. The targets are
+assigned longest first, each to
 the shard with the least estimated time so far. The estimates are the measured
 seconds in
 [test/prism-rust-shard-durations.json](../test/prism-rust-shard-durations.json),
@@ -160,7 +155,7 @@ A failing target does not stop its shard: the remaining commands run, the
 failures are listed together at the end, and the shard exits non-zero.
 The explicit `--ignored` selections run only on the shards owning them.
 Use `--shard-index 0 --shard-count 4 --dry-run` to inspect a shard's commands,
-the reason each target runs there, and the targets left to `rust-tests`.
+its targets' weights and the predicted time of each shard.
 
 Each shard's PostgreSQL service keeps its data directory on a tmpfs, so a
 busy disk on the shared runner host cannot stall its commits; `fsync`,

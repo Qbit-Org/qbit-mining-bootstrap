@@ -15,16 +15,14 @@ from unittest import mock
 
 from scripts import run_rust_test_shard as runner
 from scripts.run_rust_test_shard import (
-    COMPACT_SCALE, DURATION_LINE, DURATIONS_PATH, GATE_PACKAGE, IGNORED, RUN_LINE, Durations, gate_reach, key,
-    load_durations, main, plan_shards, refresh_durations, select_targets, shard_commands, workspace_targets,
+    COMPACT_SCALE, DURATION_LINE, DURATIONS_PATH, IGNORED, RUN_LINE, Durations, key, load_durations, main,
+    plan_shards, refresh_durations, shard_commands, workspace_targets,
 )
 
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE_SCRIPT = ROOT / "test" / "prism-native-tests.sh"
-GATE = "qbit_prism_test_gate"
-# The fixture below has no gate crate among its packages, so nothing in it is
-# left out and every target runs in the shards.
+# A gated list for the fixture below: one line, naming a target it has.
 FIXTURE_GATED = "core::test::a_gated_case\n"
 
 
@@ -64,9 +62,7 @@ def workspace(packages: dict) -> dict:
 
     `packages` maps a package name to its dependencies, as (name, kind,
     rename) with kind None, "dev" or "build", and its targets, as (kind, name).
-    The gate crate is a member unless `packages` names it.
     """
-    packages = {GATE_PACKAGE: {"targets": [("lib", GATE)]}} | packages
     return {
         "packages": [{
             "id": name, "name": name,
@@ -78,6 +74,28 @@ def workspace(packages: dict) -> dict:
         } for name, spec in packages.items()],
         "workspace_members": list(packages),
     }
+
+
+def base_commands(metadata: dict) -> list[list[str]]:
+    """Every command the workspace's targets need, written out as the base
+    script built them: one ordinary command a target and, for a key of
+    IGNORED, its --ignored command."""
+    expected = []
+    for package in metadata["packages"]:
+        if package["id"] not in metadata["workspace_members"]:
+            continue
+        for target in package["targets"]:
+            kind, name = target["kind"][0], target["name"]
+            if kind == "custom-build":
+                continue
+            command = ["cargo", "test", "--locked", "-p", package["name"], f"--{kind}"] + ([] if kind == "lib" else [name])
+            expected.append(command + ["--", "--nocapture"])
+            if (package["name"], kind, name) in IGNORED:
+                profile = ["--release"] if (package["name"], kind, name) == COMPACT_SCALE else []
+                expected.append(
+                    command + profile + ["--", "--ignored", "--nocapture"] + IGNORED[package["name"], kind, name]
+                )
+    return expected
 
 
 def ran(shards) -> Counter:
@@ -156,125 +174,99 @@ class RustTestShardTests(unittest.TestCase):
             package["targets"].reverse()
         self.assertEqual(shards, [commands(metadata, i, 4) for i in range(4)])
 
-        # Every key of IGNORED here is in a package that cannot reach the gate
-        # crate and is not in the gated list; only its --ignored selection keeps it.
-        metadata = workspace({"qbit-prism-server": {
-            "targets": [(kind, name) for _, kind, name in IGNORED] + [("test", "ungated")],
-        }})
-        selection = select_targets(metadata, set())
-        self.assertEqual(selection.left_out, [("qbit-prism-server", "test", "ungated")])
-        for target in IGNORED:
-            self.assertEqual(selection.reasons[target], "it has an --ignored selection")
-        shards = [commands(metadata, i, 3) for i in range(3)]
-        for target in IGNORED:
-            owners = [index for index, shard in enumerate(shards) if any(target[2] in command for command in shard)]
-            self.assertEqual(len(owners), 1, target)
-            runs = [command for command in shards[owners[0]] if target[2] in command]
-            self.assertEqual(["--ignored" in command for command in runs], [False, True])
-        self.assertFalse(any("ungated" in command for shard in shards for command in shard))
-
-    def test_a_target_that_uses_the_gate_but_lists_no_test_still_runs_in_the_shards(self):
-        # Nothing is listed. Whether a target uses the gate is not asked: every
-        # target of a package that can reach the gate crate runs in the shards.
-        targets = lambda name: [("lib", name.replace("-", "_")), ("bin", name), ("test", "cases"), ("example", "demo")]
-        reaching = {
-            "direct": [(GATE_PACKAGE, None, None)],
-            "dev-only": [(GATE_PACKAGE, "dev", None)],
-            "build-only": [(GATE_PACKAGE, "build", None)],
-            # The manifest calls the gate crate by another name.
-            "renamed": [(GATE_PACKAGE, "dev", "testing-support")],
-            # `outer` links `inner`, which links the gate crate; `outer` is
-            # listed first, so one pass over the packages does not find it.
-            "through": [("outer", "dev", None)],
-            "outer": [("inner", None, None)],
-            "inner": [(GATE_PACKAGE, None, None)],
-        }
-        apart = {
-            "apart": [],
-            # A library is built for its dependants without its
-            # dev-dependencies and its build-dependencies.
-            "beside-dev": [("dev-only", None, None)],
-            "beside-build": [("build-only", "dev", None)],
-            "beside-renamed": [("renamed", None, None), ("apart", "dev", "testing-support")],
-        }
-        metadata = workspace({name: {"deps": deps, "targets": targets(name)} for name, deps in (reaching | apart).items()})
-        self.assertEqual(gate_reach(metadata), {
-            GATE_PACKAGE: "it is in the gate crate's package",
-            "direct": "its package depends on the gate crate",
-            "dev-only": "its package depends on the gate crate",
-            "build-only": "its package depends on the gate crate",
-            "renamed": "its package depends on the gate crate",
-            "through": "its package depends on outer, which links the gate crate",
-            "outer": "its package depends on inner, which links the gate crate",
-            "inner": "its package depends on the gate crate",
+    def test_every_target_from_metadata_runs_in_exactly_one_shard(self):
+        # Packages of every relation to one another, targets of every kind,
+        # weights from zero to heavy and none at all, and a gated list that
+        # names one target: none of it decides whether a target runs.
+        kinds = lambda name: [("lib", name.replace("-", "_")), ("bin", name), ("test", "cases"), ("example", "demo"), ("bench", "speed")]
+        metadata = workspace({
+            "qbit-prism-test-gate": {"targets": [("lib", "qbit_prism_test_gate"), ("test", "process")]},
+            "uses-gate": {"deps": [("qbit-prism-test-gate", "dev", None)], "targets": kinds("uses-gate")},
+            "apart": {"targets": kinds("apart")},
+            "beside": {"deps": [("apart", None, "other-name"), ("outside-the-workspace", "dev", None)], "targets": kinds("beside")},
+            "qbit-prism-server": {"targets": [(kind, name) for _, kind, name in IGNORED] + [("test", "unlisted")]},
         })
-        selection = select_targets(metadata, set())
-        self.assertEqual(selection.left_out, sorted(
-            (name, kind, target) for name in apart for kind, target in targets(name)
-        ))
-        self.assertEqual(sorted(selection.reasons), sorted(
-            [(name, kind, target) for name in reaching for kind, target in targets(name)]
-            + [(GATE_PACKAGE, "lib", GATE)]
-        ))
-        for target, reason in selection.reasons.items():
-            self.assertEqual(reason, gate_reach(metadata)[target[0]])
-        shards = [commands(metadata, i, 4) for i in range(4)]
-        self.assertEqual(ran(shards), Counter(
-            (package, kind, "" if kind == "lib" else name) for package, kind, name in selection.reasons
-        ))
-        # The order the packages come in does not matter.
-        metadata["packages"].reverse()
-        self.assertEqual(select_targets(metadata, set()).left_out, selection.left_out)
+        metadata["packages"].append({"id": "outside", "name": "outside-the-workspace", "targets": [{"kind": ["lib"], "name": "outside"}]})
+        targets = workspace_targets(metadata)
+        self.assertEqual(len(targets), 2 + 5 + 5 + 5 + len(IGNORED) + 1)
+        durations = weights({
+            ("apart", "test", "cases"): 0, ("uses-gate", "lib", "uses_gate"): 900, ("beside", "bench", "speed"): 450,
+            ("apart", "bin", "apart"): 3, ("qbit-prism-server", "test", "unlisted"): 0.4,
+        }, default=7)
+        gated = {("uses-gate", "cases")}
+        for count in range(1, 8):
+            with self.subTest(count=count):
+                plan = plan_shards(metadata, count, durations, gated)
+                self.assertEqual(Counter(target for shard in plan.shards for target in shard), Counter(targets))
+                shards = [shard_commands(plan, index) for index in range(count) if plan.shards[index]]
+                self.assertEqual(ran(shards), Counter(
+                    (package, kind, "" if kind == "lib" else name) for package, kind, name in targets
+                ))
+        # With more shards than targets some shard is empty, and asking for it is an error.
+        with self.assertRaisesRegex(ValueError, "no targets"):
+            shard_commands(plan_shards(metadata, len(targets) + 1, durations, gated), len(targets))
 
-    def test_a_workspace_without_the_gate_crate_leaves_nothing_out(self):
-        metadata = workspace({"plain": {"targets": [("lib", "plain")]}})
-        metadata["workspace_members"].remove(GATE_PACKAGE)
-        self.assertIsNone(gate_reach(metadata))
-        selection = select_targets(metadata, set())
-        self.assertEqual(selection.left_out, [])
-        self.assertEqual(
-            selection.reasons, {("plain", "lib", "plain"): f"{GATE_PACKAGE} is not a workspace package, so nothing is left out"},
-        )
+    def test_the_shards_together_run_the_commands_of_every_target_and_no_other(self):
+        # Compared with every command written out from the metadata as the
+        # base script built them, so a target dropped for any reason shows.
+        kinds = lambda name: [("lib", name.replace("-", "_")), ("bin", name), ("test", "cases")]
+        metadata = workspace({
+            "qbit-prism-test-gate": {"targets": [("lib", "qbit_prism_test_gate")]},
+            "apart": {"targets": kinds("apart") + [("custom-build", "build-script-build")]},
+            "uses-gate": {"deps": [("qbit-prism-test-gate", None, None)], "targets": kinds("uses-gate")},
+            "qbit-prism-server": {"targets": [(kind, name) for _, kind, name in IGNORED] + [("test", "zz_last")]},
+        })
+        expected = base_commands(metadata)
+        self.assertEqual(len(expected), 1 + 3 + 3 + 2 * len(IGNORED) + 1)
+        for count, durations, gated in [
+            (4, weights(), set()),
+            (4, weights({("apart", "lib", "apart"): 0, ("apart", "test", "cases"): 0}), set()),
+            (3, weights({("uses-gate", "test", "cases"): 600}), {("uses-gate", "cases")}),
+            (2, weights({target: 5 for target in IGNORED}), {("qbit-prism-server", "zz_last")}),
+            (1, weights(), {("apart", "apart")}),
+        ]:
+            with self.subTest(count=count, gated=gated):
+                plan = plan_shards(metadata, count, durations, gated)
+                shards = [shard_commands(plan, index) for index in range(count)]
+                self.assertEqual(
+                    sorted(command for shard in shards for command in shard), sorted(expected),
+                )
+                for index, shard in enumerate(shards):
+                    # Name order, with an --ignored command right after its ordinary one.
+                    ordinary = [command for command in shard if "--ignored" not in command]
+                    self.assertEqual(
+                        [(command[4], command[5][2:], "" if command[5] == "--lib" else command[6]) for command in ordinary],
+                        [(package, kind, "" if kind == "lib" else name) for package, kind, name in plan.shards[index]],
+                    )
+                    self.assertEqual(plan.shards[index], sorted(plan.shards[index]))
+                    for position, command in enumerate(shard):
+                        if "--ignored" in command:
+                            prefix = [argument for argument in command[:command.index("--")] if argument != "--release"]
+                            self.assertEqual(shard[position - 1], prefix + ["--", "--nocapture"])
 
     def test_every_target_named_in_the_gated_list_runs_in_exactly_one_shard(self):
         listed = [f"case_{index:02}" for index in range(9)] + ["hyphen-ated"]
         metadata = workspace({
-            "app": {
-                "deps": [(GATE_PACKAGE, "dev", None)],
-                "targets": [("lib", "app"), ("bin", "app")] + [("test", name) for name in listed + ["unlisted"]],
-            },
-            "apart": {"targets": [("lib", "apart"), ("test", "stray")]},
+            "app": {"targets": [("lib", "app"), ("bin", "app")] + [("test", name) for name in listed + ["unlisted"]]},
         })
         # The gated list names the crate, which spells a hyphen as an
         # underscore and is the same for a library and a binary of one name.
         gated = {("app", name.replace("-", "_")) for name in listed} | {("app", "app")}
         shards = [commands(metadata, i, 4, gated) for i in range(4)]
-        selection = select_targets(metadata, gated)
-        self.assertEqual(selection.left_out, [("apart", "lib", "apart"), ("apart", "test", "stray")])
-        self.assertEqual(
-            {target: reason for target, reason in selection.reasons.items() if reason == "the gated list names it"},
-            dict.fromkeys(
-                [("app", "test", name) for name in listed] + [("app", "lib", "app"), ("app", "bin", "app")],
-                "the gated list names it",
-            ),
-        )
-        self.assertEqual(selection.reasons["app", "test", "unlisted"], "its package depends on the gate crate")
         self.assertEqual(ran(shards), Counter(
-            [("app", "test", name) for name in listed + ["unlisted"]]
-            + [("app", "lib", ""), ("app", "bin", "app"), (GATE_PACKAGE, "lib", "")]
+            [("app", "test", name) for name in listed + ["unlisted"]] + [("app", "lib", ""), ("app", "bin", "app")]
         ))
-        # A listed test that is no target, or that lives where the gate crate
-        # cannot be reached, is an error and never a silent skip.
-        with self.assertRaisesRegex(ValueError, "no workspace target: app::renamed"):
-            select_targets(metadata, gated | {("app", "renamed")})
-        with self.assertRaisesRegex(ValueError, "cannot reach the gate crate.*: apart$"):
-            select_targets(metadata, gated | {("apart", "stray")})
-        with shard_environment(metadata, gated="apart::stray::a_case\n", durations=durations_document()) as shard:
+        # A line that names a binary no target builds is stale: an error
+        # before anything runs, in the dry run too.
+        with self.assertRaisesRegex(ValueError, "no workspace target: app::renamed, other::cases"):
+            plan_shards(metadata, 4, weights(), gated | {("app", "renamed"), ("other", "cases")})
+        with shard_environment(metadata, gated="app::renamed::a_case\n", durations=durations_document()) as shard:
             for arguments in ([], ["--dry-run"]):
                 with self.assertRaises(SystemExit) as stopped:
                     main(["--shard-index", "0", "--shard-count", "1"] + arguments)
                 self.assertEqual(stopped.exception.code, 2)
             self.assertEqual(shard.run.call_count, 0)
+            self.assertNotIn("cargo test", shard.output.getvalue())
 
     def test_heavy_targets_spread_across_shards_and_loads_stay_balanced(self):
         # Round-robin over the sorted list put the server lib,
@@ -286,11 +278,7 @@ class RustTestShardTests(unittest.TestCase):
         for package, kind, name in list(durations.seconds) + [("qbit-prism-server", "test", f"new_{i}") for i in range(5)]:
             packages.setdefault(package, []).append({"kind": [kind], "name": name})
         metadata = {
-            # Every package can reach the gate crate, so the whole file is planned.
-            "packages": [{
-                "id": name, "name": name, "targets": targets,
-                "dependencies": [{"name": GATE_PACKAGE, "kind": "dev", "rename": None}],
-            } for name, targets in packages.items()],
+            "packages": [{"id": name, "name": name, "targets": targets} for name, targets in packages.items()],
             "workspace_members": list(packages),
         }
         targets = workspace_targets(metadata)
@@ -357,38 +345,30 @@ class RustTestShardTests(unittest.TestCase):
                 printed = [line for line in shard.output.getvalue().splitlines() if line.startswith("cargo ")]
                 self.assertEqual(printed, [shlex.join(command) for command in expected])
 
-    def test_the_dry_run_says_what_is_measured_what_is_defaulted_and_what_is_left_out(self):
+    def test_the_dry_run_says_what_is_measured_and_what_is_defaulted(self):
         metadata = workspace({
-            "app": {"deps": [(GATE_PACKAGE, "dev", None)], "targets": [("test", "measured"), ("test", "new")]},
-            "apart": {"targets": [("lib", "apart"), ("test", "ungated")]},
-            "alone": {"targets": [("bin", "alone")]},
+            "app": {"targets": [("test", "measured"), ("test", "new")]},
+            "apart": {"targets": [("lib", "apart")]},
         })
         document = durations_document({"app::test::measured": 300, "app::test::gone": 5}, default=40)
         document["spread"] = {"app::test::measured": {"fastest": 200, "slowest": 610, "samples": 7}}
         with shard_environment(metadata, gated="app::measured::a_case\n", durations=document) as shard:
             self.assertEqual(main(["--shard-index", "0", "--shard-count", "1", "--dry-run"]), 0)
             printed = shard.output.getvalue().splitlines()
-        self.assertIn("# shard 0 of 1: 3 of 3 selected targets, predicted 380 s", printed)
-        self.assertIn("# predicted seconds per shard: 380; spread 0", printed)
-        self.assertIn("# 2 of this shard's targets have no measurement and weigh the default 40 s", printed)
-        self.assertIn(
-            "#   app::test::measured: 300 s (measured, 200 to 610 s over 7 samples); the gated list names it", printed,
-        )
-        self.assertIn(
-            "#   app::test::new: 40 s (default, not measured); its package depends on the gate crate", printed,
-        )
-        self.assertIn(
-            f"#   {GATE_PACKAGE}::lib::{GATE}: 40 s (default, not measured); it is in the gate crate's package", printed,
-        )
-        self.assertTrue(any(line.startswith("# weights: ") and "2026-12-01 to 2026-12-02 in runs 1" in line for line in printed))
-        left = printed.index(
-            "# left to the Rust tests job: 3 targets whose package cannot reach the gate crate through the"
-            " workspace's dependencies: alone, apart"
-        )
-        self.assertEqual(
-            printed[left + 1:left + 4], ["#   alone::bin::alone", "#   apart::lib::apart", "#   apart::test::ungated"],
-        )
-        self.assertEqual(len([line for line in printed if line.startswith("cargo ")]), 3)
+        self.assertEqual(printed[:2], [
+            "# shard 0 of 1: 3 of 3 targets, predicted 380 s", "# predicted seconds per shard: 380; spread 0",
+        ])
+        self.assertTrue(printed[2].startswith("# weights: ") and "2026-12-01 to 2026-12-02 in runs 1" in printed[2])
+        self.assertEqual(printed[3:], [
+            "# 2 of this shard's targets have no measurement and weigh the default 40 s",
+            "# this shard's targets and their seconds:",
+            "#   apart::lib::apart: 40 s (default, not measured)",
+            "#   app::test::measured: 300 s (measured, 200 to 610 s over 7 samples)",
+            "#   app::test::new: 40 s (default, not measured)",
+            "cargo test --locked -p apart --lib -- --nocapture",
+            "cargo test --locked -p app --test measured -- --nocapture",
+            "cargo test --locked -p app --test new -- --nocapture",
+        ])
 
     def test_job_summary_records_each_command_duration_even_on_failure(self):
         metadata = fixture_metadata()
@@ -408,7 +388,7 @@ class RustTestShardTests(unittest.TestCase):
         for row, command, result in zip(rows, expected, results, strict=True):
             self.assertRegex(row, rf"^\| `{re.escape(shlex.join(command))}` \| \d+ \| {result} \|$")
         self.assertIn(f"failed with status 101: {shlex.join(expected[1])}", lines)
-        self.assertTrue(any(line.startswith("left to the Rust tests job: 0 targets") for line in lines))
+        self.assertFalse(any("left to" in line for line in lines))
         self.assertTrue(any(line.startswith("predicted seconds per shard: ") for line in lines))
 
     def test_a_failing_target_does_not_stop_the_shard(self):
