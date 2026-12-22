@@ -969,8 +969,9 @@ async fn drain_the_storm(storm: &Storm, candidates: usize) -> Result<()> {
 ///   renewal a drained row pays for.
 /// - `Ledger::observe_chain_view`, inside the pre-offer probe, 5: `BEGIN`;
 ///   the settlement advisory lock; the writer fence; the cluster read
-///   (`FOR UPDATE`); `COMMIT`. The chain is held still under this scenario,
-///   so the equal-work branch runs every time and no revision `UPDATE` is
+///   (no row lock: the accepted tip observed again); `COMMIT`. The chain is
+///   held still under this scenario, so that unchanged branch runs every
+///   time, and neither the `FOR UPDATE` read nor a revision `UPDATE` is
 ///   issued.
 /// - `Ledger::finish_candidate_at_revision`, the abandonment, 11: `BEGIN`;
 ///   the settlement advisory lock; the order advisory lock; the writer fence;

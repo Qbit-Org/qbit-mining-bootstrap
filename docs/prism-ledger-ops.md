@@ -293,11 +293,11 @@ Job expiry remains a separate statement with its outer renewal recheck.
 | Compact prepared / issued / batch | Cluster SHARE → dependency/blob writes or locks → commit; no later advisory acquisition |
 | Peer-sync prepared apply (each chunk its own transaction, #785) | Cluster KEY SHARE → blob inserts → job inserts → the peer cursor, when the jobs are the peer's → commit; no advisory acquisition |
 | Peer-sync own-log floor | SETTLEMENT → ORDER → sequence floors → cluster NO KEY UPDATE (`ledger_clock_ms`) |
-| Blob collector | SETTLEMENT → ORDER → cluster UPDATE → fresh scans/deletes |
+| Blob collector | Unlocked read of its page first, and no lock for a page with no orphan; otherwise SETTLEMENT → ORDER → cluster UPDATE → fresh scans/deletes |
 | Candidate enqueue | ORDER → cluster SHARE → balance blob → candidate |
 | Share append without a block | ORDER → cluster SHARE (fenced), both inside `qbit_prism_append_share` (#711) |
 | Share append with candidate | ORDER → cluster SHARE (fenced) → balance blob → candidate |
-| Chain observation | SETTLEMENT → cluster UPDATE |
+| Chain observation | SETTLEMENT → cluster read without a row lock; cluster UPDATE only when the work, tip or height is not the accepted one |
 | Accounting/recovery | SETTLEMENT → ORDER → authority UPDATE (some also take instance/lease table fences) |
 | Configuration | Cluster UPDATE → configuration checks/write |
 
@@ -3441,14 +3441,18 @@ native mechanisms that stand in for it; the last two record how
   no overlapping batches. First, `prune_expired_jobs` removes at most 4096
   expired rows as a separate statement, without advisory locks and with the
   configured database timeout. Its outer expiry recheck preserves concurrent
-  renewals. Then `prune_unreferenced_blobs` starts a fresh five-second deadline,
-  takes `SETTLEMENT_LOCK`, `ORDER_LOCK`, then cluster `FOR UPDATE`, checks the
-  shared writable fence, and only then inspects up to 256 template keys and
-  256 balance keys with fresh reference scans. References from
+  renewals. Then `prune_unreferenced_blobs` starts a fresh five-second deadline
+  and first reads, without any lock, up to 256 template keys and 256 balance
+  keys with the shared writable fence, and asks whether any of them is
+  unreferenced. A page with no orphan is passed: no lock is taken. Otherwise
+  it takes `SETTLEMENT_LOCK`, `ORDER_LOCK`, then cluster `FOR UPDATE`, and
+  only then reads the page and the writable fence again and deletes with
+  fresh reference scans; nothing from the unlocked read is used. References from
   every surviving job and every candidate retain their blobs, regardless of
-  job or claim expiry. Per-table cursors advance only after commit, skip live
-  prefixes and wrap to find later orphans even when no jobs expire. A halted
-  cluster still permits the original expiry statement but refuses blob GC.
+  job or claim expiry. Per-table cursors advance only after commit or after a
+  passed page, skip live prefixes and wrap to find later orphans even when no
+  jobs expire. A halted cluster still permits the original expiry statement
+  but refuses blob GC.
   Blob failure or cancellation rolls back both blob deletes and leaves the
   cursors unchanged; it does not undo previously committed expiry. Successful
   nonzero counts are logged per phase, and failures warn on each pruning tick.
