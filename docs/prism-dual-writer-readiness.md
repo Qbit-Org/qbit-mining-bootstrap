@@ -89,6 +89,56 @@ freshness budget without a heartbeat, so a frontend a duplicate wrote over is
 heard again before it reads as stale. Its stopped marker, too, goes only over
 its own row: a replacement that registered while it shut down keeps its row.
 
+## The peer's database and the sync's lag
+
+The peer sync reads the peer's database over two settings
+([configuration](prism-configuration.md#dual-writer-31)):
+
+| Setting | Must name |
+| --- | --- |
+| `PRISM_PEER_DATABASE_URL` | the peer's writable primary, as its read-only sync role |
+| `PRISM_PEER_DATABASE_URL_FALLBACK` | the same writable primary over a second network path; unset when there is none |
+
+Neither may name a standby or a read replica of the peer, and the fallback is
+not a place for one. Every pass asks the server that answered, on whichever
+path, `pg_is_in_recovery()`, before it reads anything else. A server in
+recovery is refused: the pass pulls nothing and moves no cursor, an `ALERT`
+log line says `the peer sync refuses this peer` with the path that answered
+and that the URL must name the peer's writable primary, and
+`qbit_prism_peer_sync_refused{reason="peer_identity"}` is 1 (the reason a
+peer that is not the other node also gets). It is refused again on every pass
+until the URL names the primary or that server is promoted. The reason is the
+sync barrier: a pull of landed blocks and prepared jobs stops at a mark read
+under an advisory lock the peer's writers hold on their primary. A standby
+holds no such lock, and its copy of the sequence can read ahead of what the
+primary has handed out, so a mark read there could pass rows that commit
+later. Like an unreachable peer, a refused one never clears the own-log latch
+of a node that is serving.
+
+The sync's own signals say how far behind it is and whether that reading is
+current:
+
+- `qbit_prism_peer_sync_lag_seconds{stream}` (and `lag_seconds` under
+  `peer_sync.per_table` in `/healthz`) is the time since the stream was last
+  fully caught up with the peer, or since the frontend started before it
+  first was. It is 0 only when the latest pass reached the peer, read it
+  without an error and found nothing of that stream left to pull. It keeps
+  growing, pass after pass, while the peer is unreachable on both paths,
+  while passes fail, while the sync refuses the peer, and while the stream is
+  behind or its rows fail to apply, whatever the stream's last `lag_rows`
+  was.
+- `qbit_prism_peer_sync_lag_rows{stream}` (and `lag_rows`) is what the last
+  pass that read the stream saw on the peer and this node did not hold yet.
+  While `qbit_prism_peer_sync_peer_reachable` is 0, and while
+  `qbit_prism_peer_sync_refused` is 1 for a reason, it is that last reading,
+  not the peer's rows now: a stream that was caught up when the peer went
+  away shows 0 rows for the whole outage, and its `lag_seconds` beside it
+  shows how old that reading is.
+- `qbit_prism_peer_sync_peer_reachable` is 1 when the latest pass reached
+  the peer and read it without an error. It is 0 when neither path answered,
+  when the pass failed on the peer, and when the pass stopped at this
+  database's own identity check before it tried the peer.
+
 ## Admission
 
 A frontend admits miners when its readiness says so, and keeps admitting
@@ -248,6 +298,10 @@ ordinary rebuild never ejects a frontend, whatever the check interval.
 | `qbit_prism_admission_withdrawals_total` | `reason` | withdrawals since start |
 | `qbit_prism_stratum_listener_accepting` | `listener=default,highdiff` | dual mode: whether a listener accepts; 0 in a stale snapshot |
 | `qbit_prism_peer_sync_own_log_caught_up` | none | the own-log latch, published by the peer sync |
+| `qbit_prism_peer_sync_peer_reachable` | none | whether the peer sync's latest pass reached and read the peer |
+| `qbit_prism_peer_sync_refused` | `reason` | 1 for the reason the latest pass refused to sync; `peer_identity` also for a peer in recovery |
+| `qbit_prism_peer_sync_lag_seconds` | `stream` | seconds since the stream was last fully caught up; 0 only on a pass that read it so (above) |
+| `qbit_prism_peer_sync_lag_rows` | `stream` | peer rows the last pass that read the stream left to pull; the last reading while the peer is unreachable or refused |
 | `qbit_prism_dual_writer_writer_path` | `path` | one-hot writer path |
 | `qbit_prism_dual_writer_node_index` | none | `PRISM_NODE_INDEX` |
 | `qbit_prism_dual_writer_carry_owner` | none | `PRISM_CARRY_OWNER` as configured |
@@ -281,6 +335,14 @@ non-owner serving miners" reads `qbit_prism_dual_writer_carry_owner == 0` with
   the latch, a database personalised as the peer (`remote`), a ledger pool
   whose every connection is busy (the writer stays `local` and health
   answers within 3 s), and a single writer's unchanged health.
+- Gated, `tests/dual_writer_sync.rs`: a stream caught up when the peer went
+  away reports a lag that grows through the outage, beside `lag_rows` 0 and
+  `peer_reachable` 0, and 0 again once the peer answers; a stream read caught
+  up reports exactly 0, pass after pass; the lag grows through a refusal too.
+- Gated, `tests/dual_writer_peer_in_recovery.rs`: a fallback URL that names a
+  hot standby of the peer's server is refused on every pass with no row
+  pulled and no cursor moved; the peer's primary is accepted, and so is the
+  standby once promoted.
 - Gated, `tests/readiness_frontend.rs`: the server binary in dual mode, not
   yet admitted, refuses Stratum and answers `503` and `401`; a single writer
   listens from startup and answers `200`; five payout revision bumps under
