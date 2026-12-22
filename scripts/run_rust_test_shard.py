@@ -139,6 +139,8 @@ class Durations:
     runs: tuple[str, ...]
     first: str
     last: str
+    # Targets whose samples differ widely: fastest, slowest, number of samples.
+    spread: dict[Target, tuple[float, float, int]] = field(default_factory=dict)
 
     def weight(self, target: Target) -> float:
         return self.seconds.get(target, self.default)
@@ -193,7 +195,12 @@ def load_durations(path: Path) -> Durations:
         raise ValueError(f"cannot read the shard durations {path}: {error.strerror or error}") from None
     except ValueError as error:  # includes json.JSONDecodeError and UnicodeDecodeError
         raise ValueError(f"shard durations {path}: {error}") from None
-    return Durations(default, seconds, tuple(runs), measured["first"], measured["last"])
+    spread = {}
+    for name, entry in (data.get("spread") or {}).items():
+        matched = TARGET_KEY.fullmatch(name)
+        if matched and isinstance(entry, dict) and {"fastest", "slowest", "samples"} <= set(entry):
+            spread[matched.groups()] = (entry["fastest"], entry["slowest"], entry["samples"])
+    return Durations(default, seconds, tuple(runs), measured["first"], measured["last"], spread)
 
 
 def gated_binaries(path: Path) -> set[tuple[str, str]]:
@@ -475,6 +482,10 @@ def describe_plan(plan: Plan, index: int, path: Path) -> list[str]:
     ]
     for target in targets:
         source = "measured" if target in durations.seconds else "default, not measured"
+        if target in durations.spread:
+            # A median of two behaviours: say how far the samples lie apart.
+            fastest, slowest, samples = durations.spread[target]
+            source += f", {fastest:.0f} to {slowest:.0f} s over {samples} samples"
         lines.append(
             f"  {key(target)}: {durations.weight(target):.0f} s ({source}); {plan.selection.reasons[target]}"
         )

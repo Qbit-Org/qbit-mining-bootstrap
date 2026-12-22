@@ -459,13 +459,16 @@ class RustTestShardTests(unittest.TestCase):
                 }},
             })
             document = durations_document({"app::test::measured": 300, "app::test::gone": 5}, default=40)
+            document["spread"] = {"app::test::measured": {"fastest": 200, "slowest": 610, "samples": 7}}
             with shard_environment(metadata, gated="app::measured::a_case\n", durations=document) as shard:
                 self.assertEqual(main(["--shard-index", "0", "--shard-count", "1", "--dry-run"]), 0)
                 printed = shard.output.getvalue().splitlines()
         self.assertIn("# shard 0 of 1: 3 of 3 selected targets, predicted 380 s", printed)
         self.assertIn("# predicted seconds per shard: 380; spread 0", printed)
         self.assertIn("# 2 of this shard's targets have no measurement and weigh the default 40 s", printed)
-        self.assertIn("#   app::test::measured: 300 s (measured); the gated list names it", printed)
+        self.assertIn(
+            "#   app::test::measured: 300 s (measured, 200 to 610 s over 7 samples); the gated list names it", printed,
+        )
         self.assertIn("#   app::test::new: 40 s (default, not measured); its sources name the gate crate", printed)
         self.assertTrue(any(line.startswith("# weights: ") and "2026-12-01 to 2026-12-02 in runs 1" in line for line in printed))
         left = printed.index(
