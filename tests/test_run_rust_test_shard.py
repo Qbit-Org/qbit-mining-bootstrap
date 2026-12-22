@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1261,24 +1262,39 @@ class PrebuiltTests(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in runner.PREBUILT_PATH.parent.glob("*.exclude")),
                              [f"prism-test-binaries.shard-{index}.exclude" for index in range(count)])
             every = set(record.values())
+            scale_binary = record[f"{key(COMPACT_SCALE)} ignored"]
+            self.assertEqual(scale_binary.split("/")[:2], ["target", "scale-test"])
+            owners = []
             for index, excluded in enumerate(lists):
                 own = {record[f"{key(target)} {run}"] for target, run, _ in target_commands(plan.shards[index])}
-                # Sorted paths under target/, none of them a binary this shard runs,
-                # all of them binaries: the libraries and the programs stay for every shard.
-                self.assertEqual(excluded, sorted(every - own))
                 self.assertTrue(own)
+                self.assertEqual(excluded, sorted(excluded))
+                if scale_binary in own:
+                    # Only binaries, none of them one this shard runs: the
+                    # libraries and the programs stay for every shard.
+                    owners.append(index)
+                    self.assertEqual(excluded, sorted(every - own))
+                else:
+                    # And the whole directory of the profile it builds nothing with.
+                    self.assertEqual(excluded, sorted((every - own - {scale_binary}) | {"target/scale-test"}))
                 for path in excluded:
-                    self.assertTrue((shard.root / path).is_file(), path)
+                    self.assertTrue((shard.root / path).exists(), path)
+                    self.assertNotIn(path, own)
+                self.assertNotIn("target/debug", excluded)
                 self.assertNotIn("target/debug/qbit-prism-server", excluded)
-            # Each binary is kept for exactly one shard. The scale test's two go to its one shard.
-            kept = [every - set(excluded) for excluded in lists]
+            # The scale test's two binaries go to its one shard, and no other gets its profile's directory.
+            self.assertEqual(len(owners), 1)
+            self.assertEqual(len([path for path in every - set(lists[owners[0]]) if "compact_runtime_scale" in path]), 2)
+            # Each binary is kept for exactly one shard.
+            kept = [{path for path in every - set(excluded) if not path.startswith("target/scale-test/")
+                     or "target/scale-test" not in excluded} for excluded in lists]
             self.assertEqual(sorted(path for own in kept for path in own), sorted(every))
-            scale = [own for own in kept if any("compact_runtime_scale" in path for path in own)]
-            self.assertEqual(len(scale), 1)
-            self.assertEqual(len([path for path in scale[0] if "compact_runtime_scale" in path]), 2)
             # A shard unpacked without them runs; another shard's binaries would be missed.
             for path in lists[1]:
-                (shard.root / path).unlink()
+                if (shard.root / path).is_dir():
+                    shutil.rmtree(shard.root / path)
+                elif (shard.root / path).exists():
+                    (shard.root / path).unlink()
             self.assertEqual(main(["--shard-index", "1", "--shard-count", str(count), "--prebuilt"]), 0)
             self.assertEqual([call.args[0] for call in shard.run.call_args_list], shard_commands(plan, 1))
             with self.assertRaises(SystemExit) as stopped:

@@ -2245,7 +2245,10 @@ class CiWorkflowTests(unittest.TestCase):
         pack = step_named(build, "Pack target/ for each shard")
         self.assertIn(f"          for shard in {' '.join(indices)}; do\n", pack)
         self.assertIn('tar --exclude-from="target/prism-test-binaries.shard-${shard}.exclude" -cf - target', pack)
-        self.assertIn('-o "${RUNNER_TEMP}/prism-native-test-binaries-${shard}.tar.zst"', pack)
+        self.assertIn('-o "${RUNNER_TEMP}/prism-native-test-binaries-${shard}.tar.zst" &\n', pack)
+        # Packed side by side, and each one's result is waited for: under
+        # `set -e` a pack that failed fails the step.
+        self.assertIn('          for pid in "${packing[@]}"; do\n            wait "${pid}"\n          done\n', pack)
         for index in indices:
             upload = step_named(build, f"Upload shard {index}'s target/")
             self.assertIn("        uses: actions/upload-artifact@v7\n", upload)

@@ -737,14 +737,20 @@ jobs:
       # shards run. A tar keeps the executable bits and the hard links cargo
       # made, which an artifact upload would drop. A long zstd window, because
       # the test binaries share most of their code; the uploads do not
-      # compress again.
+      # compress again. The four are packed side by side, and one that fails
+      # fails the step.
       - name: Pack target/ for each shard
         run: |
           set -euo pipefail
           started="$(date +%s)"
+          packing=()
           for shard in 0 1 2 3; do
             tar --exclude-from="target/prism-test-binaries.shard-${shard}.exclude" -cf - target \
-              | zstd -T0 -3 --long=27 -q -o "${RUNNER_TEMP}/prism-native-test-binaries-${shard}.tar.zst"
+              | zstd -T2 -3 --long=27 -q -o "${RUNNER_TEMP}/prism-native-test-binaries-${shard}.tar.zst" &
+            packing+=("$!")
+          done
+          for pid in "${packing[@]}"; do
+            wait "${pid}"
           done
           {
             echo "target/ holds $(du -sm target | cut -f1) MB; packed for each shard in $(( $(date +%s) - started )) s:"

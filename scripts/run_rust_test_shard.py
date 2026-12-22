@@ -45,10 +45,9 @@ Build once. `--build` builds every test binary the shards run, and what the
 tests build themselves, into target/, and writes target/prism-test-binaries.json:
 the tree, the checkout's path, the compiler and the host they were built on,
 and each command's binary. It stops at the first build that fails. With
---shard-count it also writes, for each shard, the list of the test binaries
-that only other shards run (target/prism-test-binaries.shard-<n>.exclude), so
-that a shard can be sent target/ without them. A shard run
-with `--prebuilt` builds nothing: it refuses a record made of another tree,
+--shard-count it also writes, for each shard, the list of what only other
+shards run (target/prism-test-binaries.shard-<n>.exclude), so that a shard
+can be sent target/ without it. A shard run with `--prebuilt` builds nothing: it refuses a record made of another tree,
 path, compiler or host, or one of whose binaries is missing, then runs the
 same `cargo test` commands with a compiler wrapper that refuses to compile.
 Cargo starts each binary itself, so it has the directory and the variables
@@ -881,10 +880,12 @@ def build_prebuilt(
     is written, so no shard can run on what an earlier build left.
 
     With a plan, also write one list a shard: the binaries that only other
-    shards' commands run, one path a line, for `tar --exclude-from`. A test
-    binary is most of what a shard downloads, and a shard runs a quarter of
-    them; everything else under target/ every shard needs, because cargo
-    checks all that a command depends on before it runs the command.
+    shards' commands run, and the directory of a profile none of its commands
+    is built with (the scale test's), one path a line, for `tar
+    --exclude-from`. A test binary is most of what a shard downloads, and a
+    shard runs a quarter of them; everything else in a profile's directory
+    every shard that uses the profile needs, because cargo checks all that a
+    command depends on before it runs the command.
     """
     for stale in [path, *path.parent.glob(f"{path.stem}.shard-*.exclude")]:
         stale.unlink(missing_ok=True)
@@ -958,9 +959,15 @@ def build_prebuilt(
         f"built {len(files)} binaries for {len(record)} commands in {total:.0f} s; the binaries hold"
         f" {megabytes:.0f} MB; recorded in {shown(path)}"
     )
+    def profile_directory(relative: str) -> str:
+        """target/<profile>, where cargo keeps everything it built with one profile."""
+        return "/".join(Path(relative).parts[:2])
+
+    built = {relative for relative in record.values() if relative is not None}
     for shard, targets in enumerate(plan.shards if plan is not None else []):
-        own = {record[f"{key(target)} {run}"] for target, run, _ in target_commands(targets)}
-        others = sorted(relative for relative in set(record.values()) - own if relative is not None)
+        own = {record[f"{key(target)} {run}"] for target, run, _ in target_commands(targets)} - {None}
+        unused = {profile_directory(relative) for relative in built} - {profile_directory(relative) for relative in own}
+        others = sorted(unused | {relative for relative in built - own if profile_directory(relative) not in unused})
         exclude_path(path, shard).write_text("".join(f"{relative}\n" for relative in others), encoding="utf-8")
     if plan is not None:
         closing += f"; {len(plan.shards)} lists of what each shard does not run are beside it"

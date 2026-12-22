@@ -225,9 +225,11 @@ scale test's second binary, then the server that the load harness's tests
 build for themselves. It stops at the first build that fails. It writes
 `target/prism-test-binaries.json` (the tree, the checkout's path, the compiler
 and the system the binaries were built on, and each command's binary) and,
-for each shard, the list of the test binaries only other shards run. It
-uploads one `prism-native-test-binaries-<index>` artifact a shard, kept one
-day: `target/` without the binaries on that shard's list. Both jobs build with
+for each shard, the list of what it does not run: the test binaries only
+other shards run, and the scale profile's directory when the scale test is
+another shard's. It uploads one `prism-native-test-binaries-<index>` artifact
+a shard, kept one day: `target/` without what is on that shard's list. Both
+jobs build with
 `CARGO_PROFILE_DEV_DEBUG=line-tables-only`: with full debug information the
 test binaries held 41.6 GB, and a panic or a backtrace names its file and
 line either way. Each shard downloads and unpacks its artifact and runs with
