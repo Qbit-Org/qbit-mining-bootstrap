@@ -236,6 +236,15 @@ class RustTestShardTests(unittest.TestCase):
                     'const OPENER: &str = "/*";\nconst QUOTE: char = \'"\';\nmod /* note */ helper;\n',
                 "tests/by_comment_after_a_literal/helper.rs": gated,
             },
+            "by_comment_after_a_url": {
+                "tests/by_comment_after_a_url/main.rs":
+                    'const URL: &str = "https://example.com"; mod /* shared fixture */ helper;\n',
+                "tests/by_comment_after_a_url/helper.rs": gated,
+            },
+            "aliased_include": {
+                "tests/aliased_include.rs": 'use std::include as shared;\nshared!("support/aliased.rs");\n',
+                "tests/support/aliased.rs": gated,
+            },
             "unterminated_comment": {"tests/unterminated_comment.rs": "fn passes() {}\n/* never closed\n"},
             "by_include": {
                 "tests/by_include.rs": 'include!("support/included.rs");\n',
@@ -264,7 +273,9 @@ class RustTestShardTests(unittest.TestCase):
             # Proven free of the gate: each names only crates that cannot hand it on.
             "plain": {
                 "tests/plain/main.rs": '#[path = "../shared_clean/fixture.rs"]\nmod fixture;\nmod clean;\n',
-                "tests/plain/clean.rs": clean,
+                # Words in a literal, a field and a method are not declarations.
+                "tests/plain/clean.rs": clean + 'const NOTE: &str = "a mod in prose; use std::include;";\n'
+                                              + "struct Plan { include: bool }\nfn path(p: &Plan) -> bool { p.include }\n",
                 "tests/shared_clean/fixture.rs": "mod beside;\n",
                 "tests/shared_clean/beside.rs": clean,
             },
@@ -314,7 +325,8 @@ class RustTestShardTests(unittest.TestCase):
         ])
         reasons = {name: selection.reasons[package, kind, name] for package, kind, name in selection.reasons}
         for name in ("direct", "by_path", "by_raw_path", "by_module", "by_inline_module", "by_path_from_a_module",
-                     "by_commented_module", "by_nested_comment", "by_comment_after_a_literal", "by_include",
+                     "by_commented_module", "by_nested_comment", "by_comment_after_a_literal", "by_comment_after_a_url",
+                     "by_include",
                      "by_rename", "dev_only"):
             self.assertEqual(reasons[name], "its sources name the gate crate", name)
         self.assertEqual(reasons["by_carrier"], "its sources name carrier, which hands the gate crate on")
@@ -329,13 +341,14 @@ class RustTestShardTests(unittest.TestCase):
             ("escaped_path", "has a path literal with an escape"), ("path_to_nowhere", "module helper of"),
             ("one_path_two_modules", "module first of"),
             ("unterminated_comment", "has a comment or a literal that does not end"),
+            ("aliased_include", "imports the include macro"),
         ]:
             self.assertTrue(reasons[name].startswith("not proven: "), name)
             self.assertIn(why, reasons[name])
         self.assertEqual(ran(shards), Counter(
             (package, kind, "" if kind == "lib" else name) for package, kind, name in selection.reasons
         ))
-        self.assertEqual(len(selection.reasons), 25)
+        self.assertEqual(len(selection.reasons), 27)
 
     def test_a_workspace_without_the_gate_crate_proves_nothing(self):
         with tempfile.TemporaryDirectory() as directory:

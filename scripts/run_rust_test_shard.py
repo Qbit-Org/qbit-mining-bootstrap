@@ -94,12 +94,14 @@ TARGET_KEY = re.compile(r"([A-Za-z0-9_-]+)::(" + "|".join(KINDS) + r")::([A-Za-z
 # Module discovery reads raw text, comments and strings included, so it can
 # only find too much: a `mod` line in a comment adds a file, never drops one.
 # It reads the text a second time with comments blanked, because a comment
-# may stand between the tokens of a declaration. In that second reading every
-# `mod` must be a plain declaration (or the `mod.rs` of a path); one that is
-# not, such as `mod $name` in a macro, leaves the target unproven.
+# may stand between the tokens of a declaration. With the literals emptied as
+# well, every `mod` must be a plain declaration; one that is not, such as
+# `mod $name` in a macro, leaves the target unproven.
 LEXEME = re.compile(r'''//|/\*|"|'|(?<![A-Za-z0-9_])[bc]?r#*"''')
 MODULE = re.compile(r"\bmod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*([;{])")
-STRAY_MODULE = re.compile(r"(?<![A-Za-z0-9_#.])mod\b(?!\.rs\b)(?!\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*\s*[;{])")
+STRAY_MODULE = re.compile(r"(?<![A-Za-z0-9_#.])mod\b(?!\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*\s*[;{])")
+# `use std::include as other;` gives the macro a name the walk does not know.
+IMPORTED_INCLUDE = re.compile(r"\buse\b[^;]*\binclude\b")
 PATH_LITERAL = re.compile(r'\bpath\s*=\s*(?:"([^"]*)"|r(#*)"(.*?)"\2)')
 INCLUDE = re.compile(r'\binclude\s*!\s*[(\[{]\s*(?:"([^"\\]*)"\s*[)\]}])?')
 
@@ -237,7 +239,7 @@ def target_sources(root_file: Path) -> tuple[dict[Path, str], list[str]]:
     literal that names a file is read, and so is every literal `include!`.
     The second value lists what the walk could not follow: a comment or
     literal that does not end, a `mod` that is not a plain declaration, a
-    computed `include!`, a `path` literal with an escape, a
+    computed `include!`, a `use` of the include macro, a `path` literal with an escape, a
     file it could not read, a declared module with neither a file of its name
     nor a `path` literal that led to one. A target with any such entry is not
     proven free of gated tests.
@@ -265,12 +267,15 @@ def target_sources(root_file: Path) -> tuple[dict[Path, str], list[str]]:
             except (OSError, UnicodeDecodeError) as error:
                 unproven.append(f"{shown(path)} could not be read: {error.strerror if isinstance(error, OSError) else 'not UTF-8'}")
                 continue
-        blanked = blank_comments(texts[path])
-        if blanked is None:
+        lexed = blank_comments(texts[path])
+        if lexed is None:
             unproven.append(f"{shown(path)} has a comment or a literal that does not end")
-            blanked = ""
-        if STRAY_MODULE.search(blanked):
+            lexed = ("", "")
+        blanked, code = lexed
+        if STRAY_MODULE.search(code):
             unproven.append(f"{shown(path)} has a `mod` that is not a plain declaration")
+        if IMPORTED_INCLUDE.search(code):
+            unproven.append(f"{shown(path)} imports the include macro, perhaps under another name")
         text = texts[path] + "\n" + blanked
         declared = {name for name, ending in MODULE.findall(text) if ending == ";"}
         inline = {name for name, ending in MODULE.findall(text) if ending == "{"}
@@ -324,14 +329,16 @@ def target_sources(root_file: Path) -> tuple[dict[Path, str], list[str]]:
 
 
 @functools.lru_cache(maxsize=None)
-def blank_comments(text: str) -> str | None:
-    """Rust source with each comment replaced by a space, or None when a
-    comment or a literal does not end.
+def blank_comments(text: str) -> tuple[str, str] | None:
+    """Rust source with each comment replaced by a space, once with its
+    literals kept and once with them emptied; None when a comment or a
+    literal does not end.
 
     Block comments nest, and a comment opener inside a string or character
-    literal is not one, so literals are stepped over whole and kept.
+    literal is not one, so literals are stepped over whole.
     """
     parts = []
+    literals = []
     cursor = 0
     while matched := LEXEME.search(text, cursor):
         start, end = matched.span()
@@ -359,6 +366,7 @@ def blank_comments(text: str) -> str | None:
                 end += 1
             elif text[end + 1:end + 2] == "'":
                 end += 2
+            literals.append(len(parts))
             parts.append(text[start:end])
         else:
             if opener == '"':
@@ -371,10 +379,14 @@ def blank_comments(text: str) -> str | None:
                 end = end + len(closing) if end >= 0 else -1
             if end < 0:
                 return None
+            literals.append(len(parts))
             parts.append(text[start:end])
         cursor = end
     parts.append(text[cursor:])
-    return "".join(parts)
+    kept = "".join(parts)
+    for index in literals:
+        parts[index] = '""'
+    return kept, "".join(parts)
 
 
 def mentions(texts: dict[Path, str], names: set[str]) -> bool:
