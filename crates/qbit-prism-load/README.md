@@ -695,8 +695,9 @@ longer than the phase's `duration_seconds`).
   `acquisition`, per frontend and in total, as a count and per minute. That
   is the count the server labels `template`, which is not exactly the
   republications the node's changes caused, in either direction. It can miss
-  some: the server names a new tip, a payout revision, changed balances, a
-  reanchor, new shares and a fee change ahead of `template` when several
+  some: the server names a writer timeline change, a new tip, a payout
+  revision, changed balances, a reanchor, new shares and a fee change ahead
+  of `template` when several
   inputs changed on one poll, so a changed template that coincided with one
   of them is counted under that trigger, and `refreshes_by_trigger` gives the
   same family's increase under every trigger beside it. It can hold others:
@@ -711,15 +712,49 @@ longer than the phase's `duration_seconds`).
   a republication).
 - `job_table`: `count(*)` of `qbit_prism_jobs` and
   `pg_total_relation_size('qbit_prism_jobs')` at each end of the window, with
-  the database's `clock_timestamp()`, and the growth between them. Each read
-  scans the table, which can prune expired rows and write WAL, so it runs
-  before the phase's `database_counters` are first read and after they are
-  last read, and publishes its own statistics before it returns
-  (`pg_stat_force_next_flush()`, PostgreSQL 15 and later): no phase's WAL,
-  checkpoint or statement figure includes it, with or without churn.
+  the database's `clock_timestamp()`, and the growth between them. See below
+  for what these two reads do to a phase's `database_counters`.
 - `tip_to_notify`: the tips minted in the phase, each with the
   `all_sessions_milliseconds` that `time_to_usable_work` already reports for
   it, unchanged.
+
+Each read of the job table is a scan, and a scan can prune expired rows and
+write WAL, also when it fails half way. It is in every phase of every
+preset, so it is placed and bounded so that it does not change what the
+presets already measure:
+
+- The read runs before a phase's `database_counters` are first read and
+  after they are last read. The run can reach it only through the two
+  functions that fix that order (`measure::phase_database_start` and
+  `phase_database_end`).
+- Whatever the scan did, the read ends its own transaction and then
+  publishes its backend's statistics before it returns
+  (`pg_stat_force_next_flush()`, PostgreSQL 15 and later). PostgreSQL would
+  otherwise publish them up to ten seconds later, inside the phase that
+  follows.
+- So a phase's `database_counters.wal.records`, `.bytes` and
+  `.full_page_images` hold none of the scans' WAL.
+- **Not kept clean:** `wal.writes`, `wal.syncs` and their times, because the
+  WAL writer or a committing backend can write and sync a scan's WAL after
+  the phase began; and the checkpoints' write and sync times, because a
+  checkpoint during the phase writes the pages a scan dirtied.
+- **A read that fails is not silent.** A scan the server cancelled (its
+  `statement_timeout` is 10 s) or a read that could not publish its
+  statistics (a server before PostgreSQL 15, a lost connection) is logged,
+  and the block says so: `job_table.reads.start` and `.end` carry `read`,
+  `statistics_published` and the reasons, and
+  `job_table.phase_database_counters.clean_of_job_table_reads` is `false`,
+  with the reason, for the phase whose WAL records, bytes and full-page
+  images may then include a scan: the phase that follows the read.
+
+**Comparing against an older baseline.** Between phases the scan prunes
+expired job rows that, without it, the server or autovacuum would prune
+inside the next phase. A later phase can therefore show fewer WAL records
+and full-page images than the same phase did on a harness from before these
+reads, for the same server. The size of this has not been measured:
+`pr-smoke` expires few rows and writes no full-page images, so it cannot show
+it. Read a difference in those two figures against a baseline older than
+this block with that in mind.
 
 How the numbers relate: a frontend fetches one template per poll, so it
 republishes at most once per `--blockpoll-seconds` however fast the node
