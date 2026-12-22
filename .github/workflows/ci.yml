@@ -707,10 +707,14 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3]
-    # Interim for #647: shards ran 25-35 min on slow runners against a 30 min
-    # cap. scripts/run_rust_test_shard.py now balances them to about 17 min of
-    # tests each; lower this again once the job summaries confirm that.
-    timeout-minutes: 45
+    # A stopgap: 60, up from 45. Shard 3 runs at the 45-minute limit on
+    # unchanged code and was cancelled there with no failed test (runs
+    # 50908393896 and 50925628573, 2026-12-21), which fails the gate proof and
+    # the aggregate and records the tree as failed. The shards are being
+    # rebalanced separately; return this to 45 once that has landed and the
+    # slowest shard is measured under it. (45 was itself interim, for #647,
+    # against an earlier 30.)
+    timeout-minutes: 60
     services:
       postgres:
         # An empty image starts no service: none under a marker skip.

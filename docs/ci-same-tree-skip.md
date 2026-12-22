@@ -60,10 +60,10 @@ Each run goes through four steps:
    below); that includes a run whose marker job failed or never finished. It
    saves the fail marker when any job the pass marker stands for (one `jq`
    over `needs`, the jobs listed, the marker job not among them) reports
-   `failure` or `cancelled`. It runs
-   under `!cancelled()`, so a job reporting `cancelled` there is one GitHub
-   cancelled at its `timeout-minutes` (run 37689470607's PostgreSQL shard 1,
-   at 45 minutes, reported exactly that). The key is the marker job's when
+   `failure` or `cancelled`. It runs under `!cancelled()`, so a job reporting
+   `cancelled` there is one GitHub cancelled at its `timeout-minutes` (run
+   37689470607's PostgreSQL shard 1, at the 45 minutes that job then had,
+   reported exactly that). The key is the marker job's when
    that job succeeded and left a valid one, and is otherwise computed from the
    fail job's own checkout, so a failed checkout costs nothing in the usual
    case. It records the failure twice, in two stores: first an artifact
