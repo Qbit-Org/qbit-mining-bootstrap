@@ -6038,9 +6038,10 @@ writes nothing and always refuses on an owner. Run it there without
 (`--also-tag`, `--also-fee-program`), since a scan without them can miss a
 block. Check that the report's `scan.tip_height` is the network's tip: while
 this node's qbitd catches up, the scan passes without reading the newest
-blocks. Once its `chain_scan` check shows `"ok": true` at that tip, set `true`
-and restart every frontend; after a `carry-owner release`, step 7 of
-[which node gives way](#which-node-gives-way) says what comes first.
+blocks. Read that tip from another synced node, such as the peer's, never
+from this node's qbitd. Once its `chain_scan` check shows `"ok": true` at that
+tip, set `true` and restart every frontend; after a `carry-owner release`,
+step 7 of [which node gives way](#which-node-gives-way) says what comes first.
 
 Run `node-identity repersonalise` with `PRISM_DATABASE_URL` naming the rebuilt
 node's database, once it is promoted, with every PRISM process that uses that
@@ -6234,11 +6235,12 @@ brings back without landings its peer had not pulled:
    frontend, then start them.
 3. Expect the guard's alert, and leave the setting `false`.
 4. Start neither node as a single writer.
-5. Optional: `carry-owner release` ends the alert, but then nothing alerts
-   while no node pays carry. After it, run no `carry-owner transfer` with
-   `--confirm` before step 7's check passes.
+5. Optional: `carry-owner release --reason <text> --confirm` ends the alert,
+   but then nothing alerts while no node pays carry. After it, run no
+   `carry-owner transfer` with `--confirm` before step 7's check passes.
 6. If a frontend already started as the owner: set `false`, restart every
-   frontend, and record every block the node found since.
+   frontend, and record every block the node found since; each may have paid
+   carried balances a second time, and the reconciliation needs the list.
 7. The setting goes back to `true` only when `carry-owner transfer --reason
    <text>` on that node shows `"ok": true` for its `chain_scan` check. Run it
    without `--confirm` and without `--from-height`, and pass every earlier
@@ -6246,16 +6248,17 @@ brings back without landings its peer had not pulled:
    writes nothing, it refuses on an owner whatever the scan shows, and a scan
    without them can miss a block. Check that the report's `scan.tip_height`
    is the network's tip: while this node's qbitd catches up, the scan passes
-   without reading the newest blocks. After a halt that lost such landings
-   the check stays false until the ledger is reconciled; an owner rebuilt with
-   the sync healthy passes it once its last blocks are adopted and confirmed
-   in its own ledger, which only running frontends do. A block the other node
-   lost in an earlier halt, or a foreign block with the pool's tag, keeps it
-   false for good: safe, but no carry is paid. When the check passes: with no
-   `release` run, set `true` and restart every frontend; after a `release`
-   (step 5) the setting alone pays nothing, since the journal no longer
-   claims ownership, so first take ownership back with `carry-owner
-   transfer`, this time with `--confirm`
+   without reading the newest blocks. Read that tip from another synced node,
+   such as the peer's, never from this node's qbitd. After a halt that lost
+   such landings the check stays false until the ledger is reconciled; an
+   owner rebuilt with the sync healthy passes it once its last blocks are
+   adopted and confirmed in its own ledger, which only running frontends do.
+   A block the other node lost in an earlier halt, or a foreign block with
+   the pool's tag, keeps it false for good: safe, but no carry is paid. When
+   the check passes: with no `release` run, set `true` and restart every
+   frontend; after a `release` (step 5) the setting alone pays nothing, since
+   the journal no longer claims ownership, so first take ownership back with
+   `carry-owner transfer`, this time with `--confirm`
    ([moving the carry owner](#moving-the-carry-owner), step 3), then set
    `true` and restart every frontend.
 
@@ -6318,11 +6321,12 @@ still carry-free, if the setting is ever `true` again. It also lets
 `carry-owner transfer` run on either node, which the owner's claim refuses
 until then, and `chain_scan` is then all that stands before the second
 payment. A scan can miss a lost block: one found under an earlier coinbase
-tag or pool-fee program that is not passed to it, or, on the returned owner
-taking ownership back from a peer that never claimed it, any block below the
-`--from-height` it is given. After a release, run no `carry-owner transfer`
-with `--confirm` on either node until the ledger is reconciled. Until then no
-node pays carried balances, and after a release nothing alerts on it.
+tag or pool-fee program that is not passed to it, one above the tip of a
+qbitd still catching up, or, on the returned owner taking ownership back from
+a peer that never claimed it, any block below the `--from-height` it is
+given. After a release, run no `carry-owner transfer` with `--confirm` on
+either node before step 7's check passes. Until then no node pays carried
+balances, and after a release nothing alerts on it.
 
 A frontend that already started there as the owner pays carried balances once
 its guard has read the peer. Set `false` and restart every frontend of the
