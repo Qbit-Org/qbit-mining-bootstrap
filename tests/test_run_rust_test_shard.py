@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -31,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REAL_POPEN = subprocess.Popen
 NATIVE_SCRIPT = ROOT / "test" / "prism-native-tests.sh"
 CARGO_MANIFEST = ROOT / "Cargo.toml"
+GATE_DOCUMENT = ROOT / "docs" / "prism-integration-test-gate.md"
 # A gated list for the fixture below: one line, naming a target it has.
 FIXTURE_GATED = "core::test::a_gated_case\n"
 # What the fixture's checkout answers when asked what it is.
@@ -198,17 +200,25 @@ def shard_environment(metadata, gated=FIXTURE_GATED, durations=None, summary=Fal
             durations_path.write_text(durations if isinstance(durations, str) else json.dumps(durations), encoding="utf-8")
         gated_path = Path(directory) / "gated.txt"
         gated_path.write_text(gated, encoding="utf-8")
-        environment = {"GITHUB_RUN_ID": "77"} | (environment or {})
+        # Not under GitHub Actions unless a test says so, wherever these tests themselves run.
+        environment = {"GITHUB_RUN_ID": "77", "GITHUB_ACTIONS": ""} | (environment or {})
         if summary:
             environment["GITHUB_STEP_SUMMARY"] = str(Path(directory) / "summary.md")
         output = io.StringIO()
         root = Path(directory) / "checkout"
         root.mkdir()
 
+        # What `git status` says of the checkout's tracked files: nothing changed, until a test says otherwise.
+        checkout = types.SimpleNamespace(changes="")
+
         def answer(command, **options):
             if command[:2] == ["cargo", "metadata"]:
                 return json.dumps(metadata)
-            return {"git": FIXTURE_TREE, "rustc": FIXTURE_COMPILER}[command[0]] + "\n"
+            return {
+                ("git", "rev-parse", "HEAD^{tree}"): FIXTURE_TREE + "\n",
+                ("git", "status", "--porcelain", "--untracked-files=no"): checkout.changes,
+                ("rustc", "-vV"): FIXTURE_COMPILER + "\n",
+            }[tuple(command)]
 
         run = mock.Mock(return_value=ended())
         with (
@@ -227,7 +237,7 @@ def shard_environment(metadata, gated=FIXTURE_GATED, durations=None, summary=Fal
                 os.environ.pop("GITHUB_STEP_SUMMARY", None)
             yield mock.Mock(
                 run=run, tool=tool, check_output=check_output, output=output, durations=durations_path,
-                summary=Path(directory) / "summary.md", directory=Path(directory), root=root,
+                summary=Path(directory) / "summary.md", directory=Path(directory), root=root, checkout=checkout,
             )
 
 
@@ -745,6 +755,37 @@ class RustTestShardTests(unittest.TestCase):
         self.assertIn(" core::bin::bin (only failed or incomplete runs)", report[1])
         self.assertNotIn("core::lib::lib", report[1])
 
+    def test_refresh_says_whether_the_seconds_hold_builds(self):
+        def log(run, shard, count, prebuilt):
+            lines = [f"rust-test-shard-run: run={run} shard={shard}/{count} date=2026-12-03"]
+            if prebuilt:
+                lines.append("rust-test-shard: running the test binaries recorded in target/prism-test-binaries.json,"
+                             " built from tree 4b825dc6; 6132 entries of target share one modification time, and"
+                             " nothing is compiled in this shard")
+            return lines + [f"rust-test-shard-duration: passed 5.0 core::{'lib::lib' if shard == 0 else 'bin::bin'} ordinary"]
+
+        together = "the ordinary and the --ignored command together, "
+        for name, logs, said in [
+            ("every shard built", {"a.log": log(7, 0, 2, False), "b.log": log(7, 1, 2, False)}, "builds included, as"),
+            ("no shard built", {"a.log": log(7, 0, 2, True), "b.log": log(7, 1, 2, True)},
+             "with no build in them (the shards ran test binaries built once), as"),
+            ("one run of each", {"a.log": log(7, 0, 1, True), "b.log": log(8, 0, 2, False), "c.log": log(8, 1, 2, False)},
+             "builds included in 2 of the 3 logs (the other shards ran test binaries built once), as"),
+        ]:
+            with self.subTest(case=name):
+                document, _ = self.refresh(logs)
+                self.assertIn(together + said + " the median over the shard logs", document["about"])
+        # The line looked for is the one a shard prints: its log, read back.
+        for prebuilt, said in [(True, "with no build in them"), (False, "builds included, as")]:
+            with self.subTest(prebuilt=prebuilt), tempfile.TemporaryDirectory() as directory:
+                printed = Shard({}, prebuilt=prebuilt).printed
+                self.assertEqual(sum(line.startswith(runner.PREBUILT_NOTICE) for line in printed.splitlines()), prebuilt)
+                log_path = Path(directory) / "shard.log"
+                log_path.write_text(printed, encoding="utf-8")
+                refresh_durations([log_path], fixture_metadata(), Path(directory) / "durations.json")
+                about = json.loads((Path(directory) / "durations.json").read_text(encoding="utf-8"))["about"]
+                self.assertIn(together + said, about)
+
     def test_refresh_refuses_logs_that_cannot_be_attributed_or_measure_nothing(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "durations.json"
@@ -871,7 +912,11 @@ class RustTestShardTests(unittest.TestCase):
 class Shard:
     """One run of shard 0 of 1 of the fixture workspace."""
 
-    def __init__(self, script: dict, arguments=(), environment=None, summary=True, prebuilt=False, prepare=None) -> None:
+    def __init__(self, script: dict, arguments=(), environment=None, summary=True, prebuilt=False, prepare=None,
+                 out_of_time=()) -> None:
+        """`script` maps a command's position (the retries follow the shard's
+        commands) to what it does; the commands at `out_of_time` are reported
+        as stopped at their time limit, whatever they did."""
         metadata = fixture_metadata()
         self.expected = commands(metadata, 0, 1, {("core", "test")})
         self.environments: list[dict] = []
@@ -890,8 +935,15 @@ class Shard:
                 return script.get(shard.run.call_count - 1, ended())
 
             shard.run.side_effect = run
+            ran = runner.run_command
+
+            def timed(command, environment, timeout=None):
+                outcome = ran(command, environment, timeout)
+                return dataclasses.replace(outcome, timed_out=shard.run.call_count - 1 in out_of_time)
+
             try:
-                self.status = main(["--shard-index", "0", "--shard-count", "1", *arguments])
+                with mock.patch.object(runner, "run_command", side_effect=timed):
+                    self.status = main(["--shard-index", "0", "--shard-count", "1", *arguments])
             except SystemExit as stopped:
                 self.status = f"stopped with {stopped.code}"
             self.calls = [call.args[0] for call in shard.run.call_args_list]
@@ -1064,6 +1116,89 @@ class RetryTests(unittest.TestCase):
         self.assertEqual((shard.status, len(shard.said("FLAKY ")), len(shard.said("NOT RETRIED "))), (101, 1, 1))
         self.assertEqual(shard.lines[-1], "rust-test-shard: the shard fails: 1 failures stand")
 
+    def test_three_failed_tests_are_run_again_and_four_are_not(self):
+        # The number itself, not the constant: one more than three failed
+        # tests in a shard is a change that broke something.
+        self.assertEqual(RETRY_LIMIT, 3)
+        passes = {COUNT + number: ended(0, libtest_pass()) for number in range(4)}
+        three = Shard({CONTRACT: ended(101, libtest_failure("one", "two", "three"))} | passes)
+        self.assertEqual((three.status, len(three.calls) - COUNT, len(three.said("FLAKY "))), (0, 3, 3))
+        four = Shard({CONTRACT: ended(101, libtest_failure("one", "two", "three", "four"))} | passes)
+        self.assertEqual((four.status, four.calls, len(four.said("NOT RETRIED "))), (101, four.expected, 4))
+        self.assertIn("in which 4 tests failed, more than the 3 a shard runs again", four.said("NOT RETRIED ")[0])
+        # The document gives the same number in words.
+        self.assertIn("more than three tests failed in the shard (`RETRY_LIMIT`)",
+                      " ".join(GATE_DOCUMENT.read_text(encoding="utf-8").split()))
+
+    def test_a_flaky_pass_is_a_warning_on_the_run_under_github_actions(self):
+        other = Shard({}).position("-p", "core", "--test")
+        script = {other: ended(101, libtest_failure("first")), CONTRACT: ended(101, libtest_failure(NAME)),
+                  COUNT: ended(0, libtest_pass()), COUNT + 1: ended(0, libtest_pass())}
+        shard = Shard(script, environment={"GITHUB_ACTIONS": "true"})
+        self.assertEqual(shard.status, 0)
+        # One annotation a flaky test, each the record's own line: the test, its binary, both results.
+        records = [line.removeprefix("rust-test-shard: ") for line in shard.said("FLAKY ")]
+        self.assertEqual(len(records), 2)
+        self.assertEqual([line for line in shard.lines if line.startswith("::")],
+                         [f"::warning title=A test passed only when run again::{record}" for record in records])
+        self.assertIn(f"::FLAKY {NAME} of {CONTRACT_KEY} (ordinary run): failed in the shard's run, passed when run"
+                      " again alone", shard.lines[shard.lines.index(next(line for line in shard.lines
+                                                                         if line.startswith("::"))) + 1])
+        # The record stays the log's last word.
+        self.assertTrue(shard.lines[-1].startswith("rust-test-shard: the shard passes: "), shard.lines[-1])
+        # Not outside GitHub Actions, where the line would be read as text.
+        for environment in ({"GITHUB_ACTIONS": ""}, {"GITHUB_ACTIONS": "false"}, None):
+            self.assertFalse([line for line in Shard(script, environment=environment).lines if line.startswith("::")])
+        # Only a pass on the retry is a warning: a failure that stands fails the job, which says so itself.
+        twice = Shard({CONTRACT: ended(101, libtest_failure(NAME)), COUNT: ended(101, libtest_failure(NAME, passed=0))},
+                      environment={"GITHUB_ACTIONS": "true"})
+        self.assertEqual((twice.status, [line for line in twice.lines if line.startswith("::")]), (101, []))
+        # A workflow command is one line, and % is its escape.
+        self.assertEqual(runner.annotation("50% of a\r\nb"), "50%25 of a%0D%0Ab")
+
+    def test_cargos_failure_status_without_a_result_is_no_result_in_the_run_or_in_the_retry(self):
+        rerun = "error: test failed, to rerun pass `-p core --test test`\n"
+        # A binary that left with libtest's status and without libtest's
+        # summary: cargo adds no cause for that status, so its line stands alone.
+        silent = "     Running tests/it.rs (target/debug/deps/it-0123456789abcdef)\n\nrunning 4 tests\ntest a ... ok\n" + rerun
+        self.assertIsNone(failed_tests(silent))
+        self.assertIsNone(failed_tests(rerun))
+        # In the shard's run: the failure stands and nothing is run again.
+        shard = Shard({CONTRACT: ended(101, silent), COUNT: ended(0, libtest_pass())})
+        self.assertEqual((shard.calls, shard.status), (shard.expected, 101))
+        self.assertEqual(len(shard.said(f"NOT RETRIED {CONTRACT_KEY} (ordinary run): the command ended with status 101"
+                                        " and its test binary did not say which tests failed")), 1)
+        # In the retry: not a pass, and not a second failure of the test
+        # either, which only the binary's own result can say.
+        for name, output in {"no result line": silent, "cargo's line alone": rerun, "nothing": ""}.items():
+            with self.subTest(retry=name):
+                shard = Shard({CONTRACT: ended(101, libtest_failure(NAME)), COUNT: ended(101, output)})
+                self.assertEqual(shard.status, 101)
+                self.assertEqual(shard.said("FAILED "), [
+                    f"rust-test-shard: FAILED {NAME} of {CONTRACT_KEY} (ordinary run): failed in the shard's run; run"
+                    " again alone, the command ended with status 101 and no result for the test"])
+                self.assertFalse(shard.said("FAILED TWICE ") + shard.said("FLAKY "))
+        # With the binary's own result the same status is a second failure.
+        shard = Shard({CONTRACT: ended(101, libtest_failure(NAME)), COUNT: ended(101, libtest_failure(NAME, passed=0))})
+        self.assertEqual(shard.said("FAILED "), [
+            f"rust-test-shard: FAILED TWICE {NAME} of {CONTRACT_KEY} (ordinary run): failed in the shard's run, failed"
+            " again when run again alone"])
+
+    def test_a_retry_that_ran_out_of_time_is_not_a_pass_whatever_it_printed(self):
+        # Stopped at its limit in the moment it ended: status 0 and a passing
+        # result on the page, and still a run that did not end in its time.
+        shard = Shard({CONTRACT: ended(101, libtest_failure(NAME)), COUNT: ended(0, libtest_pass())}, out_of_time={COUNT})
+        self.assertEqual((shard.status, len(shard.calls)), (101, COUNT + 1))
+        self.assertFalse(shard.said("FLAKY "))
+        self.assertEqual(len(shard.said(f"FAILED {NAME} of {CONTRACT_KEY} (ordinary run): failed in the shard's run; run"
+                                        " again alone it did not end in ")), 1)
+        self.assertTrue(shard.said("FAILED ")[0].endswith(" s and was stopped"), shard.said("FAILED "))
+        self.assertEqual(shard.lines[-1], "rust-test-shard: the shard fails: 1 failures stand")
+        self.assertFalse(runner.retry_passed(runner.Outcome(0, libtest_pass(), 1.0, timed_out=True)))
+        self.assertTrue(runner.retry_passed(runner.Outcome(0, libtest_pass(), 1.0)))
+        # The same retry in its time is the pass it printed.
+        self.assertEqual(Shard({CONTRACT: ended(101, libtest_failure(NAME)), COUNT: ended(0, libtest_pass())}).status, 0)
+
     def test_a_retry_keeps_the_selection_and_the_profile_of_its_command(self):
         scale = Shard({}).position("--profile")
         command = Shard({}).expected[scale]
@@ -1106,17 +1241,34 @@ class RetryTests(unittest.TestCase):
                 "time.sleep(300)\n"
             )
             printed = io.StringIO()
-            started = time.monotonic()
-            with contextlib.redirect_stdout(printed):
-                outcome = run_command([sys.executable, "-c", program], dict(os.environ), timeout=3)
-            self.assertLess(time.monotonic() - started, 60)
+            clock = time.monotonic
+
+            def after_it_started() -> float:
+                # The command's time is up once its "started" has reached the
+                # log, however long the host took to get it there: by then it
+                # has started its own process and written down which. A limit
+                # in real seconds would be a guess at that.
+                return clock() + (10_000 if "started\n" in printed.getvalue() else 0)
+
+            started = clock()
+            with contextlib.redirect_stdout(printed), mock.patch.object(runner.time, "monotonic", after_it_started):
+                outcome = run_command([sys.executable, "-c", program], dict(os.environ), timeout=5_000)
+            self.assertLess(clock() - started, 120)
             self.assertEqual((outcome.timed_out, outcome.status), (True, -9))
             # What it printed before it was stopped was copied to the log and kept.
             self.assertEqual((outcome.output, printed.getvalue()), ("started\n", "started\n"))
-            # The process it started is gone too: no longer there, or dead and not yet collected.
+            # The process it started is gone too: no longer there, or dead and
+            # not yet collected. It can vanish between two looks at it.
             status = Path(f"/proc/{int(child.read_text())}/status")
-            for _ in range(200):
-                if not status.exists() or "\nState:\tZ" in status.read_text():
+
+            def gone() -> bool:
+                try:
+                    return "\nState:\tZ" in status.read_text()
+                except (FileNotFoundError, ProcessLookupError):
+                    return True
+
+            for _ in range(600):
+                if gone():
                     break
                 time.sleep(0.05)
             else:
@@ -1492,6 +1644,60 @@ class PrebuiltTests(unittest.TestCase):
                     main(arguments)
                 self.assertEqual(stopped.exception.code, 2)
                 self.assertEqual((shard.run.call_count, shard.tool.call_count), (0, 0))
+
+    def test_a_checkout_with_uncommitted_changes_is_refused_by_the_build_and_by_a_prebuilt_shard(self):
+        metadata = fixture_metadata()
+        changes = " M crates/qbit-prism-server/src/lib.rs\nM  scripts/run_rust_test_shard.py\n"
+        status = ["git", "status", "--porcelain", "--untracked-files=no"]
+        shard_arguments = ["--shard-index", "0", "--shard-count", "1", "--prebuilt"]
+        with shard_environment(metadata, durations=durations_document()) as shard:
+            shard.tool.side_effect = lambda command, **options: mock.Mock(
+                returncode=0, stdout=cargo_messages(metadata, shard.root, command))
+
+            def stopped(arguments) -> int:
+                with self.assertRaises(SystemExit) as stop:
+                    main(arguments)
+                return stop.exception.code
+
+            # A build of a checkout that is not its commit's tree would record
+            # binaries under a tree they were not built from: nothing is built.
+            shard.checkout.changes = changes
+            self.assertEqual(stopped(["--build", "--shard-count", "2"]), 2)
+            self.assertEqual((shard.tool.call_count, runner.PREBUILT_PATH.exists()), (0, False))
+            with self.assertRaisesRegex(ValueError, r"uncommitted changes to tracked files \(M crates/qbit-prism-server"
+                                                    r"/src/lib\.rs, M scripts/run_rust_test_shard\.py\): --build and"
+                                                    r" --prebuilt"):
+                runner.checkout_identity()
+            # What is asked of git is the state of the tracked files, the staged ones among them.
+            self.assertIn(mock.call(status, cwd=shard.root, text=True), shard.check_output.call_args_list)
+            # Clean, it builds; the shard runs on that build.
+            shard.checkout.changes = ""
+            self.assertEqual(main(["--build"]), 0)
+            self.assertEqual(main(shard_arguments), 0)
+            ran, asked = shard.run.call_count, shard.tool.call_count
+            # Edited after the build: the shard does not run the old binaries
+            # for the new files, and does not give target/ a time later than
+            # the edit, after which cargo would take the edit as built.
+            target = shard.root / "target"
+            for number, path in enumerate(sorted(target.rglob("*"))):
+                os.utime(path, (1_600_000_000 + number, 1_600_000_000 + number))
+            times = {path: path.lstat().st_mtime_ns for path in target.rglob("*")}
+            shard.checkout.changes = changes
+            for arguments in (shard_arguments, shard_arguments + ["--dry-run"]):
+                with self.subTest(arguments=arguments):
+                    self.assertEqual(stopped(arguments), 2)
+                    self.assertEqual((shard.run.call_count, shard.tool.call_count), (ran, asked))
+                    self.assertEqual({path: path.lstat().st_mtime_ns for path in target.rglob("*")}, times)
+            # Many changes are counted, not all listed.
+            shard.checkout.changes = "".join(f" M file_{number}\n" for number in range(8))
+            with self.assertRaisesRegex(ValueError, r"\(M file_0, M file_1, M file_2, M file_3, M file_4 and 3 more\)"):
+                runner.checkout_identity()
+            # A shard that builds for itself is not asked: cargo sees its changes.
+            self.assertEqual(main(["--shard-index", "0", "--shard-count", "1"]), 0)
+        # Both say so where they are described.
+        self.assertIn("Both refuse a checkout with uncommitted changes to tracked files", " ".join(runner.__doc__.split()))
+        document = " ".join(GATE_DOCUMENT.read_text(encoding="utf-8").split())
+        self.assertIn("refuse a checkout with uncommitted changes to tracked files", document)
 
     def test_every_build_a_test_starts_is_built_before_the_shards_run(self):
         # A test that starts cargo itself finds its build done in a shard only

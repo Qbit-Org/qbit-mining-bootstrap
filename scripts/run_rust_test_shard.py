@@ -33,10 +33,11 @@ A failed test is run once more. When a command fails and its test binary ran
 to its end and named the tests that failed, each of them is run again, alone,
 with --exact, in a process of its own, after the shard's last command. A test
 that then passes is FLAKY: the shard passes, and the test, its binary and both
-results are printed and written to the job summary. A test that fails again
-fails the shard. Nothing is run again when the binary's own results are not
-known (a build failure, a crash, a signal, a retry that ran out of time), or
-when more tests failed in the shard than RETRY_LIMIT: those failures stand.
+results are printed and written to the job summary, and under GitHub Actions
+as a warning annotation on the run. A test that fails again fails the shard.
+Nothing is run again when the binary's own results are not known (a build
+failure, a crash, a signal, a retry that ran out of time), or when more tests
+failed in the shard than RETRY_LIMIT: those failures stand.
 The first run's output stays in the log above the retry's. A gated test's
 retry writes its gate lines to a file of its own, which is then folded into
 the shard's manifest (fold_retry_manifest).
@@ -47,12 +48,15 @@ the tree, the checkout's path, the compiler and the host they were built on,
 and each command's binary. It stops at the first build that fails. With
 --shard-count it also writes, for each shard, the list of what only other
 shards run (target/prism-test-binaries.shard-<n>.exclude), so that a shard
-can be sent target/ without it. A shard run with `--prebuilt` builds nothing: it refuses a record made of another tree,
-path, compiler or host, or one of whose binaries is missing, then runs the
-same `cargo test` commands with a compiler wrapper that refuses to compile.
-Cargo starts each binary itself, so it has the directory and the variables
-`cargo test` gives it. A command that makes cargo ask for a compile stops the
-shard there: the commands after it are reported as not run.
+can be sent target/ without it. A shard run with `--prebuilt` builds nothing:
+it refuses a record made of another tree, path, compiler or host, or one of
+whose binaries is missing, then runs the same `cargo test` commands with a
+compiler wrapper that refuses to compile. Cargo starts each binary itself, so
+it has the directory and the variables `cargo test` gives it. A command that
+makes cargo ask for a compile stops the shard there: the commands after it
+are reported as not run. Both refuse a checkout with uncommitted changes to
+tracked files: the record names the tree of the commit checked out, and
+--prebuilt makes cargo take target/ as built from the files that are there.
 """
 
 from __future__ import annotations
@@ -124,6 +128,9 @@ RETRY_MARGIN_SECONDS = 60
 # killed, or could not start.
 CARGO_TEST_FAILED = 101
 SHARD_PREFIX = "rust-test-shard:"
+# How a --prebuilt shard's log says what it ran. --refresh-durations looks for
+# it: the seconds of such a shard's commands hold no build.
+PREBUILT_NOTICE = f"{SHARD_PREFIX} running the test binaries recorded in"
 
 # What --build writes and --prebuilt reads.
 PREBUILT_PATH = ROOT / "target" / "prism-test-binaries.json"
@@ -537,6 +544,11 @@ def retry_passed(outcome: Outcome) -> bool:
     )
 
 
+def annotation(text: str) -> str:
+    """Text as the message of a GitHub Actions workflow command, which is one line and takes % as an escape."""
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
 def retry_command(command: list[str], test: str) -> list[str]:
     """The command that runs one test of `command`'s binary again, alone: the
     same cargo arguments, its profile among them, --ignored when the command
@@ -743,6 +755,10 @@ def run_shard(
         )
     elif failed:
         closing.append(f"the shard fails: {len(standing) + bool(stopped)} failures stand")
+    if environment.get("GITHUB_ACTIONS") == "true":
+        # The log and the summary are one job's; an annotation shows on the run's own page.
+        for line in flaky:
+            print(f"::warning title=A test passed only when run again::{annotation(line)}", flush=True)
     for line in closing:
         say(line)
     note("\n" + "".join(f"{line}\n\n" for line in closing[:1 + len(failures) + bool(stopped)]))
@@ -791,13 +807,32 @@ PREBUILT_IDENTITY = {
 def checkout_identity() -> dict[str, str]:
     """This checkout and host, as PREBUILT_IDENTITY names them.
 
-    The tree is that of the commit checked out: --prebuilt is for a clean
-    checkout, as CI's is. The binaries hold the checkout's path (env!
-    ("CARGO_MANIFEST_DIR"), env!("CARGO_BIN_EXE_...")) and link the system's
-    C library, so neither may differ.
+    The tree is that of the commit checked out, so a checkout with
+    uncommitted changes to tracked files is refused: its files are not that
+    tree's. --build would record binaries as built from a tree they were not
+    built from; --prebuilt would run binaries that lack the changes and, by
+    giving target/ one new modification time (freshen), leave cargo taking
+    the changed files as built, in later runs too. Untracked files are not
+    looked at: one that adds a target is a target the record does not hold.
+    The binaries hold the checkout's path (env!("CARGO_MANIFEST_DIR"),
+    env!("CARGO_BIN_EXE_...")) and link the system's C library, so neither
+    may differ.
     """
     def output(command: list[str]) -> str:
         return subprocess.check_output(command, cwd=ROOT, text=True).strip()
+
+    # Two columns of state, a space, the path: staged and unstaged changes both count.
+    changed = subprocess.check_output(
+        ["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT, text=True,
+    ).splitlines()
+    if changed:
+        named = ", ".join(f"{line[:2].strip()} {line[3:]}" for line in changed[:5]) + (
+            f" and {len(changed) - 5} more" if len(changed) > 5 else "")
+        raise ValueError(
+            f"this checkout has uncommitted changes to tracked files ({named}): --build and --prebuilt take its"
+            " files to be the tree of the commit checked out, which the record of the test binaries names;"
+            " commit the changes or put them aside"
+        )
 
     try:
         release = platform.freedesktop_os_release()
@@ -1056,7 +1091,9 @@ def refresh_durations(logs: list[Path], metadata: dict, path: Path) -> list[str]
 
     A target's sample in one log is its ordinary command plus, for a key of
     IGNORED, its --ignored command. A sample with a failed or missing command
-    is dropped. The weight is the median of the samples across the logs.
+    is dropped. The weight is the median of the samples across the logs. The
+    file's own description says whether those seconds hold builds: a shard
+    run with --prebuilt builds nothing and says so in its log.
     A target whose slowest sample is a minute or more over its fastest is
     also listed under "spread", so the file says where a median hides two
     behaviours.
@@ -1069,6 +1106,7 @@ def refresh_durations(logs: list[Path], metadata: dict, path: Path) -> list[str]
     duration line) is named in the report.
     """
     samples: dict[Target, list[float]] = {}
+    built: list[bool] = []
     covered: dict[str, dict[int, Path]] = {}
     shard_counts: dict[str, set[int]] = {}
     dates: set[str] = set()
@@ -1078,6 +1116,8 @@ def refresh_durations(logs: list[Path], metadata: dict, path: Path) -> list[str]
             lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError as error:
             raise ValueError(f"cannot read the shard log {log}: {error.strerror or error}") from None
+        # A shard that ran test binaries built once says so, and built nothing.
+        built.append(not any(line.startswith(PREBUILT_NOTICE) for line in lines))
         headers = [matched for matched in map(RUN_LINE.fullmatch, lines) if matched]
         if not headers:
             raise ValueError(f"{log} has no '{RUN_PREFIX}' line, so it does not say which run it measured")
@@ -1120,10 +1160,19 @@ def refresh_durations(logs: list[Path], metadata: dict, path: Path) -> list[str]
     }
     if not seconds:
         raise ValueError("the logs hold no passed duration of a workspace target; nothing was written")
+    if all(built):
+        builds = "builds included"
+    elif not any(built):
+        builds = "with no build in them (the shards ran test binaries built once)"
+    else:
+        builds = (
+            f"builds included in {sum(built)} of the {len(built)} logs (the other shards ran test binaries built"
+            " once)"
+        )
     data = {
         "about": (
             "Seconds per target in the prism-native-postgres shards of ci.yml: the ordinary and the"
-            " --ignored command together, builds included, as the median over the shard logs of the"
+            f" --ignored command together, {builds}, as the median over the shard logs of the"
             " runs below; \"spread\" lists the targets whose samples differ by a minute or more."
             " True of those runs only. Rewritten by"
             " `python3 scripts/run_rust_test_shard.py --refresh-durations <shard logs>`;"
@@ -1178,11 +1227,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--build", action="store_true",
         help=f"build every test binary the shards run, without running one, and record them in {shown(PREBUILT_PATH)};"
-             " with --shard-count, also list for each shard the binaries it does not run",
+             " with --shard-count, also list for each shard the binaries it does not run; refuses a checkout with"
+             " uncommitted changes to tracked files",
     )
     parser.add_argument(
         "--prebuilt", action="store_true",
-        help="run the shard on the binaries --build left in target/ and compile nothing",
+        help="run the shard on the binaries --build left in target/ and compile nothing; like --build, refuses a"
+             " checkout with uncommitted changes to tracked files",
     )
     parser.add_argument(
         "--time-limit-minutes", type=float, metavar="MINUTES",
@@ -1262,7 +1313,7 @@ def main(argv: list[str] | None = None) -> int:
             entries = freshen(PREBUILT_PATH.parent)
             environment, refused = prebuilt_environment(Path(scratch), dict(os.environ))
             print(
-                f"{SHARD_PREFIX} running the test binaries recorded in {shown(PREBUILT_PATH)}, built from tree"
+                f"{PREBUILT_NOTICE} {shown(PREBUILT_PATH)}, built from tree"
                 f" {identity['tree']}; {entries} entries of {shown(PREBUILT_PATH.parent)} share one modification"
                 " time, and nothing is compiled in this shard", flush=True,
             )
