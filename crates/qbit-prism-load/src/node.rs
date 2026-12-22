@@ -406,15 +406,19 @@ impl NodeState {
         self.template_changes_until(Instant::now())
     }
 
-    /// How many of those changes fall after `from` and at or before `to`.
+    /// How many of those changes fall after `from` and at or before `to`,
+    /// whatever the node has done since `to`: a tip set later adds nothing
+    /// to an interval that ended before it.
     pub fn template_changes_between(&self, from: Instant, to: Instant) -> u64 {
         self.template_changes_until(to)
             .iter()
-            .filter(|change| change.monotonic > from)
+            .filter(|change| change.monotonic > from && change.monotonic <= to)
             .count() as u64
     }
 
-    /// [`NodeState::template_changes`] as of `now` on the monotonic clock.
+    /// [`NodeState::template_changes`] as of `now` on the monotonic clock:
+    /// the changes made at or before `now`, also when `now` is in the past
+    /// and the node has had later tips.
     pub fn template_changes_until(&self, now: Instant) -> Vec<TemplateChange> {
         let mut made = Vec::new();
         if !self.churn.is_on() {
@@ -422,12 +426,23 @@ impl NodeState {
         }
         let tips = self.tip_changes();
         for (index, tip) in tips.iter().enumerate() {
-            // A tip's changes stop where the next tip begins: the change
-            // whose instant is the next tip's own stamp never served.
-            let until = tips.get(index + 1).map_or(now, |next| next.monotonic);
-            let lived = until.saturating_duration_since(tip.monotonic);
+            // A tip set after `now` had made no change by then, and neither
+            // had any tip after it.
+            if tip.monotonic > now {
+                break;
+            }
+            // A tip's changes stop where the next tip begins, or at `now`
+            // when that comes first. The change whose instant is the next
+            // tip's own stamp never served.
+            let replaced = tips
+                .get(index + 1)
+                .map(|next| next.monotonic)
+                .filter(|next| *next <= now);
+            let lived = replaced
+                .unwrap_or(now)
+                .saturating_duration_since(tip.monotonic);
             let mut on_tip = self.churn.changes_after(lived);
-            if index + 1 < tips.len() && on_tip > 0 && self.churn.offset_of(on_tip) == Some(lived) {
+            if replaced.is_some() && on_tip > 0 && self.churn.offset_of(on_tip) == Some(lived) {
                 on_tip -= 1;
             }
             for n in 1..=on_tip {
