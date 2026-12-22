@@ -6037,7 +6037,8 @@ writes nothing and always refuses on an owner. Run it there without
 `--from-height` and with every earlier coinbase tag and fee program
 (`--also-tag`, `--also-fee-program`), since a scan without them can miss a
 block. Once its `chain_scan` check shows `"ok": true`, set `true` and restart
-every frontend.
+every frontend; after a `carry-owner release`, step 7 of
+[which node gives way](#which-node-gives-way) says what comes first.
 
 Run `node-identity repersonalise` with `PRISM_DATABASE_URL` naming the rebuilt
 node's database, once it is promoted, with every PRISM process that uses that
@@ -6240,7 +6241,12 @@ brings back without landings its peer had not pulled:
    (`--also-tag`, `--also-fee-program`): it writes nothing, and a scan
    without them can miss a block. After a halt that check stays false until
    the ledger is reconciled; an owner rebuilt with the sync healthy passes it
-   once its last blocks are adopted and confirmed in its own ledger.
+   once its last blocks are adopted and confirmed in its own ledger. After a
+   `release` (step 5) the setting alone pays nothing, since the journal no
+   longer claims ownership: once the check passes, first take ownership back
+   with `carry-owner transfer`, this time with `--confirm`
+   ([moving the carry owner](#moving-the-carry-owner), step 3), then set
+   `true`.
 
 The reasons follow. Whichever node gives way, stop its frontends and keep a
 copy of its database first: no other database holds its lost landings or
