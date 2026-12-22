@@ -214,13 +214,12 @@ pub async fn audit_canonical_bytes_admitted<'a>(
     // The row still holds its own copy of the bytes; free it before the
     // blocking job instead of keeping two copies alive across the await.
     drop(row);
-    if let Some(bytes) = canonical {
+    if let Some(stored) = canonical {
         return tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>> {
             let _permit = permit;
-            ensure!(
-                hex::encode(Sha256::digest(&bytes)) == expected,
-                "stored canonical audit bytes have a digest mismatch"
-            );
+            // Raw bytes or an envelope (#913): either way the bytes served
+            // are the ones whose digest is the row's address.
+            let bytes = super::audit_body::canonical_from_stored(stored, &expected)?;
             let value: Value = serde_json::from_slice(&bytes)?;
             ensure!(
                 value.is_object(),
@@ -243,8 +242,9 @@ pub async fn audit_canonical_bytes_admitted<'a>(
 }
 
 /// Logical audit body of an imported row, decoded from its stored canonical
-/// bytes. The bytes must match the row's declared digest and parse with the
-/// shared audit parser; the result is the value the import once stored inline.
+/// bytes, raw or an envelope of them (#913). The bytes must match the row's
+/// declared digest and parse with the shared audit parser; the result is the
+/// value the import once stored inline.
 /// A two-copy body is hundreds of megabytes at production window sizes, so the
 /// digest, parse and serialization all stay off the runtime threads. A
 /// `permit` is held by the blocking job itself: Tokio keeps running that job
@@ -256,13 +256,13 @@ pub async fn decode_canonical_audit_body(
 ) -> Result<Value> {
     tokio::task::spawn_blocking(move || -> Result<Value> {
         let _permit = permit;
-        ensure!(
-            hex::encode(Sha256::digest(&bytes)) == expected,
-            "stored canonical audit bytes have a digest mismatch"
-        );
+        let bytes = super::audit_body::canonical_from_stored(bytes, &expected)?;
         let value: Value = serde_json::from_slice(&bytes)?;
         // Canonical bytes are always a flat bundle. The shared parser would
-        // also resolve an envelope, including files relative to this process.
+        // also resolve an audit body reference (a body-ref or v2 bundle that
+        // points at other files), including files relative to this process.
+        // That kind of envelope is unrelated to the storage envelope
+        // `canonical_from_stored` decoded above.
         ensure!(
             !matches!(
                 value["schema"].as_str(),

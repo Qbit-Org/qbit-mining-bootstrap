@@ -1010,6 +1010,12 @@ pub async fn rehearse(
         "PRISM_LEDGER_WRITER_PUBLIC_KEY_HEX".into(),
         options.ledger_public_key.clone(),
     ));
+    // The evidence after the import is compared with the source's record for
+    // record, and an envelope's evidence line is not a raw row's (#913): the
+    // cutover imports raw whatever the operator's environment says, and
+    // `audit-bodies compress` converts afterwards.
+    import_env.retain(|(name, _)| name != "PRISM_AUDIT_BODY_CODEC");
+    import_env.push(("PRISM_AUDIT_BODY_CODEC".into(), "raw".into()));
 
     let checked = measured(
         report,

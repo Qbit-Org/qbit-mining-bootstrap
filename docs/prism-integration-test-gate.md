@@ -139,11 +139,12 @@ The job has four shards, each with its own PostgreSQL service and qbitd.
 [scripts/run_rust_test_shard.py](../scripts/run_rust_test_shard.py) discovers
 all workspace targets from Cargo metadata and assigns them longest first,
 each to the shard with the least estimated time so far. The estimates are
-measured durations for the few heavy targets and 20 seconds for the rest; each
-shard's job summary lists its per-command durations for the next re-measure.
+measured durations for every target that takes 60 seconds or more and 20
+seconds for the rest; each shard's job summary lists its per-command durations
+for the next re-measure, due when a new target or a slower one moves the split.
 Each test binary stays intact, preserving its fixtures and process-wide locks.
 New workspace targets join automatically.
-The three explicit `--ignored` targets run only on the shards owning them.
+The four explicit `--ignored` targets run only on the shards owning them.
 Use `--shard-index 0 --shard-count 4 --dry-run` to inspect a shard's commands.
 
 Each shard's PostgreSQL service keeps its data directory on a tmpfs, so a
@@ -211,7 +212,7 @@ run is as non-vacuous as CI:
 
 | invocation | what runs | required mode |
 | --- | --- | --- |
-| `make test-prism-postgres` (`test/prism-native-tests.sh`) | the whole workspace, the three explicit `--ignored` targets, then the manifest check | when `qbitd` and the PostgreSQL server tools are found; otherwise the manifest is printed and the run says which input is missing |
+| `make test-prism-postgres` (`test/prism-native-tests.sh`) | the whole workspace, the four explicit `--ignored` targets, then the manifest check | when `qbitd` and the PostgreSQL server tools are found; otherwise the manifest is printed and the run says which input is missing |
 | `make test-prism-regtest` (`... live`) | `live_regtest` | always (the mode refuses to start without `qbitd`) |
 | `make test-prism-public-read-replica` (`... replica`) | `postgres_failover` | always |
 | `test/prism-native-tests.sh cargo-args <args>` | the `cargo test` you name | always |
