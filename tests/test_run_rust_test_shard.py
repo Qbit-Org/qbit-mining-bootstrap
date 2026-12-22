@@ -251,6 +251,16 @@ class RustTestShardTests(unittest.TestCase):
                 "tests/support/included.rs": gated,
             },
             "by_carrier": {"tests/by_carrier.rs": "use carrier::fixture;\n"},
+            "by_early_relay": {"tests/by_early_relay.rs": "use early_relay::early;\n"},
+            "by_murky": {"tests/by_murky.rs": "use murky::thing;\n"},
+            # The macro decides the file; a file of the module's own name must not stand in for it.
+            "macro_path": {
+                "tests/macro_path.rs":
+                    "macro_rules! helper_at { ($p:literal) => { #[path = $p] mod macro_helper; } }\n"
+                    'helper_at!("support/macro_gated.rs");\n',
+                "tests/support/macro_gated.rs": gated,
+                "tests/macro_helper.rs": clean,
+            },
             "by_second_carrier": {"tests/by_second_carrier.rs": "use relay::fixture;\n"},
             "by_rename": {"tests/by_rename.rs": "use gate_alias::database_url;\n"},
             "macro_module": {"tests/macro_module.rs": "macro_rules! declare { ($name:ident) => { mod $name; } }\n"},
@@ -285,6 +295,20 @@ class RustTestShardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             files = {("test", name): sources for name, sources in tests.items()}
             metadata = build_workspace(Path(directory), gate_package() | {
+                # Hands on what `carrier` hands on, and comes before it: one
+                # pass over the packages does not find this.
+                "early-relay": {
+                    "deps": [("carrier", None, None)],
+                    "targets": {("lib", "early_relay"): {"src/lib.rs": "pub use carrier::fixture as early;\n"}},
+                },
+                # Links a library that hands the gate on and cannot be read
+                # through: it may hand it on without naming it.
+                "murky": {
+                    "deps": [("carrier", None, None)],
+                    "targets": {("lib", "murky"): {
+                        "src/lib.rs": "macro_rules! declare { ($name:ident) => { mod $name; } }\npub fn thing() {}\n",
+                    }},
+                },
                 # Links the gate outside its tests and names it: it hands the gate on.
                 "carrier": {
                     "deps": [(GATE_PACKAGE, None, None)],
@@ -307,6 +331,7 @@ class RustTestShardTests(unittest.TestCase):
                 "app": {
                     "deps": [
                         (GATE_PACKAGE, "dev", None), (GATE_PACKAGE, "dev", "gate-alias"), ("carrier", "dev", None),
+                        ("early-relay", "dev", None), ("murky", "dev", None),
                         ("relay", "dev", None), ("plain", None, None), ("dev-only", None, None),
                     ],
                     "targets": {
@@ -331,6 +356,10 @@ class RustTestShardTests(unittest.TestCase):
             self.assertEqual(reasons[name], "its sources name the gate crate", name)
         self.assertEqual(reasons["by_carrier"], "its sources name carrier, which hands the gate crate on")
         self.assertEqual(reasons["by_second_carrier"], "its sources name relay, which hands the gate crate on")
+        self.assertEqual(reasons["by_early_relay"], "its sources name early-relay, which hands the gate crate on")
+        self.assertEqual(reasons["early_relay"], "its library hands the gate crate on")
+        self.assertEqual(reasons["by_murky"], "its sources name murky, which hands the gate crate on")
+        self.assertIn("has a `mod` that is not a plain declaration", reasons["murky"])
         self.assertEqual(reasons["carrier"], "its library hands the gate crate on")
         self.assertEqual(reasons["relay"], "its library hands the gate crate on")
         self.assertEqual(reasons[GATE], "it is the gate crate")
@@ -342,13 +371,77 @@ class RustTestShardTests(unittest.TestCase):
             ("one_path_two_modules", "module first of"),
             ("unterminated_comment", "has a comment or a literal that does not end"),
             ("aliased_include", "imports the include macro"),
+            ("macro_path", "has a `path` attribute that is not a literal"),
         ]:
             self.assertTrue(reasons[name].startswith("not proven: "), name)
             self.assertIn(why, reasons[name])
         self.assertEqual(ran(shards), Counter(
             (package, kind, "" if kind == "lib" else name) for package, kind, name in selection.reasons
         ))
-        self.assertEqual(len(selection.reasons), 27)
+        self.assertEqual(len(selection.reasons), 32)
+
+    def test_a_library_that_is_not_proven_keeps_whoever_names_it_in_the_shards(self):
+        # The library has the gate only as a dev-dependency, so it does not
+        # hand the gate on; what it hands on is a way to pull in a file the
+        # walk cannot see from the caller. Each form expands, or is used, in
+        # the crate that names the library.
+        clean = "#[test]\nfn passes() {}\n"
+        gated = f"fn url() {{ {GATE}::database_url(); }}\n"
+        wrappers = {
+            "a macro that wraps include!":
+                "#[macro_export]\nmacro_rules! fixture { ($f:literal) => { include!($f); } }\n",
+            "a macro that wraps a path module":
+                "#[macro_export]\nmacro_rules! fixture { ($p:literal) => { #[path = $p] mod fixture; } }\n",
+            "a re-exported include": "pub use std::include as fixture;\n",
+        }
+        for form, wrapper in wrappers.items():
+            with self.subTest(form=form), tempfile.TemporaryDirectory() as directory:
+                metadata = build_workspace(Path(directory), gate_package() | {
+                    # `far` names `mid`, which names `app`: listed first, so
+                    # one pass over the packages does not reach `far`.
+                    "far": {
+                        "deps": [("mid", None, None)],
+                        "targets": {("lib", "far"): {"src/lib.rs": "pub use mid::fixture;\n"}},
+                    },
+                    "mid": {
+                        "deps": [("app", None, None)],
+                        "targets": {("lib", "mid"): {"src/lib.rs": "pub use app::fixture;\n"}},
+                    },
+                    "app": {"deps": [(GATE_PACKAGE, "dev", None)], "targets": {
+                        # A file of the module's own name, so only the macro's `path` is unknown.
+                        ("lib", "app"): {"src/lib.rs": wrapper, "src/fixture.rs": clean},
+                        ("test", "caller"): {
+                            "tests/caller.rs": 'app::fixture!("support/gated.rs");\n',
+                            "tests/support/gated.rs": gated,
+                        },
+                        ("test", "quiet"): {"tests/quiet.rs": clean},
+                        ("bin", "tool"): {"src/main.rs": "fn main() {}\n"},
+                    }},
+                    "other": {
+                        "deps": [(GATE_PACKAGE, "dev", None), ("app", "dev", None), ("far", "dev", None),
+                                 ("bystander", None, None)],
+                        "targets": {
+                            ("test", "direct"): {"tests/direct.rs": 'use app::fixture;\nfixture!("gated.rs");\n'},
+                            ("test", "through"): {"tests/through.rs": 'far::fixture!("gated.rs");\n'},
+                            ("test", "apart"): {"tests/apart.rs": "use bystander::thing;\n"},
+                        },
+                    },
+                    "bystander": {"targets": {("lib", "bystander"): {"src/lib.rs": "pub fn thing() {}\n"}}},
+                })
+                selection = select_targets(metadata, set())
+                self.assertEqual(selection.left_out, [
+                    ("app", "bin", "tool"), ("app", "test", "quiet"), ("bystander", "lib", "bystander"),
+                    ("other", "test", "apart"),
+                ])
+                reasons = selection.reasons
+                self.assertTrue(reasons["app", "lib", "app"].startswith("not proven: "))
+                self.assertNotIn("whose library", reasons["app", "lib", "app"])
+                named = "not proven: its sources name {}, whose library is not proven"
+                self.assertEqual(reasons["app", "test", "caller"], named.format("app"))
+                self.assertEqual(reasons["other", "test", "direct"], named.format("app"))
+                self.assertEqual(reasons["mid", "lib", "mid"], named.format("app"))
+                self.assertEqual(reasons["far", "lib", "far"], named.format("mid"))
+                self.assertEqual(reasons["other", "test", "through"], named.format("far"))
 
     def test_the_module_walk_ends_and_stays_inside_the_workspace(self):
         gated = f"fn url() {{ {GATE}::database_url(); }}\n"

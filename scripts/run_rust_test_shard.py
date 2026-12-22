@@ -8,10 +8,20 @@ Selection. A shard runs a target when it can hold a test that goes through the
 integration gate (crates/qbit-prism-test-gate): a line of
 test/prism-gated-tests.txt names its `<package>::<binary>`, it is a key of
 IGNORED, or its sources can reach the gate crate. Every other target runs in
-full in the `Rust tests` job and is left to it. The rule fails closed: a
-target is left out only when its whole module tree was read and names neither
-the gate crate nor a workspace library that hands the gate on. Anything that
-could not be read or resolved keeps the target in the shards.
+full in the `Rust tests` job and is left to it.
+
+The script reads source text; it does not compile. From a target's root file
+it follows each `mod name;` to a file of that name, each literal `path`
+attribute and each literal `include!`, inside the workspace, and looks in the
+files it reached for the name of the gate crate, of a workspace library that
+links the gate and names it, or of a library that is itself not proven. A
+target is left out only when every one of those steps could be followed and
+none of the names was found. It is "not proven", and stays in the shards,
+when a step could not be followed: a `mod` or `path` made by a macro, a
+computed or imported `include!`, a `path` literal with an escape, a module
+with no file, a file outside the workspace, a file that cannot be read or
+lexed. What a procedural macro or a build script generates is not read at
+all; no workspace crate is a procedural macro or has a build script today.
 
 Balance. Targets go longest first to the lightest shard. The weights are the
 measured seconds in test/prism-rust-shard-durations.json, which also names the
@@ -103,6 +113,9 @@ STRAY_MODULE = re.compile(r"(?<![A-Za-z0-9_#.])mod\b(?!\s+(?:r#)?[A-Za-z_][A-Za-
 # `use std::include as other;` gives the macro a name the walk does not know.
 IMPORTED_INCLUDE = re.compile(r"\buse\b[^;]*\binclude\b")
 PATH_LITERAL = re.compile(r'\bpath\s*=\s*(?:"([^"]*)"|r(#*)"(.*?)"\2)')
+# `#[path = $p]` in a macro: the file is whatever the macro is given. Read
+# with the literals emptied, so a literal path shows as `path = ""`.
+COMPUTED_PATH = re.compile(r'#\s*!?\s*\[[^\]]*\bpath\s*=(?!\s*")')
 INCLUDE = re.compile(r'\binclude\s*!\s*[(\[{]\s*(?:"([^"\\]*)"\s*[)\]}])?')
 
 
@@ -239,7 +252,8 @@ def target_sources(root_file: Path, workspace: Path | None = None) -> tuple[dict
     literal that names a file is read, and so is every literal `include!`.
     The second value lists what the walk could not follow: a comment or
     literal that does not end, a `mod` that is not a plain declaration, a
-    computed `include!`, a `use` of the include macro, a `path` literal with an escape, a
+    computed `include!`, a `use` of the include macro, a `path` attribute that
+    is not a literal, a `path` literal with an escape, a
     file it could not read, a declared module with neither a file of its name
     nor a `path` literal that led to one. A target with any such entry is not
     proven free of gated tests. Nothing outside `workspace` is followed: a
@@ -277,6 +291,8 @@ def target_sources(root_file: Path, workspace: Path | None = None) -> tuple[dict
             unproven.append(f"{shown(path)} has a `mod` that is not a plain declaration")
         if IMPORTED_INCLUDE.search(code):
             unproven.append(f"{shown(path)} imports the include macro, perhaps under another name")
+        if COMPUTED_PATH.search(code):
+            unproven.append(f"{shown(path)} has a `path` attribute that is not a literal")
         text = texts[path] + "\n" + blanked
         declared = {name for name, ending in MODULE.findall(text) if ending == ";"}
         inline = {name for name, ending in MODULE.findall(text) if ending == "{"}
@@ -472,6 +488,24 @@ def select_targets(metadata: dict, gated: set[tuple[str, str]]) -> Selection:
                     grown = True
                     break
 
+    # A library that is not proven may hand on what the walk could not follow
+    # in it: a macro that wraps `include!` or a `path` module expands in the
+    # crate that calls it, and a re-exported `include` is the macro itself.
+    # Whoever names such a library is therefore not proven either, and so on
+    # through the libraries that name those.
+    opaque = {name: sources[library][1][0] for name, library in libraries.items() if sources[library][1]}
+    grown = True
+    while grown:
+        grown = False
+        for name, package in packages.items():
+            if name in opaque or name not in libraries:
+                continue
+            for dependency in dependencies(package, (None,)):
+                if dependency in opaque and mentions(sources[libraries[name]][0], names(package, dependency)):
+                    opaque[name] = f"its library names {dependency}, which is not proven"
+                    grown = True
+                    break
+
     selection = Selection()
     for target in targets:
         package = packages[target[0]]
@@ -497,6 +531,13 @@ def select_targets(metadata: dict, gated: set[tuple[str, str]]) -> Selection:
                         else f"its sources name {dependency}, which hands the gate crate on"
                     )
                     break
+            if reason is None:
+                reachable = [target[0]] if target != libraries.get(target[0]) else []
+                reachable += dependencies(package, (None, "dev"))
+                for dependency in sorted(set(reachable) & set(opaque)):
+                    if mentions(texts, names(package, dependency)):
+                        reason = f"not proven: its sources name {dependency}, whose library is not proven"
+                        break
         if reason is None:
             selection.left_out.append(target)
         else:
