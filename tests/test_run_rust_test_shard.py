@@ -15,13 +15,16 @@ from unittest import mock
 
 from scripts import run_rust_test_shard as runner
 from scripts.run_rust_test_shard import (
-    COMPACT_SCALE, DURATION_LINE, DURATIONS_PATH, IGNORED, RUN_LINE, Durations, key, load_durations, main,
-    plan_shards, refresh_durations, shard_commands, workspace_targets,
+    COMPACT_SCALE, DURATION_LINE, DURATIONS_PATH, IGNORED, IGNORED_CARGO_ARGUMENTS, RUN_LINE, Durations, key,
+    load_durations, main, plan_shards, refresh_durations, shard_commands, workspace_targets,
 )
 
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE_SCRIPT = ROOT / "test" / "prism-native-tests.sh"
+CARGO_MANIFEST = ROOT / "Cargo.toml"
+# The cargo arguments of the scale test's explicit run, beyond its target's.
+SCALE_PROFILE = IGNORED_CARGO_ARGUMENTS[COMPACT_SCALE]
 # A gated list for the fixture below: one line, naming a target it has.
 FIXTURE_GATED = "core::test::a_gated_case\n"
 
@@ -91,11 +94,20 @@ def base_commands(metadata: dict) -> list[list[str]]:
             command = ["cargo", "test", "--locked", "-p", package["name"], f"--{kind}"] + ([] if kind == "lib" else [name])
             expected.append(command + ["--", "--nocapture"])
             if (package["name"], kind, name) in IGNORED:
-                profile = ["--release"] if (package["name"], kind, name) == COMPACT_SCALE else []
+                profile = ["--profile", "scale-test"] if (package["name"], kind, name) == COMPACT_SCALE else []
                 expected.append(
                     command + profile + ["--", "--ignored", "--nocapture"] + IGNORED[package["name"], kind, name]
                 )
     return expected
+
+
+def ordinary_prefix(command: list[str]) -> list[str]:
+    """An --ignored command's cargo arguments without those its selection adds: its target's ordinary ones."""
+    prefix = command[:command.index("--")]
+    for arguments in IGNORED_CARGO_ARGUMENTS.values():
+        if prefix[-len(arguments):] == arguments:
+            prefix = prefix[:-len(arguments)]
+    return prefix
 
 
 def ran(shards) -> Counter:
@@ -158,15 +170,16 @@ class RustTestShardTests(unittest.TestCase):
                 if "--ignored" in command:
                     # The optimized scale invocation belongs to the same target
                     # as its ordinary debug run; profile is not target identity.
-                    prefix = [arg for arg in command[:command.index("--")] if arg != "--release"]
-                    self.assertIn(prefix + ["--", "--nocapture"], shard)
+                    self.assertIn(ordinary_prefix(command) + ["--", "--nocapture"], shard)
         scale = [cmd for cmd in expected if COMPACT_SCALE[2] in cmd]
         self.assertEqual(len(scale), 2)
-        self.assertNotIn("--release", scale[0])
+        self.assertNotIn("--profile", scale[0])
         self.assertNotIn("--ignored", scale[0])
         self.assertEqual(scale[1], scale[0][:-2] + [
-            "--release", "--", "--ignored", "--nocapture", "--test-threads=1",
+            "--profile", "scale-test", "--", "--ignored", "--nocapture", "--test-threads=1",
         ])
+        # The shipped profile, with its thin LTO, builds none of the shards' commands.
+        self.assertFalse([cmd for cmd in expected if "--release" in cmd])
         admission = next(cmd for cmd in expected if "--exact" in cmd)
         self.assertEqual(admission[-1], next(iter(IGNORED.values()))[-1])
         metadata["packages"].reverse()
@@ -241,8 +254,7 @@ class RustTestShardTests(unittest.TestCase):
                     self.assertEqual(plan.shards[index], sorted(plan.shards[index]))
                     for position, command in enumerate(shard):
                         if "--ignored" in command:
-                            prefix = [argument for argument in command[:command.index("--")] if argument != "--release"]
-                            self.assertEqual(shard[position - 1], prefix + ["--", "--nocapture"])
+                            self.assertEqual(shard[position - 1], ordinary_prefix(command) + ["--", "--nocapture"])
 
     def test_every_target_named_in_the_gated_list_runs_in_exactly_one_shard(self):
         listed = [f"case_{index:02}" for index in range(9)] + ["hyphen-ated"]
@@ -323,6 +335,18 @@ class RustTestShardTests(unittest.TestCase):
         ci = [cmd for cmd in commands(fixture_metadata(), 0, 1) if "--ignored" in cmd]
         self.assertEqual(len(ci), len(IGNORED))
         self.assertCountEqual(local, ci)
+        # Neither builds the scale cases with the shipped profile, and the
+        # profile both name is the one Cargo.toml defines: optimized as
+        # release is, with neither its thin LTO nor its single codegen unit.
+        self.assertFalse([cmd for cmd in local + ci if "--release" in cmd])
+        scale = [cmd for cmd in local if COMPACT_SCALE[2] in cmd]
+        self.assertEqual(len(scale), 1)
+        self.assertEqual(scale[0][scale[0].index("--profile"):][:2], ["--profile", "scale-test"])
+        self.assertEqual(SCALE_PROFILE, ["--profile", "scale-test"])
+        manifest = CARGO_MANIFEST.read_text(encoding="utf-8")
+        profiles = dict(re.findall(r"^\[profile\.([a-z-]+)\]\n((?:[a-z-]+ = .*\n)+)", manifest, flags=re.MULTILINE))
+        self.assertEqual(profiles["scale-test"], 'inherits = "release"\nlto = false\ncodegen-units = 16\n')
+        self.assertEqual(profiles["release"], 'lto = "thin"\ncodegen-units = 1\n')
 
     def test_bad_coordinates_empty_and_unknown_targets_fail_closed(self):
         for index, count in [(-1, 4), (4, 4), (0, 0), (0, -1), (12, 13)]:

@@ -69,6 +69,11 @@ IGNORED = {
     COMPACT_SCALE: ["--test-threads=1"],
     ("qbit-prism-server", "test", "issued_job_dependency"): ["--test-threads=2"],
 }
+# The cargo arguments an --ignored selection adds to its target's ordinary
+# ones. The scale cases run optimized code built with [profile.scale-test] of
+# Cargo.toml: release's optimisation without its thin LTO and single codegen
+# unit, which the shipped binaries keep and this test does not measure.
+IGNORED_CARGO_ARGUMENTS = {COMPACT_SCALE: ["--profile", "scale-test"]}
 
 Target = tuple[str, str, str]
 
@@ -269,10 +274,10 @@ def target_commands(targets: list[Target]) -> list[tuple[Target, str, list[str]]
             command.append(name)
         commands.append(((package, kind, name), "ordinary", command + ["--", "--nocapture"]))
         if (package, kind, name) in IGNORED:
-            profile = ["--release"] if (package, kind, name) == COMPACT_SCALE else []
             commands.append((
                 (package, kind, name), "ignored",
-                command + profile + ["--", "--ignored", "--nocapture"] + IGNORED[package, kind, name],
+                command + IGNORED_CARGO_ARGUMENTS.get((package, kind, name), [])
+                + ["--", "--ignored", "--nocapture"] + IGNORED[package, kind, name],
             ))
     return commands
 

@@ -162,6 +162,11 @@ The explicit `--ignored` selections run only on the shards owning them.
 Use `--shard-index 0 --shard-count 4 --dry-run` to inspect a shard's commands,
 its targets' weights and the predicted time of each shard.
 
+`compact_runtime_scale`'s explicit run is built with `[profile.scale-test]` of
+`Cargo.toml`, in CI and in `test/prism-native-tests.sh`: release's
+optimisation without its thin LTO and its single codegen unit. The shipped
+binaries keep `[profile.release]`.
+
 Each shard's PostgreSQL service keeps its data directory on a tmpfs, so a
 busy disk on the shared runner host cannot stall its commits; `fsync`,
 `full_page_writes` and `synchronous_commit` stay on. The disposable clusters
@@ -227,7 +232,7 @@ run is as non-vacuous as CI:
 
 | invocation | what runs | required mode |
 | --- | --- | --- |
-| `make test-prism-postgres` (`test/prism-native-tests.sh`) | the whole workspace, the three explicit `--ignored` targets, then the manifest check | when `qbitd` and the PostgreSQL server tools are found; otherwise the manifest is printed and the run says which input is missing |
+| `make test-prism-postgres` (`test/prism-native-tests.sh`) | the whole workspace, the four explicit `--ignored` targets, then the manifest check | when `qbitd` and the PostgreSQL server tools are found; otherwise the manifest is printed and the run says which input is missing |
 | `make test-prism-regtest` (`... live`) | `live_regtest` | always (the mode refuses to start without `qbitd`) |
 | `make test-prism-public-read-replica` (`... replica`) | `postgres_failover` | always |
 | `test/prism-native-tests.sh cargo-args <args>` | the `cargo test` you name | always |
