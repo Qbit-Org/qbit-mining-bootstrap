@@ -233,7 +233,7 @@ GitHub documents. GitHub's cache for this repository held no entries on
 | Check | In a run the marker skipped |
 |---|---|
 | Look up this tree's pass marker | success |
-| Lint, compile, and Compose validation; Rust tests; Rust formatting; Rust lints; Dependency audit; Dockerfile lint; Rust PRISM dual-writer scenarios (fast lane); Prove every Rust PRISM gated test executed; ckpool rejects observability live suite; Build lightweight Docker images; Build and smoke real qbitd image | skipped (a job-level `if`) |
+| Lint, compile, and Compose validation; Rust tests; Rust formatting; Rust lints; Dependency audit; Dockerfile lint; Rust PRISM dual-writer scenarios (fast lane); Build the Rust PRISM contracts' test binaries once; Prove every Rust PRISM gated test executed; ckpool rejects observability live suite; Build lightweight Docker images; Build and smoke real qbitd image | skipped (a job-level `if`) |
 | Python unit tests (shard 0 to 3); Rust PRISM PostgreSQL and multi-instance contracts (shard 0 to 3) | success, on a GitHub-hosted runner, every step skipped and no PostgreSQL service started |
 | Lint, compile, and test | success |
 | Deleted-test map names only open issues as gap owners (advisory) | runs as always |
@@ -262,7 +262,9 @@ skipped, and every other job it needs succeeded. A failure, a cancellation or
 any other skip fails it. When the marker did not skip the run, it requires
 every job to succeed, as it always has. The proof job reports skipped rather
 than proving anything, because the shards uploaded no gate manifest in that
-run: the proof is the run the marker names.
+run: the proof is the run the marker names. The job that builds the shards'
+test binaries is skipped at job level too: shards that skip every step need
+none.
 
 `squash-sign merge` reads each required context's check run on the head
 commit and accepts `success`, `neutral` or `skipped`, so it sees the same
@@ -597,6 +599,15 @@ skips and everything runs as before; nothing else depends on it.
 - **Anything outside the tree.** A marker says the tree passed once, on the
   runner images, action versions and external services of that run. A flaky
   test that passed once stays passed for that tree.
+- **A test that passed only on its second run.** A contract shard runs a
+  failed test once more, alone, and passes when it then passes, recording it
+  as `FLAKY` (docs/prism-integration-test-gate.md, "A failed test is run once
+  more"). The shard and its run report success, so the tree gets its pass
+  marker, and a later run of the same tree, the signed squash among them,
+  skips everything: the `FLAKY` record stays in the earlier run's log, summary
+  and annotation, and the skipped run shows none. Such a pass can hide a test
+  that fails because of what ran beside it (ordering, shared state, load): it
+  passes alone every time.
 
 ## Permissions
 

@@ -19,6 +19,18 @@ rust-version = "1.98.1"
 lto = "thin"
 codegen-units = 1
 
+# The build of compact_runtime_scale's explicit run, in CI's contract shards
+# (scripts/run_rust_test_shard.py) and in test/prism-native-tests.sh: release's
+# optimisation with Cargo's own defaults in place of the thin LTO and the
+# single codegen unit above. The test needs optimised code for its 400,000 and
+# 500,000 share cases; under `release` its build took four and a half minutes
+# of a shard for cases that run in under one. Nothing that ships is built with
+# this profile.
+[profile.scale-test]
+inherits = "release"
+lto = false
+codegen-units = 16
+
 # sqlx-core 0.8.6 with launchbadge/sqlx#4251's TLS readiness fix (#771) and
 # #3861's verify-ca fix (#713) backported, plus a local verify-ca change (it
 # trusts only sslrootcert) and local TCP keepalive with a user timeout
