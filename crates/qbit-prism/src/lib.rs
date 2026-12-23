@@ -3757,6 +3757,9 @@ fn payout_program_key(p2mr_program_hex: &str) -> String {
 }
 
 #[cfg(test)]
+mod payout_settlement_tests;
+
+#[cfg(test)]
 mod weighted_allocation_tests;
 
 #[cfg(test)]

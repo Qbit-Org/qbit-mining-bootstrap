@@ -320,103 +320,321 @@ fn t3d_floor_attack_cannot_create_negative_carry_by_overpay() {
     eprintln!("T3d: floor attack rejected before any overpay-derived negative carry is emitted");
 }
 
-/// #974. This pins what the policy does today; it is not a settled rule.
-///
-/// B's balance reaches the payout floor, but its prorated share of this block
-/// does not, so selection drops it. A alone cannot carry the miner value, and
-/// with no work on the pool fee's program that shortfall is a refusal: the
-/// build fails, and fails again on every build until the window or the
-/// balances change, although a pool fee is configured and a payout that keeps
-/// both rules of t3c and t3d exists (B at the floor, A the rest).
-///
-/// Which settlement replaces the refusal moves value between miners, carried
-/// balances and the pool fee, so it is the pool operator's decision. A change
-/// that makes this build succeed needs that decision, and replaces the
-/// refusal asserted here with the settled amounts.
-#[test]
-fn t3e_a_balance_at_the_floor_whose_share_falls_below_it_refuses_the_build_despite_a_pool_fee() {
-    const FEE_BPS: u16 = 100;
+// The settlement of #974, decided by the pool operator on 2026-12-23: when
+// selection passes over an account and the accounts left standing cannot
+// carry the miner value, they are paid their whole balances and the pool fee
+// output takes the rest. `apply_payout_policy`'s doc comment states the rule;
+// t3e to t3j each hold one case of it, at the day-one floor of 14,720 sats.
+
+const SETTLEMENT_FEE_BPS: u16 = 100;
+
+fn policy_with_pool_fee(fee_bps: u16) -> PayoutPolicy {
     let mut policy = PayoutPolicy::day_one_default();
     policy.pool_fee_policy = Some(PoolFeePolicy {
-        fee_bps: FEE_BPS,
+        fee_bps,
         recipient_id: "pool-fee".to_string(),
         order_key: "zz".to_string(),
         p2mr_program_hex: p2mr(99),
     });
-    let floor = policy.min_output_sats().unwrap();
+    assert_eq!(policy.min_output_sats().unwrap(), 14_720);
+    policy
+}
 
-    // The case of #974 at a floor of 14,720, scaled to the floor in force: A
-    // earns 90,000 of a miner value of 100,000 and carries nothing; B earns
-    // 10,000 and carries 5,000.
-    let scaled = |sats: u64| sats * floor / 14_720;
-    let (a_gross, b_gross, b_carry) = (scaled(90_000), scaled(10_000), scaled(5_000));
-    let miner_value = a_gross + b_gross;
-    let b_balance = b_gross + b_carry;
-    // The coinbase whose value after the pool's fee is the miner value.
-    let coinbase = (miner_value..)
-        .find(|coinbase| coinbase - coinbase * u64::from(FEE_BPS) / 10_000 == miner_value)
+fn carried(id: &str, order: &str, byte: u8, balance_sats: i128) -> CarryForwardBalance {
+    CarryForwardBalance {
+        recipient_id: id.to_string(),
+        order_key: order.to_string(),
+        p2mr_program_hex: p2mr(byte),
+        balance_sats,
+    }
+}
+
+/// The coinbase whose value after a fee of `fee_bps` is `miner_value`.
+fn coinbase_leaving(miner_value: u64, fee_bps: u16) -> u64 {
+    (miner_value..)
+        .find(|coinbase| coinbase - coinbase * u64::from(fee_bps) / 10_000 == miner_value)
+        .unwrap()
+}
+
+/// `(earned this block, paid on chain, carried after)` of a miner account.
+fn settled(manifest: &qbit_prism::PayoutPolicyManifest, recipient: &str) -> (u64, u64, i128) {
+    let account = manifest
+        .accounts
+        .iter()
+        .find(|account| account.recipient_id == recipient)
         .unwrap();
-    // Weights equal to the gross amounts split the miner value exactly.
+    assert_eq!(account.account_type, PayoutPolicyAccountType::Miner);
+    assert_eq!(
+        account.action,
+        if account.onchain_amount_sats > 0 {
+            PayoutPolicyAction::Onchain
+        } else {
+            PayoutPolicyAction::Accrued
+        }
+    );
+    (
+        account.gross_amount_sats,
+        account.onchain_amount_sats,
+        account.carry_forward_balance_sats,
+    )
+}
+
+/// `(earned, swept, output)` of the pool fee.
+fn pool_fee_output(manifest: &qbit_prism::PayoutPolicyManifest) -> (u64, u64, u64) {
+    let pool_fee = manifest.pool_fee.as_ref().unwrap();
+    (
+        pool_fee.earned_pool_fee_sats,
+        pool_fee.swept_dust_liability_sats,
+        pool_fee.amount_sats,
+    )
+}
+
+/// `(recipient, sats)` of every coinbase output the policy asks for.
+fn onchain(manifest: &qbit_prism::PayoutPolicyManifest) -> Vec<(&str, u128)> {
+    manifest
+        .onchain_entitlements
+        .iter()
+        .map(|entitlement| (entitlement.recipient_id.as_str(), entitlement.weight))
+        .collect()
+}
+
+/// One account passed over. B's balance reaches the floor but its prorated
+/// share of the block does not, so selection drops it, and A alone holds less
+/// than the miner value. Until #974 was settled that refused every build
+/// while the inputs stood. Now A is paid its whole balance, the pool fee
+/// output takes what is left, and B keeps its balance, this block's earnings
+/// included, as carry.
+#[test]
+fn t3e_a_balance_at_the_floor_whose_share_falls_below_it_is_passed_over_and_the_pool_fee_takes_the_rest(
+) {
+    let policy = policy_with_pool_fee(SETTLEMENT_FEE_BPS);
+    // A earns 90,000 of a miner value of 100,000 and carries nothing; B earns
+    // 10,000 and carries 5,000. Weights equal to the gross amounts split the
+    // miner value exactly.
+    let coinbase = coinbase_leaving(100_000, SETTLEMENT_FEE_BPS);
+    assert_eq!(coinbase, 101_010);
     let manifest = dummy_manifest(
         coinbase,
         vec![
-            entitlement("A", "01", 1, u128::from(a_gross)),
-            entitlement("B", "02", 2, u128::from(b_gross)),
+            entitlement("A", "01", 1, 90_000),
+            entitlement("B", "02", 2, 10_000),
         ],
     );
-    let b_prior = |balance_sats: u64| {
-        vec![CarryForwardBalance {
-            recipient_id: "B".to_string(),
-            order_key: "02".to_string(),
-            p2mr_program_hex: p2mr(2),
-            balance_sats: i128::from(balance_sats),
-        }]
-    };
 
-    // The premises. B's balance reaches the floor; its share of the miner
-    // value, prorated over both balances and with the one sat a remainder can
-    // add, does not; and paying B the floor and A the rest would keep every
-    // output at or above the floor and every account within its balance.
-    assert!(b_balance >= floor);
-    assert!(miner_value * b_balance / (a_gross + b_balance) + 1 < floor);
-    assert!(miner_value - floor >= floor && miner_value - floor <= a_gross);
+    // The premises. B's balance of 15,000 reaches the floor; its share of the
+    // miner value prorated over both balances, with the one sat a remainder
+    // can add, does not; and A's 90,000 alone is short of the miner value.
+    let floor = policy.min_output_sats().unwrap();
+    assert!(15_000 >= floor);
+    assert!(100_000 * 15_000 / (90_000 + 15_000) + 1 < floor);
 
-    // Control: while B's balance is below the floor the same block builds. A
-    // is paid its balance and the pool fee sweeps what B accrues.
-    let below_floor = apply_payout_policy(&manifest, &b_prior(floor - b_gross - 1), &policy)
+    let built = apply_payout_policy(&manifest, &[carried("B", "02", 2, 5_000)], &policy)
+        .expect("a selection that falls short beside a pool fee is settled");
+    assert_eq!(settled(&built, "A"), (90_000, 90_000, 0));
+    assert_eq!(settled(&built, "B"), (10_000, 0, 15_000));
+    assert_eq!(pool_fee_output(&built), (1_010, 10_000, 11_010));
+    assert_eq!(onchain(&built), vec![("A", 90_000), ("pool-fee", 11_010)]);
+
+    // Continuity: one sat less of carry leaves B below the floor, which was
+    // always swept, and pays the same amounts on chain. Reaching the floor
+    // changes what B carries and nothing else.
+    let below_floor = apply_payout_policy(&manifest, &[carried("B", "02", 2, 4_719)], &policy)
         .expect("a sub-floor balance beside a pool fee is swept");
-    let onchain = |recipient: &str| {
-        below_floor
-            .accounts
-            .iter()
-            .find(|account| account.recipient_id == recipient)
-            .map(|account| (account.gross_amount_sats, account.onchain_amount_sats))
-            .unwrap()
-    };
-    assert_eq!(onchain("A"), (a_gross, a_gross));
-    assert_eq!(onchain("B"), (b_gross, 0));
-    let pool_fee = below_floor.pool_fee.as_ref().unwrap();
-    assert_eq!(
-        (
-            pool_fee.earned_pool_fee_sats,
-            pool_fee.swept_dust_liability_sats
-        ),
-        (coinbase - miner_value, b_gross)
-    );
+    assert_eq!(settled(&below_floor, "A"), (90_000, 90_000, 0));
+    assert_eq!(settled(&below_floor, "B"), (10_000, 0, 14_719));
+    assert_eq!(pool_fee_output(&below_floor), (1_010, 10_000, 11_010));
+    assert_eq!(onchain(&below_floor), onchain(&built));
+}
 
-    // The case: B's carry takes its balance to the floor, and the build is
-    // refused with A's balance as all that selection left standing.
-    let err = apply_payout_policy(&manifest, &b_prior(b_carry), &policy).unwrap_err();
+/// Several accounts passed over in one round, beside one that never reached
+/// the floor: all of them carry, and the pool fee takes what all of them
+/// earned.
+#[test]
+fn t3f_every_account_whose_share_falls_below_the_floor_is_passed_over_together() {
+    let policy = policy_with_pool_fee(SETTLEMENT_FEE_BPS);
+    let manifest = dummy_manifest(
+        coinbase_leaving(100_000, SETTLEMENT_FEE_BPS),
+        vec![
+            entitlement("A", "01", 1, 66_000),
+            entitlement("B", "02", 2, 10_000),
+            entitlement("C", "03", 3, 10_000),
+            entitlement("D", "04", 4, 10_000),
+            entitlement("E", "05", 5, 4_000),
+        ],
+    );
+    let prior = vec![
+        carried("B", "02", 2, 5_000),
+        carried("C", "03", 3, 5_000),
+        carried("D", "04", 4, 5_000),
+    ];
+    // B, C and D hold 15,000 each: with A's 66,000 that covers the miner
+    // value, and each one's share of it is 13,513, below the floor.
+    assert_eq!(100_000 * 15_000 / (66_000 + 3 * 15_000), 13_513);
+
+    let built = apply_payout_policy(&manifest, &prior, &policy).unwrap();
+    assert_eq!(settled(&built, "A"), (66_000, 66_000, 0));
+    for passed_over in ["B", "C", "D"] {
+        assert_eq!(settled(&built, passed_over), (10_000, 0, 15_000));
+    }
+    assert_eq!(settled(&built, "E"), (4_000, 0, 4_000));
+    assert_eq!(pool_fee_output(&built), (1_010, 34_000, 35_010));
+    assert_eq!(onchain(&built), vec![("A", 66_000), ("pool-fee", 35_010)]);
+}
+
+/// The settlement applies only to a shortfall. When the accounts left
+/// standing hold at least the miner value they share it in proportion to
+/// their balances, as before #974: each is paid less than its balance,
+/// nothing is swept, and the account passed over carries.
+#[test]
+fn t3g_standing_balances_that_cover_the_miner_value_share_it_and_nothing_is_swept() {
+    let policy = policy_with_pool_fee(SETTLEMENT_FEE_BPS);
+    let manifest = dummy_manifest(
+        coinbase_leaving(100_000, SETTLEMENT_FEE_BPS),
+        vec![
+            entitlement("A", "01", 1, 50_000),
+            entitlement("B", "02", 2, 40_000),
+            entitlement("C", "03", 3, 10_000),
+        ],
+    );
+    let prior = vec![
+        carried("A", "01", 1, 10_000),
+        carried("B", "02", 2, 10_000),
+        carried("C", "03", 3, 5_000),
+    ];
+    // C's share of 100,000 over the balances 60,000, 50,000 and 15,000 is
+    // 12,000, below the floor. A and B hold 110,000 without it.
+    assert_eq!(100_000 * 15_000 / 125_000, 12_000);
+
+    let built = apply_payout_policy(&manifest, &prior, &policy).unwrap();
+    // 100,000 over 60,000 and 50,000: 54,545 and 45,454, and the sat left
+    // goes to B, whose remainder is the larger.
+    assert_eq!(settled(&built, "A"), (50_000, 54_545, 5_455));
+    assert_eq!(settled(&built, "B"), (40_000, 45_455, 4_545));
+    assert_eq!(settled(&built, "C"), (10_000, 0, 15_000));
+    assert_eq!(pool_fee_output(&built), (1_010, 0, 1_010));
+}
+
+/// No account left standing: both balances reach the floor and together
+/// cover the miner value, but each one's share of it is below the floor.
+/// Nobody is paid, as when no balance reaches the floor at all: the pool fee
+/// output takes the whole miner value and both accounts carry.
+#[test]
+fn t3h_when_every_share_falls_below_the_floor_the_pool_fee_takes_the_whole_miner_value() {
+    let policy = policy_with_pool_fee(SETTLEMENT_FEE_BPS);
+    let coinbase = coinbase_leaving(20_000, SETTLEMENT_FEE_BPS);
+    assert_eq!(coinbase, 20_202);
+    let manifest = dummy_manifest(
+        coinbase,
+        vec![entitlement("A", "01", 1, 1), entitlement("B", "02", 2, 1)],
+    );
+    let prior = vec![carried("A", "01", 1, 5_000), carried("B", "02", 2, 5_000)];
+
+    let built = apply_payout_policy(&manifest, &prior, &policy).unwrap();
+    assert_eq!(settled(&built, "A"), (10_000, 0, 15_000));
+    assert_eq!(settled(&built, "B"), (10_000, 0, 15_000));
+    assert_eq!(pool_fee_output(&built), (202, 20_000, 20_202));
+    assert_eq!(onchain(&built), vec![("pool-fee", 20_202)]);
+}
+
+/// The settlement needs an output to take the rest. With no pool fee policy
+/// there is none, and both shortfalls are refused as they were; a pool fee of
+/// 0 bps is enough, and its output then holds the swept value alone.
+#[test]
+fn t3i_without_a_pool_fee_a_shortfall_is_still_refused_and_a_zero_bps_fee_settles_it() {
+    let one_passed_over = dummy_manifest(
+        100_000,
+        vec![
+            entitlement("A", "01", 1, 90_000),
+            entitlement("B", "02", 2, 10_000),
+        ],
+    );
+    let one_prior = vec![carried("B", "02", 2, 5_000)];
+    let none_standing = dummy_manifest(
+        20_000,
+        vec![entitlement("A", "01", 1, 1), entitlement("B", "02", 2, 1)],
+    );
+    let none_prior = vec![carried("A", "01", 1, 5_000), carried("B", "02", 2, 5_000)];
+
+    let no_fee = PayoutPolicy::day_one_default();
+    assert!(no_fee.pool_fee_policy.is_none());
+    let err = apply_payout_policy(&one_passed_over, &one_prior, &no_fee).unwrap_err();
     assert!(
         matches!(
             err,
             qbit_prism::PrismError::PayoutExceedsCandidateBalance {
-                coinbase_value_sats,
-                selected_candidate_balance_sats,
-            } if coinbase_value_sats == miner_value
-                && selected_candidate_balance_sats == u128::from(a_gross)
+                coinbase_value_sats: 100_000,
+                selected_candidate_balance_sats: 90_000,
+            }
         ),
-        "the refusal #974 pins changed: {err:?}"
+        "{err:?}"
+    );
+    let err = apply_payout_policy(&none_standing, &none_prior, &no_fee).unwrap_err();
+    assert!(
+        matches!(err, qbit_prism::PrismError::NoOnchainRecipients),
+        "{err:?}"
+    );
+
+    let zero_bps = policy_with_pool_fee(0);
+    let built = apply_payout_policy(&one_passed_over, &one_prior, &zero_bps).unwrap();
+    assert_eq!(settled(&built, "A"), (90_000, 90_000, 0));
+    assert_eq!(settled(&built, "B"), (10_000, 0, 15_000));
+    assert_eq!(pool_fee_output(&built), (0, 10_000, 10_000));
+    assert_eq!(onchain(&built), vec![("A", 90_000), ("pool-fee", 10_000)]);
+    let built = apply_payout_policy(&none_standing, &none_prior, &zero_bps).unwrap();
+    assert_eq!(pool_fee_output(&built), (0, 20_000, 20_000));
+    assert_eq!(onchain(&built), vec![("pool-fee", 20_000)]);
+}
+
+/// The settled block through the whole build: an audit bundle of the t3e
+/// window builds, verifies, and its coinbase pays A and the pool fee and
+/// nobody else.
+#[test]
+fn t3j_a_block_settled_by_the_pool_fee_builds_an_audit_bundle_that_verifies() {
+    let shares = vec![
+        share(1, "A", "01", 1, 9, 1000, 1000),
+        share(2, "B", "02", 2, 1, 1000, 1000),
+    ];
+    let bundle = build_audit_bundle(
+        shares,
+        found_block(10, 1001, 101_010),
+        vec![carried("B", "02", 2, 5_000)],
+        policy_with_pool_fee(SETTLEMENT_FEE_BPS),
+        &signing_key(),
+        &ledger_signing_key(),
+    )
+    .expect("the settled window builds");
+    let report = verify_audit_bundle(&bundle, &ledger_public_key_hex()).unwrap();
+    verify_audit_bundle_against_coinbase_tx_hex(
+        &bundle,
+        &report.coinbase_tx_hex,
+        &ledger_public_key_hex(),
+    )
+    .unwrap();
+
+    let policy_manifest = &bundle.payout_policy_manifest;
+    assert_eq!(settled(policy_manifest, "A"), (90_000, 90_000, 0));
+    assert_eq!(settled(policy_manifest, "B"), (10_000, 0, 15_000));
+    assert_eq!(pool_fee_output(policy_manifest), (1_010, 10_000, 11_010));
+    let outputs = bundle
+        .signed_coinbase_manifest
+        .manifest
+        .outputs
+        .iter()
+        .map(|output| (output.recipient_id.as_str(), output.amount_sats))
+        .collect::<Vec<_>>();
+    assert_eq!(outputs, vec![("A", 90_000), ("pool-fee", 11_010)]);
+
+    // The block's ledger rows move B's balance by the 10,000 it earned and
+    // was not paid, on top of the 5,000 earlier blocks' rows hold, and leave
+    // A's where it was.
+    let moved =
+        current_carry_forward_balances(&build_maturity_entries("blk", 101, policy_manifest));
+    assert_eq!(
+        moved
+            .iter()
+            .map(|balance| (balance.recipient_id.as_str(), balance.balance_sats))
+            .collect::<Vec<_>>(),
+        vec![("B", 10_000)]
     );
 }
 
