@@ -5990,3 +5990,70 @@ async fn the_rollback_gauge_reads_1_after_a_restore_cleared_by_hand_once_recover
     })
     .await
 }
+
+/// A start that reaches the peer logs no rollback alert, whatever the
+/// database records of its last verification: `ALERT: rollback evidence` is
+/// for a node that waits for the peer, and one the peer answers does not
+/// wait. Twice, each with rows of the peer's to pull and passes after the
+/// latch is set: a node's first start, which has no verification recorded,
+/// and a restart on the server its own log was verified on. Every pass
+/// leaves the latch set and the rollback gauge at 0, and the alert is never
+/// logged; the line recovery logs when it completes shows the capture saw
+/// each start.
+#[tokio::test]
+async fn a_start_that_reaches_the_peer_logs_no_rollback_alert() -> Result<()> {
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    pair(&raw, async |pair| {
+        append(&pair.a, &["h1", "h2"]).await?;
+        append(&pair.b, &["p1"]).await?;
+        let verified = async || {
+            Ok::<_, anyhow::Error>(
+                pair.a
+                    .node_lineage()
+                    .await?
+                    .and_then(|lineage| lineage.verified)
+                    .is_some(),
+            )
+        };
+        ensure!(
+            !verified().await?,
+            "a node that has never started holds a verification"
+        );
+        let log = SyncLog::default();
+        let _capture = log.capture();
+        for (starts, start) in ["the first start", "a restart"].into_iter().enumerate() {
+            let (mut frontend, metrics) = sync(&pair.a, NodeIndex::A, &pair.b_url);
+            let status = frontend.subscribe();
+            for pass in 1..=3 {
+                let when = format!("{start}, pass {pass}");
+                let report = frontend.pass().await?;
+                ensure!(
+                    report.reached_peer && report.refused.is_none() && report.own_log_caught_up,
+                    "{when}: {report:?}"
+                );
+                let reading = own_log_wait_reading(&metrics.render(), &when)?;
+                ensure!(
+                    reading == (0.0, 1.0) && status.borrow().own_log_caught_up,
+                    "{when}: {reading:?} {:?}",
+                    status.borrow()
+                );
+            }
+            let completed = log.lines_with("own log caught up: every row");
+            ensure!(
+                completed == starts + 1,
+                "{start}: {completed} recoveries completed in the captured log"
+            );
+            let alerts = log.lines_with(ROLLBACK_ALERT);
+            ensure!(
+                alerts == 0,
+                "{start}: {alerts} rollback alerts on a start that reached the peer"
+            );
+            ensure!(verified().await?, "{start} recorded no verification");
+        }
+        ensure!(shares_of(&pair.a.pool, 1).await?.len() == 1);
+        Ok(())
+    })
+    .await
+}
