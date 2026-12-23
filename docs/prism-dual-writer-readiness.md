@@ -42,8 +42,13 @@ delivery). In dual mode `ok` and `ready` are also false unless both hold:
   that does not reach the peer, fails on it or refuses it, it logs
   `ALERT: rollback evidence` once, and
   `qbit_prism_peer_sync_rollback_evidence` reads 1 until the latch is set.
-  A node whose recovery recorded a conflict among its own rows waits for an
-  operator instead: that does not raise the gauge, and leaves it as it was.
+  A node whose recovery ended a pass on a conflict recorded among its own
+  rows waits for an operator instead, and the later passes of that process
+  leave the gauge as it was. The alert and the gauge do not tell the two
+  waits apart in every case: a pass that fails after a conflict was recorded
+  or met again and before recovery has noted it, and a start that cannot
+  read the peer while one stands, raise them too. So check the
+  `qbit_prism_peer_sync_conflicts` table beside them.
 - **The writer is local.** The database this frontend writes to is this
   node's own writable primary: its `qbit_prism_node_identity` row, which the
   peer sync never copies (set by `qbit-prism-server node-identity set`),
