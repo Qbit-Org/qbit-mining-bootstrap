@@ -25,7 +25,16 @@ delivery). In dual mode `ok` and `ready` are also false unless both hold:
   broken link never withdraws a serving node. A node that starts with the
   peer unreachable latches true unless its database shows evidence of a
   rollback: a new system identifier or WAL timeline since the last
-  verification, or no verification recorded.
+  verification, or no verification recorded. Nor does it latch once its
+  own-log recovery has found its own log differing from the peer's copy (own
+  rows missing here, or own shares the peer does not hold) and has not
+  completed since, whatever fails next and whatever its database records.
+  In each of these the node waits for the peer: on the first pass that does
+  not reach the peer, fails on it or refuses it, it logs
+  `ALERT: rollback evidence` once, and
+  `qbit_prism_peer_sync_rollback_evidence` reads 1 until the latch is set.
+  A node whose recovery recorded a conflict among its own rows waits for an
+  operator instead: that does not raise the gauge, and leaves it as it was.
 - **The writer is local.** The database this frontend writes to is this
   node's own writable primary: its `qbit_prism_node_identity` row, which the
   peer sync never copies (set by `qbit-prism-server node-identity set`),
@@ -318,6 +327,7 @@ ordinary rebuild never ejects a frontend, whatever the check interval.
 | `qbit_prism_admission_withdrawals_total` | `reason` | withdrawals since start |
 | `qbit_prism_stratum_listener_accepting` | `listener=default,highdiff` | dual mode: whether a listener accepts; 0 in a stale snapshot |
 | `qbit_prism_peer_sync_own_log_caught_up` | none | the own-log latch, published by the peer sync |
+| `qbit_prism_peer_sync_rollback_evidence` | none | 1 while the latch is unset and the node waits for the peer on rollback evidence, a recovery that found own rows differing and was cut short included (above); 0 once the latch is set |
 | `qbit_prism_peer_sync_peer_reachable` | none | whether the peer sync's latest pass reached and read the peer |
 | `qbit_prism_peer_sync_refused` | `reason` | 1 for the reason the latest pass refused to sync; `peer_identity` also for a peer in recovery |
 | `qbit_prism_peer_sync_lag_seconds` | `stream` | seconds since the stream was last fully caught up; 0 only on a pass that read it so (above) |
@@ -364,7 +374,12 @@ non-owner serving miners" reads `qbit_prism_dual_writer_carry_owner == 0` with
   prepared jobs keeps growing unreset while shares read 0, and returns to 0
   once the barrier is free and both are pulled; a mark is dropped when
   another session on the peer answers, as after the pool replaces a dead
-  connection by itself.
+  connection by itself; a frontend restored on the timeline it was verified
+  on, whose recovery finds own rows missing and then loses the peer, reads
+  `qbit_prism_peer_sync_rollback_evidence` 1 on that pass and through the
+  outage with the latch unset, alerts once, and reads 0 with the latch set
+  when the peer confirms its own log, and the same after the documented
+  restore that clears the verification by hand.
 - Gated, `tests/dual_writer_peer_in_recovery.rs`: a fallback URL that names a
   hot standby of the peer's server is refused on every pass with no row
   pulled and no cursor moved; the peer's primary is accepted, and so is the
