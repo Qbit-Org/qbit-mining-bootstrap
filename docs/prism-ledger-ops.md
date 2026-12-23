@@ -2824,11 +2824,12 @@ then on.
 refuses a single-writer start (`PRISM_DUAL_WRITER=0`) unless
 `PRISM_DUAL_WRITER_DOWNGRADE=1` is set (D-12). A node restarted by mistake as a
 single writer would pay carry from its own balances while the owner pays too.
-Once a restore or a rebuild has brought a carry owner back, whatever the
+Once a carry owner's database was lost, restored or rebuilt, whatever the
 peer sync showed, start neither node as a single writer before step 7's
 `chain_scan` check of [which node gives way](#which-node-gives-way), run on
-the node to be started, passes there: a single writer pays carried balances
-from its own ledger, whatever `PRISM_CARRY_OWNER` says.
+the node to be started with every frontend of the other node stopped for
+good, passes there: a single writer pays carried balances from its own
+ledger, whatever `PRISM_CARRY_OWNER` says.
 
 ## Audit storage and retention
 
@@ -5623,9 +5624,9 @@ With `PRISM_DUAL_WRITER` off nothing reads or writes any of this except the
 defaults, which leave every existing statement's result unchanged, and one
 startup read: a single-writer frontend refuses a database whose carry-owner
 journal holds rows, unless `PRISM_DUAL_WRITER_DOWNGRADE=1` marks the deliberate
-rollback to one writer. Never start one after a restore or a rebuild has
-brought a carry owner back, before step 7's `chain_scan` check passes on the
-node to be started
+rollback to one writer. Once a carry owner's database was lost, restored or
+rebuilt, never start one before step 7's `chain_scan` check passes on the
+node to be started, with every frontend of the other node stopped for good
 ([which node gives way](#which-node-gives-way)).
 
 ### Personalising a database
@@ -5823,9 +5824,10 @@ UPDATE qbit_prism_node_lineage SET peer_tail_lost_at = clock_timestamp();
 Clear it (`SET peer_tail_lost_at = NULL`) once the rebuilt peer syncs.
 `node-identity repersonalise` clears it on the rebuilt node. `share-archive
 plan` reads the database, which stays personalised: after a downgrade to a
-single writer (`PRISM_DUAL_WRITER_DOWNGRADE`; never after a restore or a
-rebuild has brought a carry owner back, before step 7's `chain_scan` check
-passes on the node to be started,
+single writer (`PRISM_DUAL_WRITER_DOWNGRADE`; once a carry owner's database
+was lost, restored or rebuilt, never before step 7's `chain_scan` check
+passes on the node to be started, with every frontend of the other node
+stopped for good,
 [which node gives way](#which-node-gives-way)),
 declare the peer's tail lost too, or the archive waits for a peer that no
 longer syncs. Never declare it
@@ -6254,13 +6256,17 @@ rebuild brings back, whatever the peer sync showed:
    (`not_owner`): the peer may never have pulled the node's `acquire` or
    first `seed`.
 4. Start neither node as a single writer before step 7's `chain_scan` check
-   passes on the node to be started: run it there the same way, with that
-   node's dual-writer settings. A single writer pays carried balances from
+   passes on the node to be started: stop every frontend of the other node
+   for good first
+   ([rolling back](../doc/release-notes-3.1.0-rc.1.md#rolling-back)), then
+   run it on the node to be started the same way, with that node's
+   dual-writer settings. A single writer pays carried balances from
    its own ledger, whatever `PRISM_CARRY_OWNER` says, and adopts nothing.
 5. Optional: `carry-owner release --reason <text> --confirm` ends the alert,
    but then nothing alerts while no node pays carry. After it, and wherever
    the node came back without a claim (step 3), run no `carry-owner
-   transfer` with `--confirm` on either node before step 7's check passes.
+   transfer` with `--confirm` on either node before step 7's check passes
+   on the node that would take ownership.
 6. If a frontend already started as the owner: set `false`, restart every
    frontend, and record every block the node found since; each may have paid
    carried balances a second time, and the reconciliation needs the list.
@@ -6283,10 +6289,10 @@ rebuild brings back, whatever the peer sync showed:
    A block the other node lost in an earlier halt, or a foreign block with
    the pool's tag, keeps it false for good: safe, but no carry is paid. No
    procedure in this guide ends that state. Before a planned restore or
-   rebuild of the owner, run the same command on the node whose database it
-   will come back with, itself or the peer: a block its `chain_scan` names
-   there with `no landing rows`, once more than 60 blocks deep, will
-   normally keep the check false afterwards. When
+   rebuild of the owner, run the same command on the peer: a block its
+   `chain_scan` names there with `no landing rows`, once more than 60 blocks
+   deep, will normally keep the check false afterwards, unless the restore
+   brings its landing back. When
    the check passes, read the report's `this_node_not_owner` check too. If it
    shows `"ok": false`, the journal claims ownership: set `true` and restart
    every frontend. If it shows `"ok": true`, the journal does not claim
@@ -6380,7 +6386,8 @@ ownership by its peer, any block below the `--from-height` it is given: the
 returned owner facing a peer that never claimed, or the peer where it never
 pulled the returned owner's first claim. After a release, or where the node came
 back without a claim, run no `carry-owner transfer` with `--confirm` on
-either node before step 7's check passes. Until then no node pays carried
+either node before step 7's check passes on the node that would take
+ownership. Until then no node pays carried
 balances, and in neither case does anything alert on it.
 
 A frontend that already started there as the owner pays carried balances once
@@ -6594,12 +6601,13 @@ A rollback to 3.0 is supported only from a database that was never
 personalised (`node-identity show` prints no identity). A personalised pair
 that must return to one writer stays on 3.1
 ([rolling back](../doc/release-notes-3.1.0-rc.1.md#rolling-back) in the
-3.1.0-rc.1 notes). Once a restore or a rebuild has brought a carry owner
-back, whatever the peer sync showed, start neither node as a single writer
-before step 7's `chain_scan` check of
+3.1.0-rc.1 notes). Once a carry owner's database was lost, restored or
+rebuilt, whatever the peer sync showed, start neither node as a single
+writer before step 7's `chain_scan` check of
 [which node gives way](#which-node-gives-way), run on the node to be
-started, passes there: a single writer pays carried balances from its own
-ledger, whatever `PRISM_CARRY_OWNER` says.
+started with every frontend of the other node stopped for good, passes
+there: a single writer pays carried balances from its own ledger, whatever
+`PRISM_CARRY_OWNER` says.
 
 #### Two tables carried by a fixed list
 
