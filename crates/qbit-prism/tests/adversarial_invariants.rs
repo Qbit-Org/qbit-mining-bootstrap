@@ -640,25 +640,20 @@ fn t3j_a_block_settled_by_the_pool_fee_builds_an_audit_bundle_that_verifies() {
     );
 }
 
-/// Pins a refusal that issue #934, item 2, tracks: whoever fixes #934
-/// changes this test. The settlement of #974 does not end the stall here.
+/// The fix of #934, item 2, decided by the pool operator on 2026-12-23.
 ///
-/// Under CTV settlement with the default canonical output order, a pool fee
-/// output below the direct-output floor is put in a fanout chunk, and the
-/// fanout fee check refuses a recipient whose amount after its share of the
-/// fanout fee is below the payout floor. So when what is swept leaves the
-/// fee output positive and that small, the block is still not built. That
-/// is the rule for every sweep, a settled shortfall and plain sub-floor dust
-/// alike, and it was before the settlement, when the settled inputs were
-/// refused earlier, by the payout policy, under every configuration.
-/// `pool-fee-first` ordering pins the fee output as a direct output and the
-/// same blocks build, and so does a fee output large enough to keep the
-/// payout floor in its fanout. With nothing swept at 0 bps there is no fee
-/// output at all, and the block builds.
+/// Under CTV settlement with canonical output order, a pool fee output below
+/// the direct-output floor goes into a fanout chunk, and the fanout fee
+/// check refuses a recipient whose amount after its share of the fanout fee
+/// is below the payout floor. That refused every sweep that left the fee
+/// output so small, a settled shortfall (#974) and plain sub-floor dust
+/// alike. The builder now makes the fee output a direct coinbase output when
+/// the check would refuse it, and only then: `ctv_settlement_with_fee_output_direct`
+/// states the rule. The coinbase keeps canonical order, so the fee output
+/// sits where its order key puts it and not at vout 0, and a verifier
+/// accepts the bundle unchanged.
 #[test]
-fn t3k_issue_934_item_2_ctv_settlement_still_refuses_a_swept_fee_output_below_the_floor() {
-    const REFUSAL: &str = "cannot select a settlement mode: fanout fee would push a recipient \
-                           below the payout floor";
+fn t3k_under_ctv_settlement_a_swept_fee_output_the_fanout_fee_would_refuse_is_paid_directly() {
     // A and B share the window `a_weight` to `b_weight`; B carries `b_carry`
     // in. Outputs of 50,000 or more are direct; the rest go to a fanout.
     let build = |coinbase: u64,
@@ -694,6 +689,7 @@ fn t3k_issue_934_item_2_ctv_settlement_still_refuses_a_swept_fee_output_below_th
             &signing_key(),
             &ledger_signing_key(),
         )
+        .unwrap()
     };
     let coinbase_outputs = |bundle: &qbit_prism::AuditBundle| {
         bundle
@@ -704,11 +700,21 @@ fn t3k_issue_934_item_2_ctv_settlement_still_refuses_a_swept_fee_output_below_th
             .map(|output| (output.recipient_id.clone(), output.amount_sats))
             .collect::<Vec<_>>()
     };
+    let direct = |bundle: &qbit_prism::AuditBundle| {
+        bundle
+            .settlement_mode_decision
+            .as_ref()
+            .unwrap()
+            .direct_recipients
+            .iter()
+            .map(|recipient| (recipient.recipient_id.clone(), recipient.amount_sats))
+            .collect::<Vec<_>>()
+    };
 
     // `(coinbase, weights, B's carry, fee bps)`, then what A is paid and the
     // fee output's `(earned, swept, amount)`.
-    let refused = [
-        // The case of #974 at 100 bps: the fee output would be 11,010.
+    let made_direct = [
+        // The case of #974 at 100 bps: a fee output of 11,010.
         (
             (101_010, (9, 1), 5_000, 100),
             90_000,
@@ -716,32 +722,57 @@ fn t3k_issue_934_item_2_ctv_settlement_still_refuses_a_swept_fee_output_below_th
         ),
         // The same at 0 bps: 10,000.
         ((100_000, (9, 1), 5_000, 0), 90_000, (0, 10_000, 10_000)),
-        // Plain sub-floor dust, swept before the settlement too: 1,000.
+        // Plain sub-floor dust, swept before the settlement of #974 too:
+        // 1,000.
         ((100_000, (99, 1), 0, 0), 99_000, (0, 1_000, 1_000)),
     ];
-    for ((coinbase, weights, b_carry, fee_bps), a_paid, fee_output) in refused {
-        let err = build(
-            coinbase,
-            weights,
-            b_carry,
-            fee_bps,
-            CoinbaseOutputPolicy::Canonical,
-        )
-        .unwrap_err();
-        assert_eq!(err.to_string(), REFUSAL, "{coinbase} at {fee_bps} bps");
-
+    for ((coinbase, weights, b_carry, fee_bps), a_paid, fee_output) in made_direct {
         let bundle = build(
             coinbase,
             weights,
             b_carry,
             fee_bps,
-            CoinbaseOutputPolicy::PoolFeeFirst,
+            CoinbaseOutputPolicy::Canonical,
+        );
+        let report = verify_audit_bundle(&bundle, &ledger_public_key_hex()).unwrap();
+        verify_audit_bundle_against_coinbase_tx_hex(
+            &bundle,
+            &report.coinbase_tx_hex,
+            &ledger_public_key_hex(),
         )
         .unwrap();
-        verify_audit_bundle(&bundle, &ledger_public_key_hex()).unwrap();
         assert_eq!(pool_fee_output(&bundle.payout_policy_manifest), fee_output);
+        // Both outputs are direct, and no fanout is left.
+        assert_eq!(
+            direct(&bundle),
+            vec![
+                ("A".to_string(), a_paid),
+                ("pool-fee".to_string(), fee_output.2)
+            ]
+        );
+        assert!(bundle.ctv_fanout_manifest_set.is_none());
+        // Canonical order: A's order key is before the pool fee's.
         assert_eq!(
             coinbase_outputs(&bundle),
+            vec![
+                ("A".to_string(), a_paid),
+                ("pool-fee".to_string(), fee_output.2)
+            ]
+        );
+
+        // `pool-fee-first` order builds the same partition, as it did
+        // before, with the fee output first.
+        let pinned_first = build(
+            coinbase,
+            weights,
+            b_carry,
+            fee_bps,
+            CoinbaseOutputPolicy::PoolFeeFirst,
+        );
+        verify_audit_bundle(&pinned_first, &ledger_public_key_hex()).unwrap();
+        assert_eq!(direct(&pinned_first), direct(&bundle));
+        assert_eq!(
+            coinbase_outputs(&pinned_first),
             vec![
                 ("pool-fee".to_string(), fee_output.2),
                 ("A".to_string(), a_paid)
@@ -749,32 +780,82 @@ fn t3k_issue_934_item_2_ctv_settlement_still_refuses_a_swept_fee_output_below_th
         );
     }
 
-    // A fee output that keeps the payout floor in its fanout builds under
-    // canonical order: the case of #974 at 2,000 bps, 25,000 earned and
-    // 10,000 swept.
+    // A fee output that keeps the payout floor in its fanout is left there:
+    // the case of #974 at 2,000 bps, 25,000 earned and 10,000 swept.
     let bundle = build(
         125_000,
         (9, 1),
         5_000,
         2_000,
         CoinbaseOutputPolicy::Canonical,
-    )
-    .unwrap();
+    );
     verify_audit_bundle(&bundle, &ledger_public_key_hex()).unwrap();
     let policy_manifest = &bundle.payout_policy_manifest;
     assert_eq!(pool_fee_output(policy_manifest), (25_000, 10_000, 35_000));
-    assert_eq!(
-        onchain(policy_manifest),
-        vec![("A", 90_000), ("pool-fee", 35_000)]
-    );
     assert_eq!(settled(policy_manifest, "B"), (10_000, 0, 15_000));
+    assert_eq!(direct(&bundle), vec![("A".to_string(), 90_000)]);
+    assert_eq!(
+        coinbase_outputs(&bundle),
+        vec![
+            ("A".to_string(), 90_000),
+            ("ctv-fanout-0".to_string(), 35_000)
+        ]
+    );
 
-    // Nothing swept at 0 bps: no fee output exists, and the block builds.
-    let bundle = build(100_000, (8, 2), 0, 0, CoinbaseOutputPolicy::Canonical).unwrap();
+    // Nothing swept at 0 bps: no fee output exists, and none is made.
+    let bundle = build(100_000, (8, 2), 0, 0, CoinbaseOutputPolicy::Canonical);
     verify_audit_bundle(&bundle, &ledger_public_key_hex()).unwrap();
     let policy_manifest = &bundle.payout_policy_manifest;
     assert_eq!(pool_fee_output(policy_manifest), (0, 0, 0));
     assert_eq!(onchain(policy_manifest), vec![("A", 80_000), ("B", 20_000)]);
+    assert_eq!(direct(&bundle), vec![("A".to_string(), 80_000)]);
+}
+
+/// What the fix of #934 leaves refused, pinned as it stands (#784): a
+/// miner's output that its fanout's fee takes below the payout floor. The
+/// fallback is for the pool fee output alone. C's 14,730 is alone in a
+/// fanout whose fee of 161 leaves it 14,569, and the block is not built,
+/// with or without a pool fee output beside it.
+#[test]
+fn t3l_under_ctv_settlement_a_miner_the_fanout_fee_takes_below_the_floor_is_still_refused() {
+    const REFUSAL: &str = "cannot select a settlement mode: fanout fee would push a recipient \
+                           below the payout floor";
+    let build = |coinbase: u64, fee_bps: u16, output_policy: CoinbaseOutputPolicy| {
+        let mut policy = policy_with_pool_fee(fee_bps);
+        policy.coinbase_output_policy = output_policy;
+        build_audit_bundle_with_ctv_settlement_options(
+            vec![
+                share(1, "A", "01", 1, 85_270, 1000, 1000),
+                share(2, "C", "02", 2, 14_730, 1000, 1000),
+            ],
+            found_block(100_000, 1001, coinbase),
+            Vec::new(),
+            policy,
+            50_000,
+            SettlementModeConfig {
+                max_coinbase_settlement_outputs: 16,
+                max_direct_coinbase_outputs: 2,
+                max_fanout_recipients_per_transaction: 10,
+                reserved_coinbase_outputs: 0,
+            },
+            Some(FanoutFeeRatePolicy::new(1_000, 12_000)),
+            None,
+            Vec::new(),
+            &signing_key(),
+            &ledger_signing_key(),
+        )
+    };
+    // No fee output (0 bps, nothing swept); a fee output of 25,000 that
+    // keeps the floor in the same fanout; and the same under
+    // `pool-fee-first`.
+    for (coinbase, fee_bps, output_policy) in [
+        (100_000, 0, CoinbaseOutputPolicy::Canonical),
+        (125_000, 2_000, CoinbaseOutputPolicy::Canonical),
+        (125_000, 2_000, CoinbaseOutputPolicy::PoolFeeFirst),
+    ] {
+        let err = build(coinbase, fee_bps, output_policy).unwrap_err();
+        assert_eq!(err.to_string(), REFUSAL, "{coinbase} at {fee_bps} bps");
+    }
 }
 
 // ===========================================================================

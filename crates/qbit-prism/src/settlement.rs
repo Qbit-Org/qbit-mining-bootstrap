@@ -200,6 +200,47 @@ pub fn select_settlement_mode_with_pinned_direct(
     config: &SettlementModeConfig,
     pinned_direct: Option<&SettlementRecipient>,
 ) -> Result<SettlementModeDecision, PrismError> {
+    select_settlement_mode_pinning(
+        recipients,
+        direct_floor_sats,
+        config,
+        pinned_direct.map(|pinned| (pinned, PinnedDirectCause::CoinbaseOutputPolicy)),
+    )
+}
+
+/// [`select_settlement_mode_with_pinned_direct`] for a pool fee output that
+/// the coinbase output policy does not pin: the builder's fallback when a
+/// fanout would leave that output below the payout floor (#934). The
+/// partition is the one a pin by the output policy gives; only the decision's
+/// reason differs, so that it says why the slot is taken.
+pub(crate) fn select_settlement_mode_with_fee_output_direct(
+    recipients: &[SettlementRecipient],
+    direct_floor_sats: u64,
+    config: &SettlementModeConfig,
+    fee_output: &SettlementRecipient,
+) -> Result<SettlementModeDecision, PrismError> {
+    select_settlement_mode_pinning(
+        recipients,
+        direct_floor_sats,
+        config,
+        Some((fee_output, PinnedDirectCause::FanoutFeeFallback)),
+    )
+}
+
+/// Why a recipient holds a pinned direct slot. It words the decision's
+/// reason and changes nothing else.
+#[derive(Clone, Copy)]
+enum PinnedDirectCause {
+    CoinbaseOutputPolicy,
+    FanoutFeeFallback,
+}
+
+fn select_settlement_mode_pinning(
+    recipients: &[SettlementRecipient],
+    direct_floor_sats: u64,
+    config: &SettlementModeConfig,
+    pinned_direct: Option<(&SettlementRecipient, PinnedDirectCause)>,
+) -> Result<SettlementModeDecision, PrismError> {
     validate_config(config)?;
     if recipients.is_empty() {
         return Err(settlement_error("no recipients to settle"));
@@ -211,7 +252,7 @@ pub fn select_settlement_mode_with_pinned_direct(
     validate_recipients(&canonical)?;
 
     let pinned_key = pinned_direct
-        .map(|pinned| resolve_pinned_direct_key(&canonical, pinned, config))
+        .map(|(pinned, _)| resolve_pinned_direct_key(&canonical, pinned, config))
         .transpose()?;
     let pinned_direct_count = usize::from(pinned_key.is_some());
 
@@ -304,7 +345,7 @@ pub fn select_settlement_mode_with_pinned_direct(
             direct_floor_sats,
             coinbase_settlement_output_count,
             config,
-            pinned_direct_count,
+            pinned_direct.map(|(_, cause)| cause),
         ),
         direct_recipients,
         fanout_chunks,
@@ -754,7 +795,7 @@ fn decision_reason(
     direct_floor_sats: u64,
     coinbase_settlement_outputs: usize,
     config: &SettlementModeConfig,
-    pinned_direct_count: usize,
+    pinned_direct: Option<PinnedDirectCause>,
 ) -> String {
     let reason = if fanout_count == 0 {
         format!(
@@ -772,12 +813,15 @@ fn decision_reason(
             config.max_coinbase_settlement_outputs
         )
     };
-    if pinned_direct_count == 0 {
-        return reason;
+    match pinned_direct {
+        None => reason,
+        Some(PinnedDirectCause::CoinbaseOutputPolicy) => format!(
+            "{reason}; 1 direct settlement slot(s) pinned by the coinbase output policy"
+        ),
+        Some(PinnedDirectCause::FanoutFeeFallback) => format!(
+            "{reason}; 1 direct settlement slot(s) taken by the pool fee output, which the fanout fee would leave below the payout floor"
+        ),
     }
-    format!(
-        "{reason}; {pinned_direct_count} direct settlement slot(s) pinned by the coinbase output policy"
-    )
 }
 
 fn settlement_error(reason: impl Into<String>) -> PrismError {

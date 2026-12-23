@@ -16,7 +16,7 @@ const FEE_PROGRAM: u8 = 250;
 /// `apply_payout_policy` as it stood before the settlement (at 6bf5c712),
 /// verbatim but for its name. The helpers it calls are the ones the policy
 /// still calls; the settlement changed none of them.
-fn apply_payout_policy_before_the_settlement(
+pub(super) fn apply_payout_policy_before_the_settlement(
     reward_manifest: &PrismRewardManifest,
     prior_balances: &[CarryForwardBalance],
     policy: &PayoutPolicy,

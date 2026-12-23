@@ -2369,14 +2369,27 @@ pub fn build_audit_bundle_body_with_ctv_settlement_options_parallel(
                 &settlement_config,
                 pinned_settlement_recipient.as_ref(),
             )?;
-            let fee_recipients = if let Some(fee_policy) = ctv_fanout_fee_policy.as_ref() {
-                apply_ctv_fanout_fee_accounting(
+            let (settlement_decision, fee_recipients) = match ctv_fanout_fee_policy.as_ref() {
+                None => (settlement_decision, BTreeMap::new()),
+                Some(fee_policy) => match apply_ctv_fanout_fee_accounting(
                     &mut payout_manifest,
                     &settlement_decision,
                     fee_policy,
-                )?
-            } else {
-                BTreeMap::new()
+                ) {
+                    Ok(fee_recipients) => (settlement_decision, fee_recipients),
+                    // Refused. The one remedy is the fallback for the pool
+                    // fee output; where it does not apply or does not build,
+                    // the refusal stands as it was.
+                    Err(refusal) => ctv_settlement_with_fee_output_direct(
+                        &mut payout_manifest,
+                        &settlement_recipients,
+                        &settlement_decision,
+                        direct_floor_sats,
+                        &settlement_config,
+                        fee_policy,
+                    )
+                    .ok_or(refusal)?,
+                },
             };
             Ok::<_, PrismError>((payout_manifest, settlement_decision, fee_recipients))
         })?;
@@ -2513,6 +2526,104 @@ pub fn build_audit_bundle_body_with_ctv_settlement_options_parallel(
         ctv_fanout_manifest_set,
         signed_coinbase_manifest,
     })
+}
+
+/// The builder's fallback for a pool fee output the fanout fee check refuses
+/// (#934, decided by the pool operator on 2026-12-23). It runs only after
+/// that check has refused the settlement the builder chose, so a block that
+/// builds without it is built exactly as before.
+///
+/// The fallback applies when all of this holds of the refused settlement:
+/// the coinbase output order is canonical, so the output policy pins nothing;
+/// the pool fee output is positive and in a fanout chunk; and it is one of
+/// the recipients the check refuses, which is to say its amount after its
+/// share of that chunk's fanout fee is below the payout floor, or the fee is
+/// at least the whole chunk. A refusal that is a miner's alone is left as it
+/// is.
+///
+/// The pool fee output is then a direct coinbase output, in the partition
+/// `pool-fee-first` order gives the same recipients: it takes one direct
+/// slot and is in no fanout chunk, whatever its amount, and the limits on
+/// direct outputs and on coinbase outputs hold. So a miner that would have
+/// had the last direct slot is paid through a fanout and bears its share of
+/// that fanout's fee, and the chunks after the fee output's place are cut
+/// anew. The whole check is run again on that partition, and the fallback is
+/// used only if it passes: no recipient is paid below the payout floor. When
+/// the limits cannot hold a direct fee output, or the check refuses the new
+/// partition for any recipient, `None` is returned and the first refusal
+/// stands.
+///
+/// Only the partition changes. The coinbase keeps canonical order with no
+/// pinned first output, so the fee output sits where its order key puts it
+/// among the direct and covenant outputs, not at vout 0. A verifier rebuilds
+/// the coinbase from the bundle's own partition in that order, and one from
+/// before this fallback accepts the bundle; it takes the partition from the
+/// bundle and does not derive it. A check that derives it (#991) must know
+/// this rule.
+fn ctv_settlement_with_fee_output_direct(
+    policy_manifest: &mut PayoutPolicyManifest,
+    settlement_recipients: &[SettlementRecipient],
+    refused: &SettlementModeDecision,
+    direct_floor_sats: u64,
+    settlement_config: &SettlementModeConfig,
+    fee_policy: &FanoutFeeRatePolicy,
+) -> Option<(SettlementModeDecision, BTreeMap<String, FanoutFeeRecipient>)> {
+    if policy_manifest.coinbase_output_policy != CoinbaseOutputPolicy::Canonical {
+        return None;
+    }
+    let pool_fee = policy_manifest.pool_fee.as_ref()?;
+    let is_fee_output = |recipient_id: &str, order_key: &str, p2mr_program_hex: &str| {
+        recipient_id == pool_fee.recipient_id
+            && order_key == pool_fee.order_key
+            && p2mr_program_hex.eq_ignore_ascii_case(&pool_fee.p2mr_program_hex)
+    };
+    // A zero fee output is no recipient, so it is in no chunk.
+    let chunk = refused.fanout_chunks.iter().find(|chunk| {
+        chunk.recipients.iter().any(|recipient| {
+            is_fee_output(
+                &recipient.recipient_id,
+                &recipient.order_key,
+                &recipient.p2mr_program_hex,
+            )
+        })
+    })?;
+    let fanout_fee_sats = estimate_ctv_fanout_fee_sats(chunk.recipients.len(), fee_policy).ok()?;
+    let fee_output_is_refused = apply_proportional_fanout_fee(
+        &chunk.recipients,
+        fanout_fee_sats,
+        policy_manifest.min_output_sats,
+    )
+    .ok()?
+    .carry_forward_recipients
+    .iter()
+    .any(|recipient| {
+        is_fee_output(
+            &recipient.recipient_id,
+            &recipient.order_key,
+            &recipient.p2mr_program_hex,
+        )
+    });
+    if !fee_output_is_refused {
+        return None;
+    }
+
+    let fee_output = settlement_recipients.iter().find(|recipient| {
+        is_fee_output(
+            &recipient.recipient_id,
+            &recipient.order_key,
+            &recipient.p2mr_program_hex,
+        )
+    })?;
+    let decision = select_settlement_mode_with_fee_output_direct(
+        settlement_recipients,
+        direct_floor_sats,
+        settlement_config,
+        fee_output,
+    )
+    .ok()?;
+    let fee_recipients =
+        apply_ctv_fanout_fee_accounting(policy_manifest, &decision, fee_policy).ok()?;
+    Some((decision, fee_recipients))
 }
 
 fn apply_ctv_fanout_fee_accounting(
@@ -3775,6 +3886,9 @@ fn account_key(recipient_id: &str, order_key: &str, p2mr_program_hex: &str) -> S
 fn payout_program_key(p2mr_program_hex: &str) -> String {
     p2mr_program_hex.to_ascii_lowercase()
 }
+
+#[cfg(test)]
+mod ctv_fee_output_direct_tests;
 
 #[cfg(test)]
 mod payout_settlement_tests;
@@ -6459,8 +6573,13 @@ mod tests {
         assert_eq!(report.onchain_output_count, 3);
     }
 
+    /// Until #934 was fixed this block was refused: under canonical order
+    /// the pool fee's 20,000 was alone in a fanout whose fee, at this rate,
+    /// is 134,000. The builder now makes the fee output direct. It takes one
+    /// of the two direct slots, so miner-b is paid through a fanout and
+    /// bears that fanout's fee.
     #[test]
-    fn ctv_fanout_fee_rejects_pool_only_chunk_when_fee_would_make_it_dust() {
+    fn ctv_fanout_fee_that_would_make_a_pool_only_chunk_dust_makes_the_fee_output_direct() {
         let found_block = FoundBlock {
             block_height: 101,
             coinbase_value_sats: 1_000_000,
@@ -6482,7 +6601,7 @@ mod tests {
             p2mr_program_hex: "ff".repeat(32),
         });
 
-        let err = build_audit_bundle_with_ctv_settlement_options(
+        let bundle = build_audit_bundle_with_ctv_settlement_options(
             vec![
                 share(1, "miner-a", "01", 1, 3, 1000),
                 share(2, "miner-b", "02", 2, 2, 1000),
@@ -6498,13 +6617,49 @@ mod tests {
             &manifest_signing_key(),
             &ledger_signing_key(),
         )
-        .unwrap_err();
+        .unwrap();
+        verify_audit_bundle(&bundle, &ledger_public_key_hex()).unwrap();
 
-        assert!(matches!(
-            err,
-            PrismError::SettlementModeSelection { reason }
-                if reason.contains("fanout fee would push a recipient below")
-        ));
+        let decision = bundle.settlement_mode_decision.as_ref().unwrap();
+        assert_eq!(
+            decision
+                .direct_recipients
+                .iter()
+                .map(|recipient| (recipient.recipient_id.as_str(), recipient.amount_sats))
+                .collect::<Vec<_>>(),
+            vec![("miner-a", 588_000), ("pool-fee", 20_000)]
+        );
+        let fanout_set = bundle.ctv_fanout_manifest_set.as_ref().unwrap();
+        assert_eq!(
+            fanout_set
+                .manifests
+                .iter()
+                .flat_map(|manifest| &manifest.precommitment.outputs)
+                .map(|output| (
+                    output.recipient_id.as_str(),
+                    output.gross_amount_sats,
+                    output.fee_sats,
+                    output.amount_sats
+                ))
+                .collect::<Vec<_>>(),
+            vec![("miner-b", 392_000, 134_000, 258_000)]
+        );
+        // Canonical order, with no pinned first output: the fee output is
+        // last, where its order key puts it.
+        assert_eq!(
+            bundle
+                .signed_coinbase_manifest
+                .manifest
+                .outputs
+                .iter()
+                .map(|output| (output.recipient_id.as_str(), output.amount_sats))
+                .collect::<Vec<_>>(),
+            vec![
+                ("miner-a", 588_000),
+                ("ctv-fanout-0", 392_000),
+                ("pool-fee", 20_000)
+            ]
+        );
     }
 
     #[test]
