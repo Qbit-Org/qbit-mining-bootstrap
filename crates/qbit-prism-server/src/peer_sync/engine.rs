@@ -13,9 +13,10 @@
 //!    `IDENTITY_RECHECK`) and hold a valid (origin_node, share_seq) index
 //!    (031, D-14), and while the own log is caught up its rollback evidence
 //!    must not have changed (D-8, D-17);
-//! 2. the peer, on the first path that answers, must be personalised as the
-//!    other node, hold a valid 031 index, run this cluster's fingerprint
-//!    (D-6), and carry the same columns of every copied table;
+//! 2. the peer, on the first path that answers, must be a writable primary
+//!    (not in recovery), personalised as the other node, hold a valid 031
+//!    index, run this cluster's fingerprint (D-6), and carry the same columns
+//!    of every copied table;
 //! 3. until the own log is caught up, this node's own shares are compared
 //!    with the peer's copy of them, from this database's own cursor over
 //!    the peer's shares or from where the two stop agreeing, whichever is
@@ -123,7 +124,8 @@ const ROLES: &str = "roles";
 pub enum Refusal {
     /// This database is not personalised as this node, or has drifted.
     LocalIdentity(String),
-    /// The peer's database is not personalised as the other node.
+    /// The peer's database is not the other node's writable primary: it is
+    /// in recovery (a standby), or not personalised as the other node.
     PeerIdentity(String),
     /// The peer runs another cluster fingerprint (D-6).
     Fingerprint,
@@ -229,6 +231,9 @@ pub struct PassReport {
 struct Latch {
     caught_up: bool,
     evidence: Option<LineageEvidence>,
+    /// A pass without the peer found this node waiting for it
+    /// ([`PeerSync::latch_without_peer`]) and alerted it: the rollback gauge
+    /// reads 1 from then until the latch is set.
     rollback_alerted: bool,
 }
 
@@ -240,8 +245,18 @@ struct Path {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct StreamState {
+    /// What the last pass that read this stream on the peer left to pull:
+    /// the last reading, not the peer's rows now, while no pass reads it.
     lag_rows: u64,
     caught_up_at: Option<Instant>,
+    /// The pass now running read all the peer held of this stream
+    /// ([`PeerSync::stream_done`] with `whole`). False from the start of
+    /// every pass, so a pass that never reaches the peer, fails, or refuses
+    /// it leaves every stream's state marked as what an earlier pass saw.
+    /// So does a pass that meets the sync barrier held, for landed blocks
+    /// and prepared jobs: with no mark it reads neither, and with an
+    /// earlier pass's mark it reads them only up to that.
+    read_this_pass: bool,
     last_success: Option<chrono::DateTime<chrono::Utc>>,
     /// Consecutive passes whose apply of this stream's rows failed.
     failures: u32,
@@ -287,7 +302,13 @@ pub struct PeerSync {
     /// the transaction may be open on the peer connection, which is then
     /// closed, never handed back for another pass to read through.
     peer_read_open: bool,
+    /// The peer's `sync_seq` position at its sync barrier, as
+    /// `mark_session` last read it: the `sync_seq` streams are read up to
+    /// it. One server's answer, so it is dropped with the path and whenever
+    /// another session answers a pass.
     safe_sync_mark: Option<i64>,
+    /// The peer session ([`PeerFacts::session`]) the mark belongs to.
+    mark_session: Option<(i32, chrono::DateTime<chrono::Utc>)>,
     streams: BTreeMap<&'static str, StreamState>,
     started: Instant,
 }
@@ -329,6 +350,7 @@ impl PeerSync {
             own_log_in_doubt: false,
             peer_read_open: false,
             safe_sync_mark: None,
+            mark_session: None,
             streams: BTreeMap::new(),
             started: Instant::now(),
         };
@@ -439,8 +461,7 @@ impl PeerSync {
         }
         let path = &mut self.paths[self.active];
         if path.pool.is_none() {
-            // A new connection may reach a peer that was restored or failed
-            // over meanwhile: a mark read from the old one proves nothing.
+            // A new pool is a new session on the peer (see `pull_peer`).
             self.safe_sync_mark = None;
             let options = PgConnectOptions::from_str(&path.url)
                 .map_err(|_| anyhow::anyhow!("invalid peer database URL"))?
@@ -485,6 +506,11 @@ impl PeerSync {
     /// One pass. Public so that tests can drive the sync step by step.
     pub async fn pass(&mut self) -> Result<PassReport> {
         let mut report = PassReport::default();
+        // No stream has been read on the peer yet this pass: until one is,
+        // its lag is the last reading, and is published as that.
+        for state in self.streams.values_mut() {
+            state.read_this_pass = false;
+        }
         // First, before anything may refuse: a database restored or promoted
         // under the running frontend stops it (D-8). Its restart serves
         // nothing until own-log recovery completes, which no task started
@@ -567,7 +593,11 @@ impl PeerSync {
     ) -> Result<()> {
         let facts = bounded(peer::facts(connection)).await?;
         if let Some(refusal) = self.check_peer(connection, &facts, local_columns).await? {
-            tracing::error!(%refusal, "ALERT: the peer sync refuses this peer");
+            tracing::error!(
+                %refusal,
+                path = self.path_name(),
+                "ALERT: the peer sync refuses this peer"
+            );
             self.latch_without_peer().await?;
             report.own_log_caught_up = self.latch.caught_up;
             report.refused = Some(refusal);
@@ -634,15 +664,31 @@ impl PeerSync {
         Ok(refusal)
     }
 
-    /// The peer must be the other node, hold a valid 031 index, run this
-    /// cluster's fingerprint (D-6) and carry the same columns of every copied
-    /// table.
+    /// The peer must be a writable primary, the other node's, hold a valid
+    /// 031 index, run this cluster's fingerprint (D-6) and carry the same
+    /// columns of every copied table.
     async fn check_peer(
         &mut self,
         connection: &mut sqlx::PgConnection,
         facts: &PeerFacts,
         ours: &CarriedColumns,
     ) -> Result<Option<Refusal>> {
+        // First, whatever else it says of itself: a database in recovery is
+        // a standby, and nothing a pull reads there is safe to move a cursor
+        // by. The peer's writers hold the sync barrier's advisory lock on
+        // their primary, never on a standby, so the barrier is always free
+        // there, and a sequence's replayed `last_value` can run ahead of
+        // what the primary has handed out: a mark read there can pass rows
+        // that commit later. Either URL can name one (the fallback is "a
+        // second path to the same database" only by convention), so this is
+        // read on the path that answered, every pass.
+        if facts.in_recovery {
+            return Ok(Some(Refusal::PeerIdentity(
+                "it is in recovery (a standby): PRISM_PEER_DATABASE_URL and \
+                 PRISM_PEER_DATABASE_URL_FALLBACK must each name the peer's writable primary"
+                    .into(),
+            )));
+        }
         let peer = self.node.peer();
         match facts.node {
             Some(node) if node == peer => {}
@@ -678,9 +724,32 @@ impl PeerSync {
     }
 
     /// Without the peer, the latch is set unless this database shows
-    /// evidence of a rollback since its own log was last verified (D-17).
+    /// evidence of a rollback since its own log was last verified (D-17),
+    /// or own-log recovery has seen the own log differ from the peer's copy
+    /// of it and has not completed since (`own_log_in_doubt`). In both of
+    /// those the node waits for the peer and says so: the alert is logged
+    /// once and `rollback_alerted` raised, which the rollback gauge reads
+    /// until the latch is set.
     async fn latch_without_peer(&mut self) -> Result<()> {
-        if self.latch.caught_up || self.own_log_diverged || self.own_log_in_doubt {
+        if self.latch.caught_up || self.own_log_diverged {
+            return Ok(());
+        }
+        if self.own_log_in_doubt {
+            // What recovery saw is the evidence, whatever the database
+            // records: the verification may be forgotten already, have been
+            // cleared by hand before the start, or still stand because the
+            // statement that forgets it failed. So nothing is read here, the
+            // latch is never set, and the wait is alerted like any other
+            // (#972), from memory: no statement that can fail stands between
+            // a recovery cut short and its alert.
+            if !self.latch.rollback_alerted {
+                tracing::error!(
+                    "ALERT: rollback evidence: own-log recovery found this database's own log \
+                     differing from the peer's copy of it and has not completed since; this node \
+                     does not serve until the peer confirms its own log"
+                );
+                self.latch.rollback_alerted = true;
+            }
             return Ok(());
         }
         let now = self.ledger.lineage_evidence().await?;
@@ -1454,7 +1523,7 @@ impl PeerSync {
                     LAG_COUNT_CAP,
                 ))
                 .await?;
-                self.stream_done(SHARES, u64::try_from(lag).unwrap_or_default());
+                self.stream_done(SHARES, u64::try_from(lag).unwrap_or_default(), true);
             }
             Err(error) => self.stream_failed(SHARES, batch.row_count as u64, &error, report),
         }
@@ -1463,18 +1532,53 @@ impl PeerSync {
         match self.ledger.apply_node_roles(&roles, peer).await {
             Ok(applied) => {
                 report.applied.merge(applied);
-                self.stream_done(ROLES, 0);
+                self.stream_done(ROLES, 0, true);
             }
             Err(error) => self.stream_failed(ROLES, 1, &error, report),
         }
+        // A mark is the answer of one session on one server. The session
+        // that answers this pass is another whenever the pool handed out
+        // another connection: one it opened on its own, with no error for
+        // the pass to see, when the last idled out or died, or the second
+        // of the two it may hold. Either may have reached a peer restored or
+        // failed over behind the same URL, whose sync_seq can stand below
+        // the old mark, and a read up to that mark would pass rows that
+        // server commits later. So the mark goes with its session.
+        if self.mark_session != Some(facts.session) {
+            self.mark_session = Some(facts.session);
+            self.safe_sync_mark = None;
+        }
         // The sync_seq streams stop at the mark read at the sync barrier;
         // while a writer holds it, the last mark stands.
-        if let Some(position) = bounded(peer::sync_barrier(connection)).await? {
+        let barrier = bounded(peer::sync_barrier(connection)).await?;
+        if let Some(position) = barrier {
             self.safe_sync_mark = self.safe_sync_mark.max(position);
         }
+        // Whether this pass took the barrier, so that the mark is this
+        // pass's: only then is everything the peer has committed of the two
+        // streams at or below it, and a read that finds nothing left a
+        // reading of the whole stream. Under an earlier pass's mark the
+        // peer may have committed rows above it since, which no read up to
+        // it sees: what lies below is pulled all the same, and the stream
+        // is not reported caught up.
+        let taken = barrier.is_some();
         let Some(safe) = self.safe_sync_mark else {
-            self.stream_done(BLOCKS, 0);
-            self.stream_done(PREPARED, 0);
+            // No mark, so neither stream can be read. Why there is none
+            // decides what that says of them.
+            if taken {
+                // The barrier was free and the peer has never drawn a
+                // sync_seq: it holds no landed block and no prepared job to
+                // pull, which is a reading.
+                self.stream_done(BLOCKS, 0, true);
+                self.stream_done(PREPARED, 0, true);
+            }
+            // Otherwise a peer writer held the barrier and the session
+            // has no mark: the first pass, or the first a new session or
+            // path answers, when the peer may hold any number of rows this
+            // node lacks. Nothing was read, so nothing is reported: both streams
+            // stay as the last pass that read them left them, not read this
+            // pass, and their lag goes on growing from when they were last
+            // caught up.
             return Ok(());
         };
         // Landed blocks, each whole and in order: one that fails to apply
@@ -1517,15 +1621,15 @@ impl PeerSync {
             // Never at once while the share mark stands still, as when the
             // share stream fails: the interval paces the retry.
             report.more |= shares_moved;
-            self.stream_done(BLOCKS, (blocks.len() - covered) as u64);
+            self.stream_done(BLOCKS, (blocks.len() - covered) as u64, taken);
         } else if (blocks.len() as i64) < BLOCKS_PER_PASS {
             self.ledger
                 .settle_peer_sync_cursor(BLOCKS, peer, safe)
                 .await?;
-            self.stream_done(BLOCKS, 0);
+            self.stream_done(BLOCKS, 0, taken);
         } else {
             report.more = true;
-            self.stream_done(BLOCKS, BLOCKS_PER_PASS as u64);
+            self.stream_done(BLOCKS, BLOCKS_PER_PASS as u64, taken);
         }
         // Prepared jobs with their blobs.
         let cursor = self
@@ -1551,10 +1655,10 @@ impl PeerSync {
                     self.ledger
                         .settle_peer_sync_cursor(PREPARED, peer, safe)
                         .await?;
-                    self.stream_done(PREPARED, 0);
+                    self.stream_done(PREPARED, 0, taken);
                 } else {
                     report.more = true;
-                    self.stream_done(PREPARED, batch.count as u64);
+                    self.stream_done(PREPARED, batch.count as u64, taken);
                 }
             }
             Err(stopped) => {
@@ -1588,7 +1692,13 @@ impl PeerSync {
         Ok(start)
     }
 
-    fn stream_done(&mut self, stream: &'static str, lag_rows: u64) {
+    /// A stream's pull completed, with `lag_rows` left for the next pass.
+    /// `whole`: the read covered all the peer held of the stream when the
+    /// pass read it. Shares and the journal are always read so; landed
+    /// blocks and prepared jobs only up to a mark this pass took at the sync
+    /// barrier. A read that was not whole pulls what it can and proves
+    /// nothing about the rest, so it never marks the stream caught up.
+    fn stream_done(&mut self, stream: &'static str, lag_rows: u64, whole: bool) {
         let state = self.streams.entry(stream).or_default();
         if state.failures >= STREAM_FAILURE_ALERT {
             tracing::info!(
@@ -1598,10 +1708,11 @@ impl PeerSync {
             );
         }
         state.lag_rows = lag_rows;
+        state.read_this_pass = whole;
         state.last_success = Some(chrono::Utc::now());
         state.failures = 0;
         state.alerted_at = None;
-        if lag_rows == 0 {
+        if lag_rows == 0 && whole {
             state.caught_up_at = Some(Instant::now());
         }
     }
@@ -1647,23 +1758,15 @@ impl PeerSync {
         }
     }
 
-    /// Publish the status and its gauges.
+    /// Publish the status and its gauges. `reachable` is true only for a
+    /// pass that reached the peer and read it without an error.
     fn publish(&mut self, reachable: bool, refusal: Option<&Refusal>) {
         let since_start = self.started.elapsed();
         let mut per_table = BTreeMap::new();
         let mut stream_lags = Vec::new();
         for (stream, tables) in STREAM_TABLES {
             let state = self.streams.get(stream).copied().unwrap_or_default();
-            let lag_seconds = state
-                .caught_up_at
-                .map_or(since_start, |at| {
-                    if state.lag_rows == 0 {
-                        Duration::ZERO
-                    } else {
-                        at.elapsed()
-                    }
-                })
-                .as_secs_f64();
+            let lag_seconds = lag_since_caught_up(&state, reachable, since_start).as_secs_f64();
             stream_lags.push((*stream, state.lag_rows, lag_seconds));
             for table in *tables {
                 per_table.insert(
@@ -1692,6 +1795,28 @@ impl PeerSync {
                 &stream_lags,
             );
         }
+    }
+}
+
+/// How long `state`'s stream has not been fully caught up with the peer, as
+/// the pass that just ended leaves it. Zero is a measurement: only a pass
+/// that reached the peer, read it without an error (`read_the_peer`) and read
+/// all the peer held of this stream with nothing left to pull reports it. In
+/// every other case the last time that held is all that is known, so the lag
+/// is the time since then, or since start before it first did, whatever the
+/// last `lag_rows` was: it grows while the peer is unreachable or refused,
+/// while passes fail, while the stream is behind or fails to apply, and
+/// while passes meet the sync barrier held, when landed blocks and prepared
+/// jobs are read up to an earlier mark at most.
+fn lag_since_caught_up(
+    state: &StreamState,
+    read_the_peer: bool,
+    since_start: Duration,
+) -> Duration {
+    match state.caught_up_at {
+        None => since_start,
+        Some(_) if read_the_peer && state.read_this_pass && state.lag_rows == 0 => Duration::ZERO,
+        Some(at) => at.elapsed(),
     }
 }
 
@@ -1764,6 +1889,55 @@ mod tests {
         assert_eq!(start_position(None, Some(7)), 7);
         assert_eq!(start_position(Some(5), None), 5);
         assert_eq!(start_position(None, None), 0);
+    }
+
+    /// A stream last caught up `ago` before now.
+    fn stream_last_caught_up(ago: Duration, lag_rows: u64, read_this_pass: bool) -> StreamState {
+        StreamState {
+            lag_rows,
+            caught_up_at: Some(Instant::now().checked_sub(ago).expect("a clock that old")),
+            read_this_pass,
+            ..StreamState::default()
+        }
+    }
+
+    #[test]
+    fn a_stream_reads_no_lag_only_when_this_pass_read_it_caught_up() {
+        let since_start = Duration::from_secs(900);
+        let ago = Duration::from_secs(60);
+        // Read to its end on a pass that read the peer: a real zero.
+        assert_eq!(
+            lag_since_caught_up(&stream_last_caught_up(ago, 0, true), true, since_start),
+            Duration::ZERO
+        );
+        // The same last reading, 0 rows, is not a zero lag when the pass did
+        // not reach the peer or failed on it, nor when the pass reached it
+        // and never read the stream (a refused peer).
+        for (read_this_pass, read_the_peer) in [(false, false), (true, false), (false, true)] {
+            let lag = lag_since_caught_up(
+                &stream_last_caught_up(ago, 0, read_this_pass),
+                read_the_peer,
+                since_start,
+            );
+            assert!(
+                lag >= ago && lag < since_start,
+                "{lag:?} for read_this_pass {read_this_pass}, read_the_peer {read_the_peer}"
+            );
+        }
+        // Behind on a pass that read it: the time since it last was not.
+        let lag = lag_since_caught_up(&stream_last_caught_up(ago, 3, true), true, since_start);
+        assert!(lag >= ago && lag < since_start, "{lag:?}");
+        // Never caught up: since start, whatever the pass did.
+        for read_the_peer in [false, true] {
+            let never = StreamState {
+                read_this_pass: read_the_peer,
+                ..StreamState::default()
+            };
+            assert_eq!(
+                lag_since_caught_up(&never, read_the_peer, since_start),
+                since_start
+            );
+        }
     }
 
     #[test]

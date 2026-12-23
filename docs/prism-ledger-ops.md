@@ -5882,9 +5882,10 @@ connects.
 behind. `qbit_prism_peer_sync_peer_reachable`, `qbit_prism_peer_sync_path{path}`
 and `qbit_prism_peer_sync_failures_total{path}` show the peer and its paths.
 `qbit_prism_peer_sync_rows_total{table}` counts the rows inserted. While a
-`qbit_prism_peer_sync_refused` reason is 1 no pull measures the lag: the lag
-gauges are computed from what the last pull found, or from nothing on a
-frontend started since, and prove nothing
+`qbit_prism_peer_sync_refused` reason is 1 no pull measures the lag:
+`lag_rows` stays what the last pull found, or 0 on a frontend started
+since, and proves nothing, while `lag_seconds` keeps growing from when the
+stream was last caught up, or from that frontend's start
 ([the signal](#upgrading-rolling-back-and-restoring-a-pair-across-a-schema-change)).
 
 ### Restoring a node from its own backup
@@ -6286,11 +6287,12 @@ because that pass stops before it reads the peer.
 
 Watch the refusal gauge, not the lag. A pass that refuses the peer for its
 columns has reached it, so during a halt `qbit_prism_peer_sync_peer_reachable`
-stays 1, and it publishes each stream's lag as the last pull left it: a stream
-that was caught up reads 0 rows and 0 seconds for the whole halt, one that was
+stays 1, and it publishes each stream's `lag_rows` as the last pull left it
+while its `lag_seconds` grows: a stream that was caught up keeps 0 rows while
+its seconds grow from the pass that last read it caught up, one that was
 behind keeps its rows while its seconds grow, and a frontend restarted during
 the halt reads 0 rows on every stream with seconds counted from its start. A
-lag of 0 proves nothing while a refusal reason is 1.
+`lag_rows` of 0 proves nothing while a refusal reason is 1.
 
 **The order that keeps the halt short.** Migrate both databases first, and
 only then replace binaries.
