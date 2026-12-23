@@ -95,9 +95,20 @@ when the miner has no current shares. Any account that cannot receive an
 on-chain output at or above the floor is marked `accrued`; its positive
 carry-forward balance remains auditable.
 
-The selected on-chain accounts must have enough candidate balance to cover the
-coinbase value. If they do not, policy construction returns an explicit error
-instead of overpaying selected recipients and creating negative carry-forward.
+The accounts whose balance reaches the floor share the miner value in
+proportion to their balances. An account whose share comes out below the floor
+is passed over for the block, even though its balance reaches the floor, and
+the value is shared again among the rest. No account is ever paid more than
+its balance, so no payout creates negative carry-forward.
+
+When the accounts left standing hold less than the miner value, each of them
+is paid its whole balance and the pool fee output takes the rest
+(`swept_dust_liability_sats`); every account that was not paid keeps its whole
+balance, the block's earnings included, as carry-forward (#974). That needs a
+pool fee, which may be 0 bps. Without a fee policy nothing can take the rest
+and policy construction returns an explicit error. `apply_payout_policy`'s
+doc comment states the rule in full.
+
 For valid manifests, block value is assigned exactly to deterministic P2MR
 outputs at or above the floor and the carry-forward ledger records every
 per-miner delta. That means no sub-floor entitlement is silently dropped, and

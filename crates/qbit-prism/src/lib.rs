@@ -361,6 +361,12 @@ pub struct PoolFeeManifest {
     /// credited to the fee recipient's own program.
     #[serde(default)]
     pub earned_pool_fee_sats: u64,
+    /// Miner value this output holds for the accounts the block did not pay:
+    /// what they earned in it, less the part that paid the standing
+    /// accounts' carried balances. Those accounts keep it as carry, so it is
+    /// what the block added to the carried balances. It is not only dust:
+    /// it includes the block's gross of an account whose balance reaches the
+    /// floor when its share of the block did not (#822, #974).
     #[serde(default)]
     pub swept_dust_liability_sats: u64,
     pub amount_sats: u64,
@@ -1469,6 +1475,47 @@ pub fn build_prism_coinbase_request(
     Ok((request, window))
 }
 
+/// Settles one block: what each payout program is paid in its coinbase and
+/// what it carries to the next block.
+///
+/// The pool fee takes `fee_bps` of the coinbase and the gross of any window
+/// work on its own program. What is left, the miner value, is split over the
+/// other programs by window weight: each one's gross. An account's balance
+/// is what it carried in plus that gross.
+///
+/// Who is paid, as the pool operator settled it on 2026-12-23 (#974):
+///
+/// 1. The accounts whose balance reaches the floor stand. None does when the
+///    miner value itself is below the floor, as work on the fee program can
+///    leave it.
+/// 2. While the standing balances together hold at least the miner value,
+///    it is prorated over them by balance. If every share reaches the
+///    floor, each standing account is paid its share, which is never more
+///    than its balance, and nothing is swept. Otherwise every account whose
+///    share is below the floor stops standing and this step runs again. A
+///    share only grows as accounts leave, except by the one sat a remainder
+///    hands out, so a later round drops only an account that stood on such
+///    a sat.
+/// 3. Otherwise the block falls short: the standing balances hold less than
+///    the miner value, or no account stands. Each standing account is paid
+///    its whole balance, which is more than its prorated share, and the pool
+///    fee output takes the rest of the miner value
+///    (`swept_dust_liability_sats`).
+///
+/// An account that is not paid, because its balance is below the floor or
+/// because step 2 dropped it, keeps its whole balance as carry, this block's
+/// gross included. So in every block that builds, the outputs sum to the
+/// coinbase value, no miner output is below the floor, no account is paid
+/// more than its balance, and the carried balances grow by exactly what was
+/// swept.
+///
+/// Step 3 needs a pool fee, at any rate: at 0 bps its output holds the swept
+/// value alone. With no fee policy nothing can take the rest and the block
+/// is refused, with `NoOnchainRecipients` when no account stands and
+/// `PayoutExceedsCandidateBalance` otherwise. Before the settlement a
+/// shortfall that step 2 produced was refused the same way beside a pool fee
+/// too, unless work on the fee program was in the window (#822), and a
+/// verifier from before it still refuses such a block's bundle so.
 pub fn apply_payout_policy(
     reward_manifest: &PrismRewardManifest,
     prior_balances: &[CarryForwardBalance],
@@ -1589,63 +1636,34 @@ pub fn apply_payout_policy(
         })
         .collect::<Result<Vec<_>, PrismError>>()?;
 
-    let mut onchain_amounts = Vec::new();
-    let eligible_indices = eligible_onchain_accounts(&accounts, min_output_sats);
     // The miner value is at least the floor (checked above) until work on the
     // fee program takes its share. Below the floor no miner output can be
-    // emitted, so the pool fee sweeps it as when no balance reaches the floor.
-    if eligible_indices.is_empty() || miner_payout_value_sats < min_output_sats {
-        if pool_fee.is_none() {
-            return Err(PrismError::NoOnchainRecipients);
-        }
-        add_swept_dust_to_pool_fee(&mut pool_fee, miner_payout_value_sats)?;
+    // emitted, so no account stands.
+    let selection = if miner_payout_value_sats < min_output_sats {
+        OnchainSelection::Short(Vec::new())
     } else {
-        let eligible_candidate_sum = selected_candidate_balance_sum(&accounts, &eligible_indices)?;
-        if eligible_candidate_sum < u128::from(miner_payout_value_sats) {
-            if pool_fee.is_none() {
-                return Err(PrismError::PayoutExceedsCandidateBalance {
-                    coinbase_value_sats: miner_payout_value_sats,
-                    selected_candidate_balance_sats: eligible_candidate_sum,
-                });
-            }
-            onchain_amounts = pay_in_full_and_sweep(
-                &accounts,
-                eligible_indices,
-                miner_payout_value_sats,
-                &mut pool_fee,
-            )?;
-        } else {
-            match select_onchain_accounts(&accounts, miner_payout_value_sats, min_output_sats)? {
-                // Work on the fee program leaves a small miner value beside
-                // unchanged carries, so dropping the accounts whose share fell
-                // below the floor can leave too little to carry it. That is
-                // settled as when the eligible balances fall short, instead
-                // of failing each build while the work is in the window.
-                OnchainSelection::Short(standing) if fee_program_gross_sats > 0 => {
-                    onchain_amounts = pay_in_full_and_sweep(
-                        &accounts,
-                        standing,
-                        miner_payout_value_sats,
-                        &mut pool_fee,
-                    )?;
-                }
-                selection => {
-                    let emitted_indices = selection.covering(&accounts, miner_payout_value_sats)?;
-                    let policy_weights = emitted_indices
-                        .iter()
-                        .map(|index| WeightedEntitlement {
-                            recipient_id: accounts[*index].recipient_id.clone(),
-                            order_key: accounts[*index].order_key.clone(),
-                            p2mr_program_hex: accounts[*index].p2mr_program_hex.clone(),
-                            weight: accounts[*index].candidate_balance_sats as u128,
-                        })
-                        .collect::<Vec<_>>();
-                    onchain_amounts =
-                        allocate_weighted_amounts(miner_payout_value_sats, &policy_weights)?;
-                }
-            }
+        select_onchain_accounts(&accounts, miner_payout_value_sats, min_output_sats)?
+    };
+    let onchain_amounts = match selection {
+        // The shortfall, settled when a pool fee output can take the rest
+        // (#974) and refused otherwise.
+        OnchainSelection::Short(standing) if pool_fee.is_some() => {
+            pay_in_full_and_sweep(&accounts, standing, miner_payout_value_sats, &mut pool_fee)?
         }
-    }
+        selection => {
+            let emitted_indices = selection.covering(&accounts, miner_payout_value_sats)?;
+            let policy_weights = emitted_indices
+                .iter()
+                .map(|index| WeightedEntitlement {
+                    recipient_id: accounts[*index].recipient_id.clone(),
+                    order_key: accounts[*index].order_key.clone(),
+                    p2mr_program_hex: accounts[*index].p2mr_program_hex.clone(),
+                    weight: accounts[*index].candidate_balance_sats as u128,
+                })
+                .collect::<Vec<_>>();
+            allocate_weighted_amounts(miner_payout_value_sats, &policy_weights)?
+        }
+    };
 
     for (entitlement, amount_sats) in onchain_amounts {
         if amount_sats < min_output_sats {
@@ -3509,8 +3527,8 @@ fn selected_candidate_balance_sum(
 }
 
 /// Pays each of `indices` its whole candidate balance and sweeps the rest of
-/// `value_sats` into the pool fee, as dust the accounts not paid accrue: the
-/// settlement when the payable balances fall short of the value.
+/// `value_sats` into the pool fee, which the accounts not paid keep as carry:
+/// the settlement when the standing balances fall short of the value.
 fn pay_in_full_and_sweep(
     accounts: &[PayoutPolicyAccount],
     indices: Vec<usize>,
@@ -3541,9 +3559,10 @@ fn pay_in_full_and_sweep(
         .collect()
 }
 
-/// The accounts [`select_onchain_accounts`] found for a value: all of it,
-/// each share at or above the floor, or, when dropping the accounts whose
-/// share fell below the floor left too little to carry it, the accounts
+/// The accounts [`select_onchain_accounts`] found for a value: ones that
+/// cover it, each with a share at or above the floor, or, when the balances
+/// that reach the floor hold less than the value, at once or after the
+/// accounts whose share fell below the floor were dropped, the accounts
 /// still standing, possibly none.
 enum OnchainSelection {
     Covering(Vec<usize>),
@@ -3551,7 +3570,8 @@ enum OnchainSelection {
 }
 
 impl OnchainSelection {
-    /// The covering accounts, or the refusal a shortfall otherwise is.
+    /// The covering accounts, or the refusal a shortfall is when no pool fee
+    /// output can take the rest.
     fn covering(
         self,
         accounts: &[PayoutPolicyAccount],

@@ -568,6 +568,7 @@ struct Seen {
     refused_shortfall_without_a_pool_fee: usize,
     built_as_before_with_a_sweep: usize,
     built_as_before_on_fee_program_work: usize,
+    built_as_before_on_a_miner_value_below_the_floor: usize,
 }
 
 /// Every input the policy built before the settlement builds to the same
@@ -596,8 +597,10 @@ fn the_settlement_changes_only_the_shortfalls_the_policy_refused_and_settles_eac
                     serde_json::to_vec(&before).unwrap(),
                     "case {case_index}"
                 );
-                let (_miner_value, swept) = assert_block_invariants(&case, &after);
+                let (miner_value, swept) = assert_block_invariants(&case, &after);
                 seen.built_as_before += 1;
+                seen.built_as_before_on_a_miner_value_below_the_floor +=
+                    usize::from(miner_value < floor);
                 seen.built_as_before_with_a_sweep += usize::from(swept > 0);
                 let fee_share = after.pool_fee.as_ref().map_or(0, |pool_fee| {
                     after.coinbase_value_sats * u64::from(pool_fee.fee_bps) / 10_000
@@ -616,14 +619,16 @@ fn the_settlement_changes_only_the_shortfalls_the_policy_refused_and_settles_eac
                     "case {case_index}"
                 );
                 seen.refused_as_before += 1;
-                seen.refused_shortfall_without_a_pool_fee += usize::from(
-                    case.policy.pool_fee_policy.is_none()
-                        && matches!(
-                            after,
-                            PrismError::PayoutExceedsCandidateBalance { .. }
-                                | PrismError::NoOnchainRecipients
-                        ),
-                );
+                // A shortfall is refused only where no pool fee output can
+                // take the rest.
+                if matches!(
+                    after,
+                    PrismError::PayoutExceedsCandidateBalance { .. }
+                        | PrismError::NoOnchainRecipients
+                ) {
+                    assert!(case.policy.pool_fee_policy.is_none(), "case {case_index}");
+                    seen.refused_shortfall_without_a_pool_fee += 1;
+                }
             }
             (Ok(before), Err(after)) => {
                 panic!(
@@ -721,12 +726,14 @@ fn the_settlement_changes_only_the_shortfalls_the_policy_refused_and_settles_eac
     }
     // The generator reaches every kind of input the comparison is about.
     eprintln!(
-        "{CASES} cases: {} built as before ({} with a sweep, {} on fee-program work), {} refused \
+        "{CASES} cases: {} built as before ({} with a sweep, {} on fee-program work, {} on a miner \
+         value below the floor), {} refused \
          as before ({} a shortfall with no pool fee), {} settled ({} with nobody paid, {} with \
          several passed over, {} paying a carried balance, {} by a 0-bps fee)",
         seen.built_as_before,
         seen.built_as_before_with_a_sweep,
         seen.built_as_before_on_fee_program_work,
+        seen.built_as_before_on_a_miner_value_below_the_floor,
         seen.refused_as_before,
         seen.refused_shortfall_without_a_pool_fee,
         seen.settled,
@@ -742,6 +749,7 @@ fn the_settlement_changes_only_the_shortfalls_the_policy_refused_and_settles_eac
     assert!(seen.built_as_before >= CASES / 2);
     assert!(seen.built_as_before_with_a_sweep >= CASES / 10);
     assert!(seen.built_as_before_on_fee_program_work >= CASES / 20);
+    assert!(seen.built_as_before_on_a_miner_value_below_the_floor >= CASES / 200);
     assert!(seen.refused_shortfall_without_a_pool_fee >= CASES / 100);
     assert!(seen.settled >= CASES / 20);
     assert!(seen.settled_with_nobody_paid >= CASES / 200);
