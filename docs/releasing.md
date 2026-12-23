@@ -202,7 +202,7 @@ for run in runs:
     elif run.get("status") != "completed":
         problems.append(f"CI run {url} is {run.get('status')}: wait for it (gh run watch {number} --repo {repo}) and run this again")
     elif run.get("conclusion") != "success":
-        problems.append(f"CI run {url} concluded {run.get('conclusion')}: read it (gh run view {number} --repo {repo} --log-failed); re-run a flaky job (gh run rerun {number} --repo {repo} --failed) and run this again once it passes, or fix the cause on 3.x.x and promote again (docs/releasing.md says how that promotion gets its L3 run)")
+        problems.append(f"CI run {url} concluded {run.get('conclusion')}: read it (gh run view {number} --repo {repo} --log-failed); re-run a flaky job (gh run rerun {number} --repo {repo} --failed; if a contract shard of that re-run fails because its test binaries are gone, which a push run on main keeps 90 days, re-run all jobs instead: gh run rerun {number} --repo {repo}) and run this again once it passes, or fix the cause on 3.x.x and promote again (docs/releasing.md says how that promotion gets its L3 run)")
     else:
         print(f"CI passed: {url}")
 sys.exit("\n".join(problems) or None)
