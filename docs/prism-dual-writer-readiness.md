@@ -25,10 +25,14 @@ delivery). In dual mode `ok` and `ready` are also false unless both hold:
   broken link never withdraws a serving node. A node that starts with the
   peer unreachable latches true unless its database shows evidence of a
   rollback: a new system identifier or WAL timeline since the last
-  verification, or no verification recorded. Nor does it latch once its
-  own-log recovery has found its own log differing from the peer's copy (own
-  rows missing here, or own shares the peer does not hold) and has not
-  completed since, whatever fails next and whatever its database records.
+  verification, or no verification recorded. Nor does a running frontend
+  latch once its own-log recovery has found its own log differing from the
+  peer's copy (own rows missing here, or own shares the peer does not hold)
+  and has not completed since, whatever fails next. That is the process's
+  memory, not a record: a restart goes by the recorded verification, which
+  recovery forgets when it finds such a row, so a restart without the peer
+  can latch on it only when that statement failed or the process stopped
+  before it ran.
   In each of these the node waits for the peer: on the first pass that does
   not reach the peer, fails on it or refuses it, it logs
   `ALERT: rollback evidence` once, and
