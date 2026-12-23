@@ -925,6 +925,12 @@ class PrebuiltTests(unittest.TestCase):
             self.assertEqual(len(times), 1)
             self.assertGreaterEqual(times.pop(), before - 1)
 
+    def test_this_module_has_no_test_class_but_this_one(self):
+        # A test class imported from the module of the helpers would be found
+        # here too, and its tests run a second time.
+        self.assertEqual(sorted(name for name, value in globals().items()
+                                if isinstance(value, type) and issubclass(value, unittest.TestCase)), ["PrebuiltTests"])
+
 
 if __name__ == "__main__":
     unittest.main()

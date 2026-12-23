@@ -1266,6 +1266,20 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(retry_command(Shard({}).expected[admission], "a::b")[-4:], ["--ignored", "--nocapture", "--exact", "a::b"])
         self.assertNotIn("--ignored", retry_command(Shard({}).expected[CONTRACT], "a::b"))
 
+    def test_a_retry_stopped_at_its_time_with_no_result_printed_is_not_a_pass(self):
+        # Stopped before its binary printed a result, or anything: the status
+        # of a killed command, or one read as 0, and no line to judge by.
+        for status, output in ((-9, ""), (0, ""), (-9, "\nrunning 1 test\n"), (0, "\nrunning 1 test\ntest it ... ok\n")):
+            with self.subTest(status=status, output=output):
+                self.assertFalse(runner.retry_passed(runner.Outcome(status, output, 1.0, timed_out=True)))
+                shard = Shard({CONTRACT: ended(101, libtest_failure(NAME)), COUNT: ended(status, output)},
+                              out_of_time={COUNT})
+                self.assertEqual((shard.status, len(shard.calls)), (101, COUNT + 1))
+                self.assertFalse(shard.said("FLAKY "))
+                self.assertEqual(len(shard.said(f"FAILED {NAME} of {CONTRACT_KEY} (ordinary run): failed in the shard's"
+                                                " run; run again alone it did not end in ")), 1)
+                self.assertEqual(shard.lines[-1], "rust-test-shard: the shard fails: 1 failures stand")
+
     def test_a_retry_never_outlives_the_shards_time(self):
         script = {CONTRACT: ended(101, libtest_failure(NAME)), COUNT: ended(0, libtest_pass())}
         # No time left for a retry: the failure stands, and says why.
@@ -1353,45 +1367,125 @@ class RetryTests(unittest.TestCase):
         # second for each by a clock that nothing but this copying moves: no
         # real second is counted, and none before the command has written.
         # Its ten seconds are up a thousand bytes in, a hundred at a time.
-        clock = types.SimpleNamespace(now=0.0, copied=0)
+        line = ("rust-test-shard: the last 2500 bytes this command wrote were not copied to the log: its time was up,"
+                " and it wrote faster than they could be copied\n")
+        # What it wrote last had no end of line, or had one: the line that
+        # counts the rest starts on a line of its own, with none left empty.
+        for piece, said_after in (("x" * 100, "\n" + line), ("x" * 99 + "\n", line)):
+            with self.subTest(piece=piece[-1]):
+                clock = types.SimpleNamespace(now=0.0, copied=0)
 
-        def log(data: bytes) -> None:
-            clock.now += 0.01 * len(data)
-            clock.copied += len(data)
+                def log(data: bytes) -> None:
+                    clock.now += 0.01 * len(data)
+                    clock.copied += len(data)
 
-        said = io.StringIO()
-        program = "import os, time\nos.write(1, b'x' * 4000)\ntime.sleep(40)\n"
-        with mock.patch.object(runner, "echo", log), mock.patch.object(runner.time, "monotonic", lambda: clock.now), \
-                mock.patch.object(runner, "COPY_BYTES", 100), contextlib.redirect_stdout(said):
-            outcome = run_command([sys.executable, "-c", program], dict(os.environ), timeout=10)
-        self.assertEqual((outcome.timed_out, outcome.status), (True, -9))
-        # Stopped at its limit, with what it had written copied for the five
-        # seconds after and no longer: five hundred bytes more, and the rest
-        # counted. Not the forty seconds all of it would take.
-        self.assertEqual((clock.copied, outcome.output), (1500, "x" * 1500))
-        self.assertEqual(said.getvalue(), "rust-test-shard: the last 2500 bytes this command wrote were not copied to the"
-                                          " log: its time was up, and it wrote faster than they could be copied\n")
+                said = io.StringIO()
+                program = f"import os, time\nos.write(1, {piece.encode()!r} * 40)\ntime.sleep(40)\n"
+                with mock.patch.object(runner, "echo", log), mock.patch.object(runner.time, "monotonic", lambda: clock.now), \
+                        mock.patch.object(runner, "COPY_BYTES", 100), contextlib.redirect_stdout(said):
+                    outcome = run_command([sys.executable, "-c", program], dict(os.environ), timeout=10)
+                self.assertEqual((outcome.timed_out, outcome.status, outcome.cut), (True, -9, False))
+                self.assertFalse(runner.retry_passed(outcome))
+                # Stopped at its limit, with what it had written copied for the
+                # five seconds after and no longer: five hundred bytes more, and
+                # the rest counted. Not the forty seconds all of it would take.
+                self.assertEqual((clock.copied, outcome.output), (1500, piece * 15))
+                self.assertEqual(said.getvalue(), said_after)
+
+    def test_a_command_that_ended_by_itself_is_copied_to_its_last_byte_however_long_that_takes(self):
+        # The same four thousand bytes and the same slow log, from a command
+        # that then ends: forty seconds of copying by that clock, with no
+        # limit or far inside one. The five seconds are for a stopped command.
+        program = "import os\nos.write(1, b'x' * 4000)\nos._exit(3)\n"
+        for timeout in (None, 10_000):
+            with self.subTest(timeout=timeout):
+                clock = types.SimpleNamespace(now=0.0, copied=0)
+
+                def log(data: bytes) -> None:
+                    clock.now += 0.01 * len(data)
+                    clock.copied += len(data)
+
+                said = io.StringIO()
+                with mock.patch.object(runner, "echo", log), mock.patch.object(runner.time, "monotonic", lambda: clock.now), \
+                        mock.patch.object(runner, "COPY_BYTES", 100), contextlib.redirect_stdout(said):
+                    outcome = run_command([sys.executable, "-c", program], dict(os.environ), timeout=timeout)
+                self.assertEqual((outcome.timed_out, outcome.status, outcome.cut), (False, 3, False))
+                self.assertEqual((clock.copied, outcome.output, said.getvalue()), (4000, "x" * 4000, ""))
+                self.assertGreater(clock.now, 39)
+
+    def test_a_command_that_writes_more_than_is_kept_is_in_the_log_whole_and_has_no_result_read(self):
+        failure = libtest_failure(NAME)
+        passing = f"     Running tests/new_contract.rs ({CONTRACT_BINARY})\n" + libtest_pass()
+        self.assertTrue(len(passing) < 1000 < len(failure) + 2000)
+        cases = {
+            # The failed test's name is past what is kept.
+            "failure at the end": ("x" * 2000 + "\n" + failure, 1000),
+            # All of a failure's output is kept, to its last byte, and the command wrote on.
+            "failure at the start": (failure + "x" * 2000, len(failure)),
+            # A retry's passing result is kept; a later one may not have been.
+            "pass at the start": (passing + "x" * 2000 + "\n", 1000),
+        }
+        for name, (text, kept) in cases.items():
+            with self.subTest(name):
+                note = (f"rust-test-shard: more than {kept} bytes of this command's output were copied to the log, and"
+                        " no result is read from it: no test of it is run again, and as a retry it is not a pass\n")
+                program = f"import sys\nsys.stdout.write({text!r})\n"
+                printed = io.StringIO()
+                with contextlib.redirect_stdout(printed), mock.patch.object(runner, "KEPT_BYTES", kept), \
+                        mock.patch.object(runner, "COPY_BYTES", 300):
+                    outcome = run_command([sys.executable, "-c", program], dict(os.environ))
+                self.assertEqual((outcome.status, outcome.timed_out, outcome.cut), (0, False, True))
+                # The log has every byte, and then the line, on a line of its own.
+                self.assertEqual(printed.getvalue(), text + "\n" * (not text.endswith("\n")) + note)
+                # This script has the start, and the line.
+                self.assertEqual(outcome.output, text[:kept] + "\n" + note)
+                self.assertIsNone(failed_tests(outcome.output))
+                self.assertFalse(runner.retry_passed(outcome))
+                # Cargo's line for the binary it started is at the start, and still read.
+                self.assertEqual(runner.ran_binary(outcome.output), CONTRACT_BINARY if name != "failure at the end" else None)
+                # The same output with room for all of it is read as it was written.
+                printed = io.StringIO()
+                with contextlib.redirect_stdout(printed), mock.patch.object(runner, "KEPT_BYTES", len(text)), \
+                        mock.patch.object(runner, "COPY_BYTES", 300):
+                    whole = run_command([sys.executable, "-c", program], dict(os.environ))
+                self.assertEqual((whole.cut, whole.output, printed.getvalue()), (False, text, text))
+        # What made those two unreadable is that they were cut, nothing in them.
+        self.assertEqual(failed_tests(cases["failure at the start"][0][:len(failure)]), [NAME])
+        self.assertTrue(runner.retry_passed(runner.Outcome(0, cases["pass at the start"][0], 1.0)))
+        self.assertFalse(runner.retry_passed(runner.Outcome(0, cases["pass at the start"][0], 1.0, cut=True)))
 
     def test_a_command_that_has_ended_is_not_held_by_a_process_it_left_writing(self):
         # The process it leaves writes a byte a millisecond to the same
         # output, into a log slower than that: there is always more to copy.
-        writer = ("import os, time\nend = time.monotonic() + 40\n"
+        # It writes its first byte once the command has printed its line, and
+        # the command ends once that byte is written: in that order, whichever
+        # of the two the host runs first and for however long.
+        wait = ("import os, sys, time\nend = time.monotonic() + 40\n"
+                "def wait(path):\n    while not os.path.exists(path) and time.monotonic() < end:\n        time.sleep(0.001)\n")
+        writer = (wait + "wait(sys.argv[1])\nos.write(1, b'x')\nopen(sys.argv[2], 'w').close()\n"
                   "while time.monotonic() < end:\n    os.write(1, b'x')\n    time.sleep(0.001)\n")
-        program = ("import subprocess, sys\n"
-                   f"print('ended', subprocess.Popen([sys.executable, '-c', {writer!r}]).pid, flush=True)\n")
+        program = (wait + "import subprocess\n"
+                   f"left = subprocess.Popen([sys.executable, '-c', {writer!r}, sys.argv[1], sys.argv[2]])\n"
+                   "print('ended', left.pid, flush=True)\nopen(sys.argv[1], 'w').close()\nwait(sys.argv[2])\n")
         left = None
-        try:
-            with mock.patch.object(runner, "echo", lambda data: time.sleep(0.005)):
-                outcome = run_command([sys.executable, "-c", program], dict(os.environ))
-            left = int(outcome.output.split()[1].rstrip("x"))
-            # The command's end was seen while that process was still at it:
-            # nothing waited for it, however long the host takes over anything.
-            self.assertNotIn("\nState:\tZ", Path(f"/proc/{left}/status").read_text())
-            self.assertEqual((outcome.timed_out, outcome.status, outcome.output.split()[0]), (False, 0, "ended"))
-        finally:
-            if left is not None:
-                with contextlib.suppress(OSError):
-                    os.kill(left, 9)
+        with tempfile.TemporaryDirectory() as directory:
+            command = [sys.executable, "-c", program, str(Path(directory) / "printed"), str(Path(directory) / "writing")]
+            try:
+                with mock.patch.object(runner, "echo", lambda data: time.sleep(0.005)):
+                    outcome = run_command(command, dict(os.environ))
+                first, _, rest = outcome.output.partition("\n")
+                self.assertEqual(first.split()[:1], ["ended"], outcome.output[:200])
+                left = int(first.split()[1])
+                # The command's end was seen while that process was still at it:
+                # nothing waited for it.
+                self.assertNotIn("\nState:\tZ", Path(f"/proc/{left}/status").read_text())
+                self.assertEqual((outcome.timed_out, outcome.status), (False, 0))
+                # What that process had written by then was copied, and is all there is after the command's line.
+                self.assertEqual(set(rest), {"x"})
+            finally:
+                if left is not None:
+                    with contextlib.suppress(OSError):
+                        os.kill(left, 9)
 
     def test_a_commands_output_is_copied_in_order_and_returned(self):
         program = ("import sys\nprint('one', flush=True)\nprint('two', file=sys.stderr, flush=True)\n"

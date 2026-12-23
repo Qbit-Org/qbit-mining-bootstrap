@@ -142,6 +142,14 @@ RETRY_MARGIN_SECONDS = 60
 DRAIN_SECONDS = 5
 # The most that is copied to the log between two looks at the clock.
 COPY_BYTES = 1 << 16
+# Of a command's output this much is kept for this script to read; all of it
+# goes to the log. What is read is at both ends: cargo's `Running` line and
+# the binary's `running N tests` first, the result and the failed tests'
+# names last. So the start is kept, and a command that writes more than this
+# has no result here: no test of it is run again, and as a retry it is not a
+# pass. Memory then does not grow with what a command writes. 64 MiB; the
+# longest output of a command in run 51206044987 was 160 KB.
+KEPT_BYTES = 1 << 26
 # The status `cargo test` ends with when a test binary it ran reported failed
 # tests. Any other failing status is not a test's failure: cargo itself was
 # killed, or could not start.
@@ -419,6 +427,8 @@ class Outcome:
     output: str
     seconds: float
     timed_out: bool = False
+    # It wrote more than KEPT_BYTES: `output` is the start of it and a line that says so.
+    cut: bool = False
 
 
 def echo(data: bytes) -> None:
@@ -474,7 +484,8 @@ def run_command(command: list[str], environment: dict[str, str], timeout: float 
     clock is read between every two pieces copied: a command that writes
     faster than its output is copied does not put off the look at its time.
     Once it is stopped, what it had written is copied for DRAIN_SECONDS more
-    and the rest is counted in a line of its own. When the
+    and the rest is counted in a line of its own. The first KEPT_BYTES of
+    the output are returned, and a command that wrote more is marked. When the
     time is up the whole group is killed, and with it every process then
     found below the command in another group: a server a test started in a
     session of its own. What is not found is a process that has left the
@@ -487,7 +498,9 @@ def run_command(command: list[str], environment: dict[str, str], timeout: float 
     started = time.monotonic()
     directory = tempfile.mkdtemp(prefix="rust-test-shard-")
     path = os.path.join(directory, "output")
-    chunks: list[bytes] = []
+    kept = bytearray()
+    # The last byte copied to the log: what this script says next starts on a line of its own.
+    last = b"\n"
     timed_out = False
     try:
         # Opened for appending: every write lands at the end, whichever
@@ -501,12 +514,14 @@ def run_command(command: list[str], environment: dict[str, str], timeout: float 
                 be reached, and one that writes faster than this copies makes
                 each copy longer than the last; the command's time limit and
                 its end are looked at only between two copies."""
+                nonlocal last
                 end = os.fstat(source.fileno()).st_size
                 while source.tell() < end and (until is None or time.monotonic() < until):
                     chunk = source.read(min(COPY_BYTES, end - source.tell()))
                     if not chunk:
                         return
-                    chunks.append(chunk)
+                    kept.extend(chunk[:KEPT_BYTES - len(kept)])
+                    last = chunk[-1:]
                     echo(chunk)
 
             process = subprocess.Popen(
@@ -546,17 +561,31 @@ def run_command(command: list[str], environment: dict[str, str], timeout: float 
             # A command that ended by itself is copied to its last byte. One
             # stopped at its limit has no more time than the drain's.
             copy(time.monotonic() + DRAIN_SECONDS if timed_out else None)
-            left = os.fstat(source.fileno()).st_size - source.tell()
+            copied = source.tell()
+            left = os.fstat(source.fileno()).st_size - copied
     finally:
         shutil.rmtree(directory, ignore_errors=True)
+    output = kept.decode("utf-8", errors="replace")
+    cut = copied > len(kept)
+    notes = []
     if timed_out and left > 0:
-        print(
+        notes.append(
             f"{SHARD_PREFIX} the last {left} bytes this command wrote were not copied to the log: its time was up, and"
-            " it wrote faster than they could be copied", flush=True,
+            " it wrote faster than they could be copied"
         )
-    return Outcome(
-        process.returncode, b"".join(chunks).decode("utf-8", errors="replace"), time.monotonic() - started, timed_out,
-    )
+    if cut:
+        notes.append(
+            f"{SHARD_PREFIX} more than {KEPT_BYTES} bytes of this command's output were copied to the log, and no"
+            " result is read from it: no test of it is run again, and as a retry it is not a pass"
+        )
+        # What is kept ends with that line, and so not as a test binary's output ends.
+        output += f"\n{notes[-1]}\n"
+    if notes and last != b"\n":
+        # The command's last line had no end.
+        print(flush=True)
+    for note in notes:
+        print(note, flush=True)
+    return Outcome(process.returncode, output, time.monotonic() - started, timed_out, cut)
 
 
 # What libtest and cargo print when a test binary ends. A test's name is its
@@ -637,11 +666,12 @@ def retry_passed(outcome: Outcome) -> bool:
     one passed test. A selection that matched no test also succeeds, with
     nothing run: it is not a pass. Lines after the result (a server the test
     started, saying it stops) do not undo it: cargo's status already says no
-    selected test failed.
+    selected test failed. A command that wrote more than is kept of it is
+    not a pass: its last result may be in what was not kept.
     """
     result = next(filter(None, map(RESULT_LINE.fullmatch, reversed(_lines(outcome.output)))), None)
     return (
-        outcome.status == 0 and not outcome.timed_out and result is not None and result[1] == "ok"
+        outcome.status == 0 and not outcome.timed_out and not outcome.cut and result is not None and result[1] == "ok"
         and (int(result[2]), int(result[3])) == (1, 0)
     )
 
