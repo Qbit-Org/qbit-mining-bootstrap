@@ -310,17 +310,17 @@ shard fails in its "Unpack the test binaries into target/" step, with an error
 that gives the command to re-run all of the run's jobs
 (`gh run rerun <run>`, without `--failed`). A shard never builds for itself.
 
-Measured on 2026-12-22, from each job's start and end: in six runs before
+Measured on 2026-12-22 and 2026-12-23, from each job's start and end: in six runs before
 (51091128657 to 51115461368) the four shards took a median of 106.8 minutes
 together, and the slowest of them, which is also how long the shards kept a
 pull request waiting, 29.2; cargo's builds were 31 to 39 of those minutes a
-run. In six runs of the jobs as they are now (51140067914, 51145217767,
-51163161643, 51171150353, 51178475349 and 51194042256) the build job and the
-four shards took 70.8 to 85.7 minutes together, 77.4 in the median, and the
-slowest job 17.6 to 24.2, 20.2 in the median. The last shard ended 21.6 to
-29.8 minutes after the build job started, 26.7 in the median: the two slowest
-runs kept a pull request waiting as long as before. Each shard's archive is
-0.8 to 1.1 GB, downloaded and unpacked in 20 to 79 seconds.
+run. In seven runs of the jobs as they are now (51140067914, 51145217767,
+51163161643, 51171150353, 51178475349, 51194042256 and 51206044987) the build
+job and the four shards took 69.7 to 85.7 minutes together, 75.8 in the
+median, and the slowest job 17.6 to 24.2, 19.4 in the median. The last shard
+ended 21.6 to 29.8 minutes after the build job started, 25.2 in the median:
+the two slowest runs kept a pull request waiting as long as before. Each
+shard's archive is 0.8 to 1.1 GB, downloaded and unpacked in 19 to 79 seconds.
 
 ### A failed test is run once more
 
@@ -339,7 +339,15 @@ the log and in the job summary, with its binary and both results, and as a
 warning annotation on the run's page, and the shard passes. The first run's
 output stays in the log, and the command still counts as failed in the table
 and in its `rust-test-shard-duration:` line. A test that fails again, or whose
-retry ends without a result, fails the shard. Nothing is run again when
+retry ends without a result, fails the shard.
+
+All of a command's output goes to the log; the script keeps the first 64 MiB
+of it to read (`KEPT_BYTES`; the longest in run 51206044987 was 160 KB), so
+that what it holds in memory does not grow with what a command writes. A
+command that writes more has no result the script reads, and a line in the
+log says so: none of its tests is run again, and as a retry it is not a pass.
+
+Nothing is run again when
 
 - the binary's own results are not known: a build failure, a crash, a signal,
   or any output that does not end with libtest's list of failed tests, its
