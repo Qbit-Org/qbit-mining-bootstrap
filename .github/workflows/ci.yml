@@ -16,11 +16,39 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # One group per pull request: a newer run for a pull request (a push to its
+  # branch, a reopen, the signed squash) cancels that pull request's run still
+  # in progress, whose result nobody will read. The group is the pull request's
+  # number, never its branch name, so no two pull requests share one.
+  # Every other event gets a group of its own, named for its run, and is never
+  # cancelled: a push run is the record of that commit on its branch
+  # (docs/releasing.md refuses a release whose commit has a cancelled push
+  # run), and a dispatch was asked for by hand. That name has to be the run's
+  # and not the branch's: even without cancel-in-progress GitHub keeps one run
+  # of a group going and at most one waiting, and reports the waiting one
+  # cancelled when a newer one arrives, so a fixed name would cancel push runs.
+  # What a cancelled run leaves behind (neither marker, and a failed aggregate
+  # check on the commit it tested) is in docs/ci-same-tree-skip.md.
+  group: >-
+    ${{ github.event_name == 'pull_request'
+    && format('ci-pr-{0}', github.event.pull_request.number)
+    || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # The pass marker's salt (docs/ci-same-tree-skip.md): a repository variable,
   # so that bumping it (gh variable set TREE_PASS_SALT) makes every pull request
   # run everything again without a commit. Unset means 1.
   TREE_PASS_SALT: ${{ vars.TREE_PASS_SALT }}
+  # The days a run keeps the archives of the contract shards' test binaries
+  # (prism-native-build). Re-running a run's failed jobs alone does not build
+  # them again, so a shard re-run after these days fails and says to re-run
+  # all jobs. A push run on main keeps them as long as the L3 verdict a tag
+  # promotes is kept: docs/releasing.md has the operator re-run a failed job
+  # of that run before tagging its commit. Every other run keeps them a day:
+  # the four archives hold about 3.5 GB a run (3,439 MB in run 51140067914).
+  PRISM_TEST_BINARIES_DAYS: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '90' || '1' }}
 
 jobs:
   # A pull request lands as one signed commit with exactly the tree its review
@@ -141,6 +169,13 @@ jobs:
     needs: tree-marker
     if: ${{ !cancelled() && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    # About seven times the longest of the 13 runs measured since the alert
+    # PromQL check was shortened (#976, fixed by #990): 3.1 to 4.2 min on
+    # 2026-12-22. Before that fix the job's median was 18.6 min and its longest
+    # run 46.4. A job that reaches its timeout fails the tree
+    # (tree-marker-fail), so this stays well above an honest run and still
+    # bounds a hung one; it can come down again once there are more runs.
+    timeout-minutes: 30
 
     steps:
       - name: Check out repository
@@ -497,7 +532,7 @@ jobs:
     # Preserve the existing check name for branch protection and consumers.
     name: Lint, compile, and test
     if: ${{ always() }}
-    needs: [tree-marker, lint-compile-compose, python-tests, rust-tests, rust-fmt, rust-clippy, cargo-deny, dockerfile-lint, prism-dual-writer, prism-native-postgres, prism-integration-proof]
+    needs: [tree-marker, lint-compile-compose, python-tests, rust-tests, rust-fmt, rust-clippy, cargo-deny, dockerfile-lint, prism-dual-writer, prism-native-build, prism-native-postgres, prism-integration-proof]
     runs-on: ${{ (vars.CI_POOL_OFF == 'all' || contains(format(',{0},', vars.CI_POOL_OFF), ',ci-checks,')
       || !contains(fromJSON('["push","pull_request","schedule","workflow_dispatch","merge_group"]'), github.event_name)
       || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
@@ -517,7 +552,7 @@ jobs:
           echo "$RESULTS" | jq -e '
             (.["tree-marker"].result == "success" and .["tree-marker"].outputs.skip == "true") as $marked
             | ["lint-compile-compose", "rust-tests", "rust-fmt", "rust-clippy", "cargo-deny", "dockerfile-lint",
-               "prism-dual-writer", "prism-integration-proof"] as $skippable
+               "prism-dual-writer", "prism-native-build", "prism-integration-proof"] as $skippable
             | all(to_entries[] | select(.key != "tree-marker");
                 .value.result == "success"
                 or ($marked and .value.result == "skipped" and (.key as $job | any($skippable[]; . == $job))))'
@@ -670,21 +705,125 @@ jobs:
             target/dual-sim-reports
           if-no-files-found: error
 
+  # Builds, once, every test binary the four prism-native-postgres shards run
+  # and what their tests build themselves (scripts/run_rust_test_shard.py
+  # --build). Each shard used to build the dependencies, the libraries and the
+  # servers for itself before its own test binaries. Each shard unpacks this
+  # job's target/, less the test binaries only other shards run, and runs with
+  # --prebuilt, which compiles nothing, so a build failure is printed once,
+  # here, and each shard then fails in its first step. The binaries hold this
+  # checkout's path and link this image's C
+  # library: the shards run on the same image, and --prebuilt refuses binaries
+  # of another path, tree, compiler or system. A larger runner than the
+  # shards', because they wait for this job. Skipped at job level under a
+  # marker skip, when the shards skip every step.
+  prism-native-build:
+    name: Build the Rust PRISM contracts' test binaries once
+    needs: tree-marker
+    if: ${{ !cancelled() && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    # About three times its first runs: 6.2 min in run 51133944838, and 8.7
+    # with full debug information in 51125332652. A job that reaches its
+    # timeout fails the tree, so this stays well above an honest run.
+    timeout-minutes: 20
+    env:
+      # Both the same in the shards: cargo holds what it built to the settings
+      # it was built with. Line tables in place of full debug information:
+      # with the full information the test binaries held 41.6 GB (run
+      # 51125332652), which each shard took four to five minutes to download.
+      # A panic still names its file and line, and so does a backtrace.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - name: Set up Rust
+        uses: ./.github/actions/rust-toolchain
+      # --shard-count: the shards' own, so the build can list for each shard
+      # the test binaries it does not run.
+      - name: Build every test binary the shards run
+        run: python3 scripts/run_rust_test_shard.py --build --shard-count 4
+      # One archive a shard: target/ without the test binaries only other
+      # shards run. A tar keeps the executable bits and the hard links cargo
+      # made, which an artifact upload would drop. A long zstd window, because
+      # the test binaries share most of their code; the uploads do not
+      # compress again. The four are packed side by side, and one that fails
+      # fails the step.
+      - name: Pack target/ for each shard
+        run: |
+          set -euo pipefail
+          started="$(date +%s)"
+          packing=()
+          for shard in 0 1 2 3; do
+            tar --exclude-from="target/prism-test-binaries.shard-${shard}.exclude" -cf - target \
+              | zstd -T2 -3 --long=27 -q -o "${RUNNER_TEMP}/prism-native-test-binaries-${shard}.tar.zst" &
+            packing+=("$!")
+          done
+          for pid in "${packing[@]}"; do
+            wait "${pid}"
+          done
+          {
+            echo "target/ holds $(du -sm target | cut -f1) MB; packed for each shard in $(( $(date +%s) - started )) s:"
+            echo
+            du -m "${RUNNER_TEMP}"/prism-native-test-binaries-*.tar.zst | sed -e 's|^\([0-9]*\)[[:space:]].*-\([0-9]\)\.tar\.zst$|- shard \2: \1 MB|'
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+      - name: Upload shard 0's target/
+        uses: actions/upload-artifact@v7
+        with:
+          name: prism-native-test-binaries-0
+          overwrite: true
+          retention-days: ${{ env.PRISM_TEST_BINARIES_DAYS }}
+          compression-level: 0
+          path: ${{ runner.temp }}/prism-native-test-binaries-0.tar.zst
+          if-no-files-found: error
+      - name: Upload shard 1's target/
+        uses: actions/upload-artifact@v7
+        with:
+          name: prism-native-test-binaries-1
+          overwrite: true
+          retention-days: ${{ env.PRISM_TEST_BINARIES_DAYS }}
+          compression-level: 0
+          path: ${{ runner.temp }}/prism-native-test-binaries-1.tar.zst
+          if-no-files-found: error
+      - name: Upload shard 2's target/
+        uses: actions/upload-artifact@v7
+        with:
+          name: prism-native-test-binaries-2
+          overwrite: true
+          retention-days: ${{ env.PRISM_TEST_BINARIES_DAYS }}
+          compression-level: 0
+          path: ${{ runner.temp }}/prism-native-test-binaries-2.tar.zst
+          if-no-files-found: error
+      - name: Upload shard 3's target/
+        uses: actions/upload-artifact@v7
+        with:
+          name: prism-native-test-binaries-3
+          overwrite: true
+          retention-days: ${{ env.PRISM_TEST_BINARIES_DAYS }}
+          compression-level: 0
+          path: ${{ runner.temp }}/prism-native-test-binaries-3.tar.zst
+          if-no-files-found: error
+
   # A matrix job, so a marker skip skips its steps and its service, not the
-  # job, on a GitHub-hosted runner (see python-tests).
+  # job, on a GitHub-hosted runner (see python-tests). It runs the test
+  # binaries prism-native-build built and builds none.
   prism-native-postgres:
     name: Rust PRISM PostgreSQL and multi-instance contracts (shard ${{ matrix.shard }})
-    needs: tree-marker
+    needs: [tree-marker, prism-native-build]
     if: ${{ !cancelled() }}
     runs-on: ${{ (needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') && 'ubuntu-24.04' || 'blacksmith-2vcpu-ubuntu-2404' }}
     strategy:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3]
-    # Interim for #647: shards ran 25-35 min on slow runners against a 30 min
-    # cap. scripts/run_rust_test_shard.py now balances them to about 17 min of
-    # tests each; lower this again once the job summaries confirm that.
-    timeout-minutes: 45
+    # A stopgap: 60, up from 45. Shard 3 runs at the 45-minute limit on
+    # unchanged code and was cancelled there with no failed test (runs
+    # 50908393896 and 50925628573, 2026-12-21), which fails the gate proof and
+    # the aggregate and records the tree as failed. The shards are being
+    # rebalanced separately; return this to 45 once that has landed and the
+    # slowest shard is measured under it. (45 was itself interim, for #647,
+    # against an earlier 30.)
+    timeout-minutes: 60
     services:
       postgres:
         # An empty image starts no service: none under a marker skip.
@@ -735,7 +874,22 @@ jobs:
       # appends one line per decision to PRISM_TEST_GATE_MANIFEST, named
       # below; prism-integration-proof checks their union against the full list.
       PRISM_TEST_REQUIRE_INTEGRATION: "1"
+      # As in prism-native-build, whose binaries these shards run.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
+      # This job starts whatever prism-native-build reported. When it did not
+      # succeed there is nothing to run: fail at once, and leave the reason to
+      # that job's log.
+      - name: Require the build of the test binaries
+        if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
+        env:
+          BUILD_RESULT: ${{ needs.prism-native-build.result }}
+        run: |
+          if [[ "${BUILD_RESULT}" != success ]]; then
+            echo "::error::The job that builds the test binaries ended '${BUILD_RESULT}', so this shard has nothing to run. That job's log has the reason."
+            exit 1
+          fi
       - name: Check out repository
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
         uses: actions/checkout@v7
@@ -802,6 +956,44 @@ jobs:
         with:
           path: ~/.cache/prism-qbit
           key: prism-qbit-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/scripts/install-prism-qbit.sh') }}
+      # A download that fails does not end the job here: the next step ends
+      # it, and says what to do. The usual cause is a re-run of this job alone
+      # after the archive's days (PRISM_TEST_BINARIES_DAYS, above) have passed.
+      - name: Download the test binaries built once
+        id: binaries
+        if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: prism-native-test-binaries-${{ matrix.shard }}
+          path: ${{ runner.temp }}
+      # Into this checkout's target/, where they were built: the binaries hold
+      # the path. Without the archive the shard fails: it builds nothing.
+      - name: Unpack the test binaries into target/
+        if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          DOWNLOAD: ${{ steps.binaries.outcome }}
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/prism-native-test-binaries-${SHARD_INDEX}.tar.zst"
+          if [[ "${DOWNLOAD}" != success || ! -s "${archive}" ]]; then
+            echo "::error title=This shard's test binaries are not there::The archive prism-native-test-binaries-${SHARD_INDEX} was not downloaded (the step before this one says why). The job that builds the test binaries uploads it, and this run keeps it ${PRISM_TEST_BINARIES_DAYS} day(s). Re-running the failed jobs alone does not build it again, and a shard builds nothing itself: re-run all of this run's jobs, with: gh run rerun ${GITHUB_RUN_ID} --repo ${GITHUB_REPOSITORY} (and no --failed)."
+            exit 1
+          fi
+          started="$(date +%s)"
+          zstd -d --long=27 -q -c "${archive}" | tar -xf -
+          rm -f "${archive}"
+          echo "Unpacked target/, $(du -sm target | cut -f1) MB, in $(( $(date +%s) - started )) s." \
+            | tee -a "${GITHUB_STEP_SUMMARY}"
+      # --prebuilt: the shard compiles nothing, and stops if cargo asks to.
+      # --unpacked: target/ is the build job's, unpacked into this newer
+      # checkout; the shard checks that its files are as built, then gives
+      # them one modification time, without which cargo would find them all
+      # older than the checkout.
+      # --time-limit-minutes: no failed test is run again past the job's
+      # timeout less the ten minutes its other steps may take, so a shard that
+      # is out of time still uploads its log.
       - name: Run workspace test shard in required integration mode
         if: ${{ !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
         env:
@@ -811,15 +1003,21 @@ jobs:
           set -euo pipefail
           python3 scripts/run_rust_test_shard.py \
             --shard-index "$SHARD_INDEX" --shard-count "$SHARD_COUNT" \
+            --prebuilt --unpacked --time-limit-minutes 50 \
             2>&1 | tee "${PRISM_TEST_LOG}"
       # The Python shards run the import admission gate's hermetic tests. Its SQL against a
-      # schema `qbit-prism-server migrate` made needs this job's PostgreSQL and the server binary.
+      # schema `qbit-prism-server migrate` made needs this job's PostgreSQL and the server binary:
+      # the one prism-native-build built and this shard's tests ran. Nothing is built here.
       - name: Test the import admission gate's SQL against a migrated schema
         if: matrix.shard == 3 && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true')
         run: |
           set -euo pipefail
-          cargo build --locked -p qbit-prism-server --bin qbit-prism-server
-          PRISM_ADMISSION_GATE_SERVER_BIN="${GITHUB_WORKSPACE}/target/debug/qbit-prism-server" \
+          server="${GITHUB_WORKSPACE}/target/debug/qbit-prism-server"
+          if [[ ! -x "${server}" ]]; then
+            echo "::error::${server} is missing: prism-native-build builds it, and this shard builds nothing."
+            exit 1
+          fi
+          PRISM_ADMISSION_GATE_SERVER_BIN="${server}" \
             python3 -m unittest -v tests.test_prism_legacy_import_admission_gate.RealSchemaTests
       - name: Upload the shard gate manifest and test log
         if: ${{ !cancelled() && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') }}
@@ -1049,7 +1247,7 @@ jobs:
   # never skips it.
   tree-marker-save:
     name: Record this tree's pass marker
-    needs: [tree-marker, lint-compile-compose, python-tests, rust-tests, rust-fmt, rust-clippy, cargo-deny, dockerfile-lint, prism-dual-writer, prism-native-postgres, prism-integration-proof, checks, ckpool-rejects-observability, docker-builds, qbit-runtime-image]
+    needs: [tree-marker, lint-compile-compose, python-tests, rust-tests, rust-fmt, rust-clippy, cargo-deny, dockerfile-lint, prism-dual-writer, prism-native-build, prism-native-postgres, prism-integration-proof, checks, ckpool-rejects-observability, docker-builds, qbit-runtime-image]
     if: needs.tree-marker.outputs.save == 'true' && needs.tree-marker.outputs.skip == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -1109,7 +1307,7 @@ jobs:
   # a job reporting cancelled is one GitHub cancelled at its timeout-minutes.
   tree-marker-fail:
     name: Record that this tree failed
-    needs: [tree-marker, lint-compile-compose, python-tests, rust-tests, rust-fmt, rust-clippy, cargo-deny, dockerfile-lint, prism-dual-writer, prism-native-postgres, prism-integration-proof, checks, ckpool-rejects-observability, docker-builds, qbit-runtime-image]
+    needs: [tree-marker, lint-compile-compose, python-tests, rust-tests, rust-fmt, rust-clippy, cargo-deny, dockerfile-lint, prism-dual-writer, prism-native-build, prism-native-postgres, prism-integration-proof, checks, ckpool-rejects-observability, docker-builds, qbit-runtime-image]
     if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !(needs.tree-marker.result == 'success' && needs.tree-marker.outputs.skip == 'true') && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     runs-on: ubuntu-24.04
     # Its steps' own timeouts add up to 11 minutes.
@@ -1141,7 +1339,7 @@ jobs:
         run: |
           set -euo pipefail
           failed="$(jq -r '
-            ["lint-compile-compose", "python-tests", "rust-tests", "rust-fmt", "rust-clippy", "cargo-deny", "dockerfile-lint", "prism-dual-writer", "prism-native-postgres", "prism-integration-proof", "checks", "ckpool-rejects-observability", "docker-builds", "qbit-runtime-image"] as $counted
+            ["lint-compile-compose", "python-tests", "rust-tests", "rust-fmt", "rust-clippy", "cargo-deny", "dockerfile-lint", "prism-dual-writer", "prism-native-build", "prism-native-postgres", "prism-integration-proof", "checks", "ckpool-rejects-observability", "docker-builds", "qbit-runtime-image"] as $counted
             | [to_entries[] | select(.key as $job | any($counted[]; . == $job))
                | select(.value.result == "failure" or .value.result == "cancelled")
                | "\(.key) (\(.value.result))"] | join(", ")' <<<"${NEEDS}")"

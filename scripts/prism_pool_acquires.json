@@ -348,6 +348,7 @@
     "ledger/jobs.rs::save_issued_job#1::self .begin()": [1,"ledger"],
     "ledger/jobs.rs::job#1::self .acquire()": [1,"ledger"],
     "ledger/jobs.rs::prune_expired_jobs#1::self .acquire()": [1,"ledger"],
+    "ledger/jobs/cleanup.rs::blob_page_without_orphan#1::self .begin()": [1,"ledger"],
     "ledger/jobs/cleanup.rs::sweep_blobs#1::self .begin()": [1,"ledger"],
     "ledger/jobs/compact_issued.rs::save_issued_job_compact#1::self .begin()": [1,"ledger"],
     "ledger/jobs/compact_issued_batch.rs::drop#1::execute(& mut * connection , STRING)": [1,"transaction"],

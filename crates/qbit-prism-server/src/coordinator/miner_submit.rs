@@ -1144,9 +1144,13 @@ impl Coordinator {
         let revision = if let Some(lease) = &lease {
             // Re-reading only a revision here would pair a newer transaction
             // fence with the older balance digest checked by lease admission.
+            // The lease proves the publication it was taken for and no other
+            // (#979): work of any other publication is refused here under its
+            // own cause, even work of an earlier publication of this tip that
+            // kept its parent and payout revision.
             lease
                 .revision_for(&context.prepared)
-                .ok_or_else(|| protocol_error("stale-job", "stale job"))?
+                .ok_or_else(|| self.stale_job(StaleJobCause::PublishedLease))?
         } else {
             self.submit_ledger
                 .payout_revision()

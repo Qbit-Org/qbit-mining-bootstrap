@@ -55,13 +55,15 @@ Each run goes through four steps:
    succeeded. A save that fails only means the next run runs everything.
 4. **Record a failure.** `tree-marker-fail` runs when a same-repository pull
    request run that the marker did not skip has a job that reports `failure`
-   or `cancelled`, and the run itself was not cancelled; that includes a run
-   whose marker job failed or never finished. It saves the fail marker when
-   any job the pass marker stands for (one `jq` over `needs`, the jobs listed,
-   the marker job not among them) reports `failure` or `cancelled`. It runs
-   under `!cancelled()`, so a job reporting `cancelled` there is one GitHub
-   cancelled at its `timeout-minutes` (run 37689470607's PostgreSQL shard 1,
-   at 45 minutes, reported exactly that). The key is the marker job's when
+   or `cancelled`, and the run itself was not cancelled, by a person or by a
+   newer run of its pull request ("A `ci.yml` run that a newer one cancels",
+   below); that includes a run whose marker job failed or never finished. It
+   saves the fail marker when any job the pass marker stands for (one `jq`
+   over `needs`, the jobs listed, the marker job not among them) reports
+   `failure` or `cancelled`. It runs under `!cancelled()`, so a job reporting
+   `cancelled` there is one GitHub cancelled at its `timeout-minutes` (run
+   37689470607's PostgreSQL shard 1, at the 45 minutes that job then had,
+   reported exactly that). The key is the marker job's when
    that job succeeded and left a valid one, and is otherwise computed from the
    fail job's own checkout, so a failed checkout costs nothing in the usual
    case. It records the failure twice, in two stores: first an artifact
@@ -231,7 +233,7 @@ GitHub documents. GitHub's cache for this repository held no entries on
 | Check | In a run the marker skipped |
 |---|---|
 | Look up this tree's pass marker | success |
-| Lint, compile, and Compose validation; Rust tests; Rust formatting; Rust lints; Dependency audit; Dockerfile lint; Rust PRISM dual-writer scenarios (fast lane); Prove every Rust PRISM gated test executed; ckpool rejects observability live suite; Build lightweight Docker images; Build and smoke real qbitd image | skipped (a job-level `if`) |
+| Lint, compile, and Compose validation; Rust tests; Rust formatting; Rust lints; Dependency audit; Dockerfile lint; Rust PRISM dual-writer scenarios (fast lane); Build the Rust PRISM contracts' test binaries once; Prove every Rust PRISM gated test executed; ckpool rejects observability live suite; Build lightweight Docker images; Build and smoke real qbitd image | skipped (a job-level `if`) |
 | Python unit tests (shard 0 to 3); Rust PRISM PostgreSQL and multi-instance contracts (shard 0 to 3) | success, on a GitHub-hosted runner, every step skipped and no PostgreSQL service started |
 | Lint, compile, and test | success |
 | Deleted-test map names only open issues as gap owners (advisory) | runs as always |
@@ -260,7 +262,9 @@ skipped, and every other job it needs succeeded. A failure, a cancellation or
 any other skip fails it. When the marker did not skip the run, it requires
 every job to succeed, as it always has. The proof job reports skipped rather
 than proving anything, because the shards uploaded no gate manifest in that
-run: the proof is the run the marker names.
+run: the proof is the run the marker names. The job that builds the shards'
+test binaries is skipped at job level too: shards that skip every step need
+none.
 
 `squash-sign merge` reads each required context's check run on the head
 commit and accepts `success`, `neutral` or `skipped`, so it sees the same
@@ -269,6 +273,65 @@ result. No ruleset requires a status check today (`.github/rulesets/`).
 The marker does not stand for the advisory deleted-test-map job: it reads
 issue state, not the tree, so it never skips and its failure records no fail
 marker.
+
+## A `ci.yml` run that a newer one cancels
+
+`ci.yml` has a concurrency group. Which group a run is in, and whether a
+newer run can cancel it, depends only on its event:
+
+| Event | Group | Cancelled by a newer run |
+|---|---|---|
+| `pull_request` (opened, a push to the branch, reopened; a fork's too) | `ci-pr-<pull request number>` | yes, by the next run for the same pull request |
+| `push` to `main`, `1.x.x`, `2.x.x` or `3.x.x` | `ci-run-<run id>` | never |
+| `workflow_dispatch` | `ci-run-<run id>` | never |
+
+A pull request's runs share one group, named for its number and not for its
+branch, so no other pull request is in it. Every other run is alone in a group
+named for the run. A group per branch would not do for those, even without
+`cancel-in-progress`: GitHub keeps one run of a group going and at most one
+waiting, and reports the waiting one cancelled when a newer one arrives. A
+push run is therefore never cancelled and never waits, which
+`docs/releasing.md` needs: it refuses a release whose commit has a cancelled
+push run. A re-run is queued like a new run, so re-running an older run of a
+pull request while a newer one is going is expected to cancel the newer one
+(not tried here).
+
+A cancelled run says nothing about its tree: it is neither a pass nor a
+failure, and it records neither.
+
+- **No pass marker.** `tree-marker-save` has no status function in its `if`,
+  so GitHub starts it only when every job it needs succeeded, and a job that
+  was cancelled with its run did not. A run cancelled while that job is
+  already running had passed every job the marker stands for. A save job
+  stopped before its end reports `cancelled`, whether or not it got as far as
+  saving its key, and `decide` trusts only a marker whose save job concluded
+  success in the attempt that saved it: such an entry is refused, and as the
+  newest under its prefix it hides an older valid one until a full run of the
+  tree passes again. That costs full runs, never a false pass.
+- **No fail marker.** `tree-marker-fail` runs under `!cancelled()`, so it
+  does not start in a cancelled run. One that was already running belongs to
+  a run that had failed before it was cancelled, and whatever it saved before
+  it was stopped is a true record. A job that GitHub cancelled at its own
+  `timeout-minutes` is different: the run was not cancelled, the job reports
+  `cancelled`, and that is recorded as a failure of the tree, as before. What
+  a cancelled run that was failing leaves open is under "A failing run that a
+  newer run cancels".
+- **A failed aggregate check, on the commit it tested.** `Lint, compile, and
+  test` runs under `always()`. GitHub's
+  [workflow cancellation reference](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation)
+  says of a job in a run being cancelled: "If the condition evaluates to
+  `true`, the job will not get canceled. For example, the condition
+  `if: always()` would evaluate to true and the job continues to run." So it
+  still runs in a cancelled run, finds the jobs it needs cancelled and fails.
+  (That is GitHub's documented behaviour: when this was written no `ci.yml`
+  run with these jobs had been cancelled as a whole, so it had not been seen
+  here.) That check belongs to the run's own head
+  commit. After a push, that is the pull request's previous head: the pull
+  request's checks are those of its new head, which only the newer run
+  reports. After a reopen both runs tested the same commit, and it carries
+  the cancelled run's failed check and, once the newer run ends, that run's
+  check of the same name: as it already does when a pull request is reopened
+  after a run that failed.
 
 ## L3
 
@@ -349,7 +412,9 @@ plan's own timeout is 20 minutes, the marker steps' add up to 11).
   once in the repository:
   `gh label create run-full-ci --description "Run all CI even when this tree already passed"`.
   A forced run that passes saves its own marker; one that fails saves the
-  fail marker, and the tree never skips again in that pull request.
+  fail marker, and the tree never skips again in that pull request. One that
+  a newer run of the pull request cancels saves neither, so let a forced run
+  finish before pushing again.
 - **The salt**, for every pull request, without a commit: set the repository
   variable, for example
   `gh variable set TREE_PASS_SALT --body 2 -R Qbit-Org/qbit-mining-bootstrap`.
@@ -368,9 +433,10 @@ It never skips:
   composite actions under `.github/actions/`, the scripts or this mechanism;
 - when the base moved, which changes the merge result's tree;
 - after a full `ci.yml` run of the tree failed in this pull request, once that
-  run has finished: `ci.yml` has no concurrency group, so a run of the same
-  tree that decides while the failing run is still going can skip on an older
-  pass;
+  run has recorded it. A run records a failure in its last job, and a newer
+  run of the pull request cancels a run still going (above), so a failing run
+  that is cancelled first records nothing, and a run of the same tree can
+  then skip on an older pass ("A failing run that a newer run cancels");
 - when another pull request, open, closed or merged, ever had the same head
   branch, or when this pull request's timeline or issue events show its base
   retargeted (by hand or by GitHub, or a retarget GitHub could not make),
@@ -408,11 +474,12 @@ skips and everything runs as before; nothing else depends on it.
 ## What remains possible
 
 - **A newer entry that fails the checks hides a valid older one.** The prefix
-  lookup returns the newest entry under the prefix. A cancelled run cannot
-  save one, but anyone who can push to the pull request can save a fake one
-  from a changed workflow; `decide` then refuses it and the run runs
-  everything. That costs a full run, never a false pass. A fail marker saved
-  the same way does the same.
+  lookup returns the newest entry under the prefix. A run cancelled before
+  its save job started cannot save one. A run cancelled while that job was
+  running can leave one, and anyone who can push to the pull request can save
+  a fake one from a changed workflow; `decide` then refuses it and the run
+  runs everything. That costs a full run, never a false pass. A fail marker
+  saved from a changed workflow does the same.
 - **A changed workflow on this pull request's own base branch.** A vouching
   run is a run of this pull request (the only one from its head branch) whose
   head had this head's tree, so it ran the reviewed head merged with some
@@ -467,8 +534,9 @@ skips and everything runs as before; nothing else depends on it.
   pull request from the same branch, and that case would rest on the listing
   alone again. It was not tried on GitHub, as trying it creates an issue and a
   pull request.
-- **Runs that do not record a failure.** A run cancelled as a whole, or one
-  that failed only the advisory job, records no failure. Neither does a failed
+- **Runs that do not record a failure.** A run cancelled as a whole, by a
+  person or by a newer run of its pull request, or one that failed only the
+  advisory job, records no failure. Neither does a failed
   run whose fail job never got as far as its saves (the runner was lost, the
   job hit its timeout, or its key step failed, for one when the marker job
   left no key and the fallback checkout failed too), or whose two saves both
@@ -477,6 +545,30 @@ skips and everything runs as before; nothing else depends on it.
   record. A failure recorded for the same key from another scope (both lists
   are the whole repository's) also stops the skip: that only ever costs a
   run.
+- **A failing run that a newer run cancels.** This is the one case the
+  concurrency group adds. The fail job is a run's last, so a run with a job
+  already red, or one that was going to fail, is cancelled without a record
+  when a newer run of its pull request starts first. Mostly nothing is lost:
+  a tree with no pass marker has nothing to skip on, and its next run runs in
+  full. It matters only when all three of these hold:
+  - a pass marker for the tree already exists in this pull request;
+  - a later run of the same tree ran in full anyway (the `run-full-ci` label,
+    or a lookup or API error) and was failing, as it can on a check that
+    reads live state (`cargo deny`'s advisory database) or on a flaky test;
+  - another event for the pull request (a push, a reopen, the signed squash)
+    arrived before that run ended.
+
+  The cancelled run leaves no fail marker, so later runs of the tree skip on
+  the older pass. Without the group the failing run went on to its end and
+  recorded the failure, and only a run that decided in the meantime could
+  skip. `decide` cannot close this from what it reads (the marker's run, this
+  pull request's listing and events, the two fail records): none of them
+  shows a cancelled run of another id, and telling would take another read,
+  the list of the pull request's runs. One route is closed already: when the
+  full run is a re-run of the marker's own run, its aggregate still fails
+  under `always()` when it is cancelled, and `decide` refuses a marker whose
+  run's latest aggregate did not succeed. To be sure of a tree after a full
+  run of it was cancelled, apply `run-full-ci` and let that run finish.
 - **A recorded failure stays** for its tree, even if it was a flake, until the
   salt changes, both records are deleted by hand, or both are gone on their
   own. To clear one tree, delete the cache entry,
@@ -498,13 +590,24 @@ skips and everything runs as before; nothing else depends on it.
   cancel it. The skip cannot see that verdict, and a later tag promotes it if
   it is the newest. A full run of the squash push is overtaken the same way: a
   tag promotes whichever complete run of the tree uploaded its verdict last.
-  (`ci.yml`'s version of this is the fail marker's, under "It never skips".)
+  (In `ci.yml` a pull request has no second run in progress to overtake a
+  skip: the newer run cancels the older. What that leaves open is "A failing
+  run that a newer run cancels", above.)
   A run that had uploaded any verdict, even an incomplete one, before the skip
   decided refuses it, and so does this run's own earlier attempt's; an
   expired verdict is not seen.
 - **Anything outside the tree.** A marker says the tree passed once, on the
   runner images, action versions and external services of that run. A flaky
   test that passed once stays passed for that tree.
+- **A test that passed only on its second run.** A contract shard runs a
+  failed test once more, alone, and passes when it then passes, recording it
+  as `FLAKY` (docs/prism-integration-test-gate.md, "A failed test is run once
+  more"). The shard and its run report success, so the tree gets its pass
+  marker, and a later run of the same tree, the signed squash among them,
+  skips everything: the `FLAKY` record stays in the earlier run's log, summary
+  and annotation, and the skipped run shows none. Such a pass can hide a test
+  that fails because of what ran beside it (ordering, shared state, load): it
+  passes alone every time.
 
 ## Permissions
 
@@ -545,6 +648,10 @@ dispatch or fork), every check of the run a marker names and of the pull
 request, the fail marker, the aggregate's `jq` rule (run with `jq`), when a
 marker may be saved, and the wiring: every `ci.yml` job is skipped by the
 marker at job level, step by step (the matrix jobs), or deliberately not at
-all, and the save and fail jobs need all of them. They also run the marker
-steps' own `run:` scripts from both workflow files under bash, against a
-fixture repository and a fake `gh`.
+all, and the save and fail jobs need all of them. They evaluate `ci.yml`'s
+concurrency key for a pull request run, a push to each branch and a dispatch
+(which runs share a group, and which are never cancelled), hold a cancelled
+run to recording neither marker, hold this document to what the workflow
+says about its group, and require a timeout on every job. They also run the
+marker steps' own `run:` scripts from both workflow files under bash, against
+a fixture repository and a fake `gh`.

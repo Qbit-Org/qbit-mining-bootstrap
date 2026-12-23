@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub(super) mod block_solvers;
+mod older_binaries;
 mod online;
 mod partition;
 mod share_hashes;
@@ -27,7 +28,9 @@ pub(super) use table_locks::migrate_schema_committed;
 /// The schema migrations every native start requires, each checked on its
 /// own. Add every new migration file here and to the `required_versions`
 /// of `scripts/prism-recovery-evidence.sql`, whose export refuses the
-/// databases startup refuses. `Ledger::connect` refuses a
+/// databases startup refuses, and declare in `older_binaries.rs` whether a
+/// binary without it may run on a database that has it. `Ledger::connect`
+/// refuses a
 /// database missing any of them even without `initialize`, so a newer binary
 /// never reaches the claim path on a database it has not migrated, and a
 /// later number never hides an earlier gap: 007 landed after 008, 009 and 010. A migration this
@@ -128,6 +131,46 @@ const NATIVE_CAPABILITIES: &[(&str, i32)] = &[
     (
         share_hashes::PENDING_CAPABILITY,
         share_hashes::FENCE_SERVING,
+    ),
+    // #981: the database was personalised as a dual-writer node, by
+    // `node-identity set` or `node-identity repersonalise`. Like the fence
+    // above it describes a state, which each node's database will declare
+    // for itself. Nothing declares it yet, no migration and no command: a
+    // binary without this entry refuses a database that declares it, at
+    // connect and at migrate, and 3.1.0 to 3.1.3 are such binaries, the
+    // ones a pair rolls back to. It is understood from the release after
+    // 3.1.3 on, so that a later release can declare it at personalisation:
+    // from then on 3.0 is refused on a personalised database, and every
+    // release that has this entry, that one's rollback target included,
+    // still starts on it.
+    PERSONALISED_CAPABILITY,
+];
+
+/// The capability a database personalised as a dual-writer node will
+/// declare, at the value it will declare (#981). Declared nowhere yet: see
+/// its entry in `NATIVE_CAPABILITIES`, and declare it only in a release
+/// whose rollback target has that entry.
+pub(super) const PERSONALISED_CAPABILITY: (&str, i32) = ("dual_writer_personalised", 1);
+
+/// The capabilities of `NATIVE_CAPABILITIES` that no migration after 006
+/// declares, each with the place that declares it. A migration that
+/// declares one says so in `older_binaries.rs`, as `Fenced`; the two lists
+/// together are compared for equality with `NATIVE_CAPABILITIES` there, so a
+/// new capability names its declaring migration in that table or its
+/// declaring site here. Nothing reads this at runtime.
+#[cfg_attr(not(test), allow(dead_code))]
+const DECLARED_ELSEWHERE: &[(&str, &str)] = &[
+    (
+        "candidate_storage_version",
+        "migrations/006_source_schema.sql, below the range of `older_binaries.rs`",
+    ),
+    (
+        share_hashes::PENDING_CAPABILITY,
+        "share_hashes.rs, `declare_pending`: the transaction that creates migration 2's cursor",
+    ),
+    (
+        PERSONALISED_CAPABILITY.0,
+        "nothing yet: a later release's `node-identity` commands",
     ),
 ];
 
@@ -6605,6 +6648,157 @@ mod tests {
             error.contains("database declares share_hash_backfill_pending = 3, but this server understands share_hash_backfill_pending 1 to 2 only"),
             "{error}"
         );
+    }
+
+    /// The capability table release 3.1.3 shipped, the same in every release
+    /// from 3.0.0-rc.6 on: `NATIVE_CAPABILITIES` at the tag `v3.1.3`. A
+    /// record of that release, never edited to follow this build's table.
+    const RELEASE_3_1_3_CAPABILITIES: &[(&str, i32)] = &[
+        ("candidate_storage_version", 1),
+        ("candidate_offer_lifecycle", 1),
+        ("instance_offer_startup", 1),
+        ("candidate_orphan_disposition", 1),
+        ("chain_observation_epoch", 1),
+        ("candidate_claim_observed_lease", 1),
+        ("fanout_claim_observed_lease", 1),
+        ("block_submission_hold", 1),
+        ("share_hash_backfill_pending", 2),
+    ];
+
+    /// Every file under `directory`, at any depth.
+    fn files_at_any_depth(directory: &Path, files: &mut Vec<PathBuf>) {
+        let entries = std::fs::read_dir(directory)
+            .unwrap_or_else(|error| panic!("{}: {error}", directory.display()));
+        for entry in entries {
+            let path = entry
+                .unwrap_or_else(|error| panic!("{}: {error}", directory.display()))
+                .path();
+            if path.is_dir() {
+                files_at_any_depth(&path, files);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+
+    /// This build knows the capability a personalised dual-writer database
+    /// will declare, at 1, so it starts on a database a later release
+    /// declared it in. And nothing in this build declares it (#981): every
+    /// release before this one refuses a database that does, 3.1.0 to 3.1.3
+    /// among them, which a pair rolls back to. So no migration and no source
+    /// file but this one names it, by its text or by its constant. The
+    /// release that declares it changes this test on purpose.
+    #[test]
+    fn the_personalised_capability_is_known_and_declared_nowhere() {
+        assert_eq!(PERSONALISED_CAPABILITY, ("dual_writer_personalised", 1));
+        let known: Vec<(&str, i32)> = NATIVE_CAPABILITIES
+            .iter()
+            .copied()
+            .filter(|(name, _)| *name == "dual_writer_personalised")
+            .collect();
+        assert_eq!(known, [("dual_writer_personalised", 1)]);
+        refuse_unknown_capabilities(
+            &[("dual_writer_personalised".to_owned(), 1)],
+            NATIVE_CAPABILITIES,
+        )
+        .unwrap();
+
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        files_at_any_depth(&manifest.join("migrations"), &mut files);
+        files_at_any_depth(&manifest.join("src"), &mut files);
+        // The scan reads the places a declaration would be written in.
+        for read in [
+            "migrations/027_dual_writer_identity.sql",
+            "src/ledger/node_identity.rs",
+            "src/ledger/migration/share_hashes.rs",
+        ] {
+            assert!(
+                files.contains(&manifest.join(read)),
+                "the scan did not read {read}"
+            );
+        }
+        let naming: Vec<&Path> = files
+            .iter()
+            .filter(|path| {
+                let bytes = std::fs::read(path)
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                let text = String::from_utf8_lossy(&bytes);
+                text.contains("dual_writer_personalised")
+                    || text.contains("PERSONALISED_CAPABILITY")
+            })
+            .map(|path| path.strip_prefix(manifest).unwrap_or(path))
+            .collect();
+        assert_eq!(
+            naming,
+            [Path::new("src/ledger/migration.rs")],
+            "only the file that defines the personalised capability may name it until a release declares it: a declaration here would make 3.1.0 to 3.1.3 refuse the database"
+        );
+    }
+
+    /// A value above 1 is a later release's meaning of the capability,
+    /// which this build does not have: it refuses the database at connect
+    /// and at migrate, as it refuses any capability beyond what it
+    /// understands.
+    #[test]
+    fn a_personalised_capability_above_one_is_refused() {
+        let newer = [("dual_writer_personalised".to_owned(), 2)];
+        let error = refuse_unknown_capabilities(&newer, NATIVE_CAPABILITIES)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("database declares dual_writer_personalised = 2, but this server understands dual_writer_personalised 1 to 1 only"),
+            "{error}"
+        );
+    }
+
+    /// Why this build declares nothing: once a release declares the
+    /// capability, a binary without the name refuses the database at connect
+    /// and at migrate. 3.1.3's table has no such name, and neither has this
+    /// build's with the entry taken out, which is every table before it.
+    #[test]
+    fn every_release_before_this_one_refuses_a_declared_personalised_capability() {
+        let declared = [("dual_writer_personalised".to_owned(), 1)];
+        let error = refuse_unknown_capabilities(&declared, RELEASE_3_1_3_CAPABILITIES)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "database declares capability dual_writer_personalised = 1, which this server does not understand: a newer PRISM release wrote this database; upgrade the server before starting it here"
+        );
+        let earlier: Vec<(&str, i32)> = NATIVE_CAPABILITIES
+            .iter()
+            .copied()
+            .filter(|(name, _)| *name != "dual_writer_personalised")
+            .collect();
+        let error = refuse_unknown_capabilities(&declared, &earlier)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("database declares capability dual_writer_personalised = 1, which this server does not understand"),
+            "{error}"
+        );
+    }
+
+    /// Knowing the personalised capability excuses nothing declared beside
+    /// it: a name this build does not know is refused wherever it stands
+    /// among the rows.
+    #[test]
+    fn an_unknown_capability_is_still_refused_beside_the_personalised_one() {
+        let personalised = ("dual_writer_personalised".to_owned(), 1);
+        let unknown = ("sealed_share_pages".to_owned(), 1);
+        for rows in [
+            [personalised.clone(), unknown.clone()],
+            [unknown, personalised],
+        ] {
+            let error = refuse_unknown_capabilities(&rows, NATIVE_CAPABILITIES)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("database declares capability sealed_share_pages = 1, which this server does not understand"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
