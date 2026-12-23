@@ -1498,9 +1498,12 @@ pub fn build_prism_coinbase_request(
 ///    a sat.
 /// 3. Otherwise the block falls short: the standing balances hold less than
 ///    the miner value, or no account stands. Each standing account is paid
-///    its whole balance, which is more than its prorated share, and the pool
-///    fee output takes the rest of the miner value
-///    (`swept_dust_liability_sats`).
+///    its whole balance, and the pool fee output takes the rest of the miner
+///    value (`swept_dust_liability_sats`). Where step 2 dropped an account
+///    first, a standing account's balance is at least the share it was last
+///    prorated, and more unless a remainder sat brought that share up to
+///    the balance. Where the balances fell short at once, nothing was
+///    prorated: a share of the whole miner value would exceed the balance.
 ///
 /// An account that is not paid, because its balance is below the floor or
 /// because step 2 dropped it, keeps its whole balance as carry, this block's
@@ -2536,22 +2539,35 @@ pub fn build_audit_bundle_body_with_ctv_settlement_options_parallel(
 /// The fallback applies when all of this holds of the refused settlement:
 /// the coinbase output order is canonical, so the output policy pins nothing;
 /// the pool fee output is positive and in a fanout chunk; and it is one of
-/// the recipients the check refuses, which is to say its amount after its
-/// share of that chunk's fanout fee is below the payout floor, or the fee is
-/// at least the whole chunk. A refusal that is a miner's alone is left as it
-/// is.
+/// the recipients the check refuses in that chunk. The check works in
+/// rounds. In each it splits the chunk's fee over the recipients not yet
+/// refused and refuses every one whose amount less its share is below the
+/// payout floor, or all of them when the fee is at least what they hold
+/// together, until a round refuses nobody. So the fee output may be refused
+/// in the first round, or only once a miner of its chunk has been refused
+/// and the fee falls on fewer recipients. A refusal in which the fee output
+/// has no part, a miner's alone, is left as it is.
 ///
 /// The pool fee output is then a direct coinbase output, in the partition
 /// `pool-fee-first` order gives the same recipients: it takes one direct
 /// slot and is in no fanout chunk, whatever its amount, and the limits on
-/// direct outputs and on coinbase outputs hold. So a miner that would have
-/// had the last direct slot is paid through a fanout and bears its share of
-/// that fanout's fee, and the chunks after the fee output's place are cut
-/// anew. The whole check is run again on that partition, and the fallback is
-/// used only if it passes: no recipient is paid below the payout floor. When
-/// the limits cannot hold a direct fee output, or the check refuses the new
-/// partition for any recipient, `None` is returned and the first refusal
-/// stands.
+/// direct outputs and on coinbase outputs hold. So at most one miner that
+/// would have had a direct slot is paid through a fanout instead and bears
+/// its share of that fanout's fee, and the chunks are cut anew from the
+/// fanout recipients that result: those after the fee output's place move
+/// up, and a miner that gave up its slot joins at its own place, which can
+/// be before the fee output's.
+///
+/// The fallback is used only if the new partition passes two tests. The
+/// whole check is run again on it: no recipient is paid below the payout
+/// floor, the miner that gave up its slot included. And the partition lists
+/// the policy manifest's on-chain recipients as the manifest spells them,
+/// which is what a verifier requires of a bundle: the partition spells every
+/// program in lowercase hex, so a block that pays a program given in
+/// uppercase, the pool fee's or a miner's, is one no verifier accepts (that
+/// mismatch is recorded on #934), and the fallback does not build it. When
+/// the limits cannot hold a direct fee output, or either test fails, `None`
+/// is returned and the first refusal stands.
 ///
 /// Only the partition changes. The coinbase keeps canonical order with no
 /// pinned first output, so the fee output sits where its order key puts it
@@ -2575,7 +2591,7 @@ fn ctv_settlement_with_fee_output_direct(
     let is_fee_output = |recipient_id: &str, order_key: &str, p2mr_program_hex: &str| {
         recipient_id == pool_fee.recipient_id
             && order_key == pool_fee.order_key
-            && p2mr_program_hex.eq_ignore_ascii_case(&pool_fee.p2mr_program_hex)
+            && p2mr_program_hex == pool_fee.p2mr_program_hex
     };
     // A zero fee output is no recipient, so it is in no chunk.
     let chunk = refused.fanout_chunks.iter().find(|chunk| {
@@ -2621,9 +2637,38 @@ fn ctv_settlement_with_fee_output_direct(
         fee_output,
     )
     .ok()?;
+    if !settlement_partition_lists(&decision, settlement_recipients) {
+        return None;
+    }
     let fee_recipients =
         apply_ctv_fanout_fee_accounting(policy_manifest, &decision, fee_policy).ok()?;
     Some((decision, fee_recipients))
+}
+
+/// Whether a settlement partition lists exactly these recipients, each at
+/// its amount and spelled as given, between its direct outputs and its
+/// fanout chunks. A verifier's coverage check (`verify_ctv_settlement_bundle`)
+/// compares the bundle's partition with the policy manifest's on-chain
+/// recipients in this way.
+fn settlement_partition_lists(
+    decision: &SettlementModeDecision,
+    recipients: &[SettlementRecipient],
+) -> bool {
+    let mut listed = decision
+        .direct_recipients
+        .iter()
+        .chain(
+            decision
+                .fanout_chunks
+                .iter()
+                .flat_map(|chunk| &chunk.recipients),
+        )
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut expected = recipients.to_vec();
+    listed.sort_by(settlement_recipient_cmp);
+    expected.sort_by(settlement_recipient_cmp);
+    listed == expected
 }
 
 fn apply_ctv_fanout_fee_accounting(

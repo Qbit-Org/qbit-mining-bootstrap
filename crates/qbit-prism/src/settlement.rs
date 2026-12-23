@@ -209,10 +209,10 @@ pub fn select_settlement_mode_with_pinned_direct(
 }
 
 /// [`select_settlement_mode_with_pinned_direct`] for a pool fee output that
-/// the coinbase output policy does not pin: the builder's fallback when a
-/// fanout would leave that output below the payout floor (#934). The
-/// partition is the one a pin by the output policy gives; only the decision's
-/// reason differs, so that it says why the slot is taken.
+/// the coinbase output policy does not pin: the builder's fallback when the
+/// fanout fee check refuses that output in a fanout (#934). The partition is
+/// the one a pin by the output policy gives; only the decision's reason
+/// differs, so that it says why the slot is taken.
 pub(crate) fn select_settlement_mode_with_fee_output_direct(
     recipients: &[SettlementRecipient],
     direct_floor_sats: u64,
@@ -819,7 +819,7 @@ fn decision_reason(
             "{reason}; 1 direct settlement slot(s) pinned by the coinbase output policy"
         ),
         Some(PinnedDirectCause::FanoutFeeFallback) => format!(
-            "{reason}; 1 direct settlement slot(s) taken by the pool fee output, which the fanout fee would leave below the payout floor"
+            "{reason}; 1 direct settlement slot(s) taken by the pool fee output, which the fanout fee check refuses in a fanout"
         ),
     }
 }

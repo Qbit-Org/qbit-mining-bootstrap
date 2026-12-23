@@ -17,7 +17,7 @@ const REFUSAL: &str =
 /// What the decision's reason ends with when the fallback made the pool fee
 /// output direct.
 const FALLBACK_REASON: &str = "1 direct settlement slot(s) taken by the pool fee output, which \
-                               the fanout fee would leave below the payout floor";
+                               the fanout fee check refuses in a fanout";
 
 const FLOOR: u64 = 14_720;
 
@@ -235,6 +235,10 @@ struct Block {
     direct_floor_sats: u64,
     config: SettlementModeConfig,
     fee_policy: Option<FanoutFeeRatePolicy>,
+    /// Whether the pool fee's program, and the miners' programs, are given
+    /// in uppercase hex. The settlement spells every program in lowercase.
+    fee_program_in_uppercase: bool,
+    miner_programs_in_uppercase: bool,
 }
 
 fn config(
@@ -267,6 +271,8 @@ fn block(miners: &[(&str, u128, i128)]) -> Block {
         direct_floor_sats: 50_000,
         config: config(16, 2, 10),
         fee_policy: Some(FanoutFeeRatePolicy::new(1_000, 12_000)),
+        fee_program_in_uppercase: false,
+        miner_programs_in_uppercase: false,
     }
 }
 
@@ -291,6 +297,17 @@ impl Block {
         &Self::keys().1
     }
 
+    /// A miner's program: `a1` repeated for the first, `a2` for the second,
+    /// so that its hex has letters and uppercase is another spelling.
+    fn miner_program(&self, index: usize) -> String {
+        let program = program(0xa1 + index as u8);
+        if self.miner_programs_in_uppercase {
+            program.to_ascii_uppercase()
+        } else {
+            program
+        }
+    }
+
     fn window_weight(&self) -> u128 {
         self.miners
             .iter()
@@ -309,7 +326,7 @@ impl Block {
                 share_id: format!("share-{index}"),
                 miner_id: format!("m{order_key}"),
                 order_key: order_key.clone(),
-                p2mr_program_hex: program(index as u8 + 1),
+                p2mr_program_hex: self.miner_program(index),
                 share_difficulty: *weight,
                 network_difficulty: self.window_weight(),
                 template_height: 100,
@@ -339,7 +356,7 @@ impl Block {
             .map(|(index, (order_key, _, carried))| CarryForwardBalance {
                 recipient_id: format!("m{order_key}"),
                 order_key: order_key.clone(),
-                p2mr_program_hex: program(index as u8 + 1),
+                p2mr_program_hex: self.miner_program(index),
                 balance_sats: *carried,
             })
             .collect()
@@ -352,7 +369,11 @@ impl Block {
             fee_bps,
             recipient_id: "pool-fee".to_string(),
             order_key: self.fee_order_key.clone(),
-            p2mr_program_hex: program(FEE_PROGRAM),
+            p2mr_program_hex: if self.fee_program_in_uppercase {
+                program(FEE_PROGRAM).to_ascii_uppercase()
+            } else {
+                program(FEE_PROGRAM)
+            },
         });
         policy
     }
@@ -409,7 +430,10 @@ impl Block {
 
     /// The refusal of a block that does not build, which is the base's too.
     fn refused(&self) -> String {
-        let refusal = self.build().unwrap_err().to_string();
+        let refusal = match self.build() {
+            Ok(_) => panic!("built, where a refusal was expected: {self:?}"),
+            Err(refusal) => refusal.to_string(),
+        };
         assert_eq!(
             self.build_at_the_base().unwrap_err().to_string(),
             refusal,
@@ -851,6 +875,170 @@ fn a_fee_output_smaller_than_its_fanouts_fee_is_made_direct() {
     assert_eq!(fanouts(&body), vec![vec![("m01", 20_000, 161, 19_839)]]);
 }
 
+/// The pool fee's program given in uppercase hex, as a configuration may give
+/// it. The settlement spells every program in lowercase, the payout policy
+/// manifest keeps it as it was given, and the verifier compares the two as
+/// they are spelled, so no verifier accepts a CTV bundle with such a fee
+/// output (the mismatch is recorded on #934 and is not changed here). The
+/// fallback must not build what no verifier accepts: a block the base
+/// refuses stays refused.
+#[test]
+fn a_fee_program_in_uppercase_hex_leaves_the_block_refused_as_on_the_base() {
+    let fee_program_in_uppercase = |miners: &[(&str, u128, i128)], coinbase: u64, fee_bps: u16| {
+        let mut block = block(miners);
+        (block.coinbase, block.fee_bps) = (coinbase, Some(fee_bps));
+        block.fee_program_in_uppercase = true;
+        block
+    };
+    // 1,000 of dust swept at 0 bps, and a fee of 1,010 at 100 bps with
+    // nothing swept: with the program in lowercase the fallback builds both.
+    for (miners, coinbase, fee_bps) in [
+        ([("01", 99_000_u128, 0_i128), ("02", 1_000, 0)], 100_000, 0),
+        ([("01", 80_000, 0), ("02", 20_000, 0)], 101_010, 100),
+    ] {
+        let uppercase = fee_program_in_uppercase(&miners, coinbase, fee_bps);
+        assert_eq!(uppercase.refused(), REFUSAL);
+        let mut lowercase = uppercase.clone();
+        lowercase.fee_program_in_uppercase = false;
+        assert!(used_the_fallback(&lowercase.built()));
+    }
+
+    // With no fee output, a fee program in uppercase is in no bundle, and
+    // the block builds and verifies as on the base.
+    let no_fee_output =
+        fee_program_in_uppercase(&[("01", 80_000, 0), ("02", 20_000, 0)], 100_000, 0);
+    assert!(!used_the_fallback(&no_fee_output.built()));
+
+    // What the base builds it still builds, to the same bytes, although no
+    // verifier accepts it: 20,000 swept, which keeps the floor in its fanout.
+    let kept = fee_program_in_uppercase(
+        &[("01", 80_000, 0), ("02", 10_000, 0), ("03", 10_000, 0)],
+        100_000,
+        0,
+    );
+    let body = kept.build().unwrap();
+    assert_eq!(body, kept.build_at_the_base().unwrap());
+    assert_eq!(
+        verify_audit_parts(&body, &kept.shares(), &Block::ledger_key().public_key_hex())
+            .unwrap_err()
+            .to_string(),
+        "audit bundle mismatch in ctv_settlement_coverage"
+    );
+}
+
+/// The same for a miner's program in uppercase hex beside a pool fee program
+/// in lowercase: the fee output is spelled alike in the manifest and in the
+/// partition, the miner is not, and no verifier accepts the bundle. The
+/// block the base refuses stays refused.
+#[test]
+fn a_miners_program_in_uppercase_hex_leaves_the_block_refused_as_on_the_base() {
+    let mut miners_in_uppercase = block(&[("01", 99_000, 0), ("02", 1_000, 0)]);
+    miners_in_uppercase.miner_programs_in_uppercase = true;
+    assert_eq!(miners_in_uppercase.refused(), REFUSAL);
+
+    let mut lowercase = miners_in_uppercase.clone();
+    lowercase.miner_programs_in_uppercase = false;
+    assert!(used_the_fallback(&lowercase.built()));
+}
+
+/// The fallback's condition is the check's own verdict, not its first
+/// round. Here the fee output keeps the floor when the fanout's fee is split
+/// over both recipients of its chunk, and miner 04 does not; 04 is refused,
+/// the fee of 213 is then the fee output's alone, and the fee output is
+/// refused too. So the fee output is one of the recipients the check
+/// refuses, and the fallback applies. With the fee output direct, 04 shares
+/// a chunk with miner 05, keeps the floor, and the block builds.
+#[test]
+fn a_fee_output_the_check_refuses_only_after_a_miner_of_its_chunk_is_made_direct() {
+    // Two recipients a fanout and one direct slot; no amount reaches the
+    // direct floor. The fee output, 14,880 of dust swept, has the order key
+    // 03, between the miners.
+    let mut later_round = block(&[
+        ("01", 20_000, 0),
+        ("02", 20_000, 0),
+        ("04", 14_760, 0),
+        ("05", 1_000_000, 0),
+        ("06", 7_440, 0),
+        ("07", 7_440, 0),
+    ]);
+    later_round.fee_order_key = "03".to_string();
+    later_round.config = config(16, 1, 2);
+    later_round.direct_floor_sats = 10_485_760;
+
+    // The fee output's chunk on the base: the first round leaves the fee
+    // output 14,773 and miner 04 14,654; the check refuses both.
+    let recipient =
+        |recipient_id: &str, order_key: &str, byte: u8, amount_sats| SettlementRecipient {
+            recipient_id: recipient_id.to_string(),
+            order_key: order_key.to_string(),
+            p2mr_program_hex: program(byte),
+            amount_sats,
+        };
+    let chunk = [
+        recipient("pool-fee", "03", FEE_PROGRAM, 14_880),
+        recipient("m04", "04", 3, 14_760),
+    ];
+    assert_eq!(
+        allocate_proportional_fee_for_test(&chunk, 213),
+        vec![
+            ("pool-fee".to_string(), 14_773),
+            ("m04".to_string(), 14_654)
+        ]
+    );
+    let refused = apply_proportional_fanout_fee(&chunk, 213, FLOOR).unwrap();
+    assert!(refused.payable_recipients.is_empty());
+    assert_eq!(
+        refused
+            .carry_forward_recipients
+            .iter()
+            .map(|recipient| recipient.recipient_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["pool-fee", "m04"]
+    );
+
+    assert_eq!(
+        later_round.build_at_the_base().unwrap_err().to_string(),
+        REFUSAL
+    );
+    let body = later_round.built();
+    assert!(used_the_fallback(&body));
+    assert_eq!(direct(&body), vec![("pool-fee", 14_880)]);
+    assert_eq!(
+        fanouts(&body),
+        vec![
+            vec![("m01", 20_000, 107, 19_893), ("m02", 20_000, 106, 19_894)],
+            vec![("m04", 14_760, 3, 14_757), ("m05", 1_000_000, 210, 999_790)],
+        ]
+    );
+}
+
+/// What the fallback can cost a miner, at its bound. The fee output takes
+/// one direct slot, so at most one miner gives up its own, and the check run
+/// again leaves that miner the floor or refuses the block. At 1,000,000 sats
+/// per 1,000 weight a fanout of one recipient costs 134,000: a miner owed
+/// 148,720 pays all of it and keeps exactly the floor, and one owed a sat
+/// less keeps the block refused.
+#[test]
+fn a_miner_that_gives_up_its_direct_slot_keeps_the_floor_or_the_block_is_refused() {
+    let displaced = |owed: u128| {
+        let mut block = block(&[("01", 500_000, 0), ("02", owed, 0), ("03", 1_000, 0)]);
+        block.direct_floor_sats = 100_000;
+        block.fee_policy = Some(FanoutFeeRatePolicy::new(1_000_000, 10_000));
+        block
+    };
+    let at_the_bound = displaced(148_720);
+    assert_eq!(
+        at_the_bound.build_at_the_base().unwrap_err().to_string(),
+        REFUSAL
+    );
+    let body = at_the_bound.built();
+    assert!(used_the_fallback(&body));
+    assert_eq!(direct(&body), vec![("m01", 500_000), ("pool-fee", 1_000)]);
+    assert_eq!(fanouts(&body), vec![vec![("m02", 148_720, 134_000, FLOOR)]]);
+
+    assert_eq!(displaced(148_719).refused(), REFUSAL);
+}
+
 /// The case of #974, which the settlement of the payout policy builds and
 /// the base refused in the policy: at 100 bps and at 0 bps its fee output is
 /// below the floor, and the fallback makes it direct.
@@ -940,6 +1128,8 @@ fn random_block(rng: &mut SplitMix64) -> Block {
             7..=8 => Some(FanoutFeeRatePolicy::new(5_000, 12_000)),
             _ => Some(FanoutFeeRatePolicy::new(100_000, 10_000)),
         },
+        fee_program_in_uppercase: false,
+        miner_programs_in_uppercase: false,
     }
 }
 
@@ -1072,10 +1262,17 @@ fn assert_fallback(block: &Block, body: &AuditBundleBody) -> (bool, bool) {
         .any(|output| output.recipient_id == "pool-fee"
             && output.amount_sats == fee_output.amount_sats));
 
+    // At most one miner gives up a direct slot to the fee output.
     let gave_up_a_slot = chosen
         .direct_recipients
         .iter()
-        .any(|recipient| !decision.direct_recipients.contains(recipient));
+        .filter(|recipient| !decision.direct_recipients.contains(recipient))
+        .count();
+    assert!(
+        gave_up_a_slot <= 1,
+        "{gave_up_a_slot} miners gave up a slot"
+    );
+    let gave_up_a_slot = gave_up_a_slot == 1;
     let without_the_fee_output = |chunks: &[SettlementFanoutChunk]| {
         chunks
             .iter()
@@ -1176,10 +1373,29 @@ fn the_fallback_changes_only_blocks_the_base_refuses_and_builds_each_by_the_rule
                         &block.policy(),
                     )
                     .unwrap();
-                    seen.refused_with_the_fee_output_refused += usize::from(
-                        block.output_policy == CoinbaseOutputPolicy::Canonical
-                            && refused_fee_output(&block, &policy_manifest).2.is_some(),
-                    );
+                    if block.output_policy == CoinbaseOutputPolicy::Canonical {
+                        let (recipients, _, refused) = refused_fee_output(&block, &policy_manifest);
+                        if let Some(fee_output) = refused {
+                            // The fallback applied and was not used: the
+                            // limits cannot hold a direct fee output, or the
+                            // check refuses the partition with it direct.
+                            let with_it_direct = select_settlement_mode_with_pinned_direct(
+                                &recipients,
+                                block.direct_floor_sats,
+                                &block.config,
+                                Some(&fee_output),
+                            )
+                            .and_then(|pinned| {
+                                apply_ctv_fanout_fee_accounting(
+                                    &mut policy_manifest.clone(),
+                                    &pinned,
+                                    block.fee_policy.as_ref().unwrap(),
+                                )
+                            });
+                            assert!(with_it_direct.is_err(), "case {case_index}: {block:?}");
+                            seen.refused_with_the_fee_output_refused += 1;
+                        }
+                    }
                 }
             }
             (Ok(_), Err(now)) => {
