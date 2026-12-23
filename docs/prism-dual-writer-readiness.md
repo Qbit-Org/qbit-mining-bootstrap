@@ -158,11 +158,17 @@ current:
   itself after the last one died. In all these cases the two streams' lag
   keeps growing and is not reset, beside `peer_reachable` 1 and a shares lag
   that may be 0, until a pass takes the barrier. Under steady writes on the
-  peer they therefore read small values above 0 on some passes; a value that
-  keeps growing means the barrier was held at every pass since, as by a
-  transaction left open on the peer. A pass that takes the barrier on a peer
-  that has written no row of either stream yet has nothing to pull, and
-  reads 0.
+  peer they therefore read small values above 0 on some passes. What a value
+  that keeps growing means, with the peer reachable and not refused, depends
+  on the `lag_rows` beside it. Beside `lag_rows` 0, no pass since has both
+  taken the barrier and found nothing left, and the latest found it held, as
+  by a transaction left open on the peer. Beside `lag_rows` above 0, the
+  stream is behind (a landed block waits until the share mark covers its
+  window) or its rows fail to apply on this node, which its log says: `peer
+  sync could not apply a stream's next peer rows` at the first failure, and
+  an `ALERT` after 20 failed passes in a row. A pass that takes the barrier
+  on a peer that has written no row of either stream yet has nothing to
+  pull, and reads 0.
 - `qbit_prism_peer_sync_lag_rows{stream}` (and `lag_rows`) is what the last
   pass that read the stream saw on the peer and this node did not hold yet.
   While `qbit_prism_peer_sync_peer_reachable` is 0, while
@@ -173,9 +179,16 @@ current:
   0 rows for the whole outage, and its `lag_seconds` beside it shows how old
   that reading is.
 - `qbit_prism_peer_sync_peer_reachable` is 1 when the latest pass reached
-  the peer and read it without an error. It is 0 when neither path answered,
-  when the pass failed on the peer, and when the pass stopped at this
-  database's own identity check before it tried the peer.
+  the peer and read it without an error. It is 0 when the one path that pass
+  tried did not answer, when the pass ended with an error, on the peer or on
+  a statement against this node's own database, and when the pass stopped at
+  this database's own identity check before it tried the peer. Rows of one
+  stream that fail to apply here do not end the pass. A pass tries one path:
+  with a fallback configured, the pass after one that failed tries the other
+  path, and a sync on the fallback goes back to the first path every 30
+  seconds. So with the first path down and the fallback working, the gauge
+  reads 0 for one pass about every 30 seconds, and
+  `qbit_prism_peer_sync_failures_total{path="primary"}` counts each of them.
 
 ## Admission
 
@@ -388,7 +401,8 @@ non-owner serving miners" reads `qbit_prism_dual_writer_carry_owner == 0` with
   `qbit_prism_peer_sync_rollback_evidence` 1 on that pass and through the
   outage with the latch unset, alerts once, and reads 0 with the latch set
   when the peer confirms its own log, and the same after the documented
-  restore that clears the verification by hand.
+  restore that clears the verification by hand; a first start and a restart
+  that reach the peer log no rollback alert and read 0 on every pass.
 - Gated, `tests/dual_writer_peer_in_recovery.rs`: a fallback URL that names a
   hot standby of the peer's server is refused on every pass with no row
   pulled and no cursor moved; the peer's primary is accepted, and so is the
