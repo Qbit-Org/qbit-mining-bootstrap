@@ -6525,7 +6525,7 @@ Its limits:
 | Both databases migrated, old binaries on both nodes | Pulls again from the next pass. The old binaries carry every new column of the tables carried whole and none of the two fixed-list tables. |
 | One node's binaries replaced | Pulls: the two catalogs are the same, and the check compares nothing else. What else differs between the two releases is in the new release's notes; keep this state short. Each frontend runs its own sync, so a node's database is pulled into by the old rules until its last old frontend is gone. |
 | Binaries rolled back to an earlier 3.1 release | Pulls: the migration stays applied on both databases, and the earlier binary starts on it with the warning above. It carries by its own rules again: it copies and compares a column the newer release keeps local, the rows it pulls of the two fixed-list tables take the default, for good, in a column the newer release added to the list, and it neither compares nor pulls a copied table the newer release added. Where the two copies of a journal row or a prepared record differ in a column kept local, that is a conflict to the earlier binary, and a frontend whose own-log recovery meets it at start does not serve (the limits above); no release from 3.1.0 to 3.1.3 adds such a column. |
-| One database restored to a point before the migration | If the migration added a column to a table carried whole, every frontend whose binary carries that column refuses until both databases carry the same columns: the restored node's, and the peer's too unless its binary keeps the column local. Meanwhile a node restored onto a new timeline never becomes ready, and one restored on the same timeline (a filesystem or volume snapshot) serves at once without own-log recovery and issues keys the peer already holds, which nothing repairs later; a lost landed block is detected only if the node has landed another block since: stop every frontend of the node before the restore, and clear its verification and migrate the database that is behind before its first start. A restored carry owner's ledger still shows as owed the carried balances its lost blocks paid, and it pays them again unless every frontend of the node starts with `PRISM_CARRY_OWNER=false`: restore the node that is not the owner (above). If the migration added only a fixed-list column that the peer's binary lists, the peer's passes fail instead of refusing ([restoring a node](#restoring-a-node-from-its-own-backup)). |
+| One database restored to a point before a migration the other keeps | If the migration added a column to a table carried whole, every frontend whose binary carries that column refuses until both databases carry the same columns: the restored node's, and the peer's too unless its binary keeps the column local. Meanwhile a node restored onto a new timeline never becomes ready, and one restored on the same timeline (a filesystem or volume snapshot) serves at once without own-log recovery and issues keys the peer already holds, which nothing repairs later; a lost landed block is detected only if the node has landed another block since: stop every frontend of the node before the restore, and clear its verification and migrate the database that is behind before its first start. A restored carry owner's ledger still shows as owed the carried balances its lost blocks paid, and it pays them again unless every frontend of the node starts with `PRISM_CARRY_OWNER=false`: restore the node that is not the owner (above). If the migration added only a fixed-list column that the peer's binary lists, the peer's passes fail instead of refusing ([restoring a node](#restoring-a-node-from-its-own-backup)). |
 | A 3.0.0 or 3.0.0-rc.6 binary on either database | No check written for this case refuses it. Never start one (below). |
 
 **What the halt costs while it lasts.**
@@ -6620,16 +6620,19 @@ does not serve. A rollback restarts every frontend, so check the release's
 notes for such a column before rolling back; no release from 3.1.0 to 3.1.3
 adds one. The release's notes say what
 else returns with the earlier binary. There are no down-migrations, so a
-migration leaves one database only through a restore to a point before it
-([taking a migration back](#taking-a-migration-back)). That halts the sync.
+migration leaves one database only through a restore to a point before it.
+While the peer's database keeps the migration, that halts the sync.
 A node restored onto a new timeline is then not
 ready until its database is migrated again; one restored on the same timeline
 serves at once without own-log recovery, so every frontend of the node is
 stopped before the restore, and its verification is cleared and its database
 migrated before its first start
-([restoring a node](#restoring-a-node-from-its-own-backup)). On a carry owner,
-`PRISM_CARRY_OWNER=false` is always set on every frontend before that start
-too
+([restoring a node](#restoring-a-node-from-its-own-backup)). Where the
+peer's database never had the migration, the restore ends a halt instead,
+and the restored database is not migrated again while the peer's cannot be
+([taking a migration back](#taking-a-migration-back)). On a carry owner,
+`PRISM_CARRY_OWNER=false` is always set on every frontend before the first
+start after either restore
 ([which node gives way](#which-node-gives-way)).
 
 **Never start a 3.0.0 or 3.0.0-rc.6 binary on a personalised database,**
