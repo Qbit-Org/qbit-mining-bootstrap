@@ -314,22 +314,27 @@ Measured on 2026-12-22, from each job's start and end: in six runs before
 (51091128657 to 51115461368) the four shards took a median of 106.8 minutes
 together, and the slowest of them, which is also how long the shards kept a
 pull request waiting, 29.2; cargo's builds were 31 to 39 of those minutes a
-run. In the two runs of the jobs as they are now (51140067914 and
-51145217767) the build job and the four shards took 70.8 and 85.7 minutes
-together and the slowest job 17.6 and 23.7; the last shard ended 21.6 and
-29.6 minutes after the build job started, so the slower of the two kept a
-pull request waiting as long as before. Each shard's archive is 0.8 to 1.0
-GB, downloaded and unpacked in 20 to 62 seconds.
+run. In six runs of the jobs as they are now (51140067914, 51145217767,
+51163161643, 51171150353, 51178475349 and 51194042256) the build job and the
+four shards took 70.8 to 85.7 minutes together, 77.4 in the median, and the
+slowest job 17.6 to 24.2, 20.2 in the median. The last shard ended 21.6 to
+29.8 minutes after the build job started, 26.7 in the median: the two slowest
+runs kept a pull request waiting as long as before. Each shard's archive is
+0.8 to 1.1 GB, downloaded and unpacked in 20 to 79 seconds.
 
 ### A failed test is run once more
 
 When a command fails and its test binary ran to its end and listed the tests
 that failed, the shard runs each of them again after its last command: alone,
 by its exact name, in a new process, for at most the time its whole command
-took plus a minute. A retry that is out of time is stopped with its process
-group and with every process then found below it in another group; a daemon
-that has left the tree by then, as a PostgreSQL started through `pg_ctl` has,
-stays until the job ends. A test that then passes is recorded as `FLAKY` in
+took plus a minute, and no longer than the shard has left. The clock is read
+between every two pieces of its output copied to the log, so a retry that
+writes faster than it is copied is stopped at its time all the same; what it
+had written is copied for five seconds more, and a line counts the bytes that
+were not. A retry that is out of time is stopped with its process group and
+with every process then found below it in another group; a daemon that has
+left the tree by then, as a PostgreSQL started through `pg_ctl` has, stays
+until the job ends. A test that then passes is recorded as `FLAKY` in
 the log and in the job summary, with its binary and both results, and as a
 warning annotation on the run's page, and the shard passes. The first run's
 output stays in the log, and the command still counts as failed in the table

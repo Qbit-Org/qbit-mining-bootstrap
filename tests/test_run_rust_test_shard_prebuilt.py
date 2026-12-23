@@ -862,6 +862,12 @@ class PrebuiltTests(unittest.TestCase):
             self.assertEqual(main(["--build"]), 0)
             self.assertEqual(main(shard_arguments), 0)
             ran, asked = shard.run.call_count, shard.tool.call_count
+            # Edited, with nothing else to refuse the shard for: the files
+            # under target/ are as built. The edit is reason enough, with
+            # --unpacked and without it.
+            shard.checkout.changes = changes
+            self.assertEqual((stopped(shard_arguments), stopped(shard_arguments[:-1])), (2, 2))
+            self.assertEqual((shard.run.call_count, shard.tool.call_count), (ran, asked))
             # Edited after the build: the shard does not run the old binaries
             # for the new files, and does not give target/ a time later than
             # the edit, after which cargo would take the edit as built.
