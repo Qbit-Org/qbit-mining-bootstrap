@@ -5883,8 +5883,10 @@ frontend started since, and prove nothing
 Stop every frontend of the node, then restore the node's own backup. If the
 two databases' schema migrations differ, migrate the one that is behind
 before the restored node's frontends start (the end of this section says
-how). Then, after a restore that keeps the timeline, clear the verification
-(below). If the node is the carry owner, always set
+how). A restore that is to take a migration back has to end before that
+`migrate` ([taking a migration back](#taking-a-migration-back)). Then, after
+a restore that keeps the timeline, clear the verification (below). If the
+node is the carry owner, always set
 `PRISM_CARRY_OWNER=false` on every frontend first: it may have lost landings
 the peer had not pulled, as during a peer-sync halt, while a sync that
 succeeds was still catching up, where the peer passed a block by as a
@@ -5928,7 +5930,7 @@ What the restored node then does depends on the restore.
 After a restore that starts a new timeline, as pgBackRest's normal restore
 does, the timeline is rollback evidence, so the latch is not set without the
 peer either. A node restored that way while the sync is refused for differing
-columns, or to a backup from before a migration that gave its peer a column
+columns, or to a point before a migration that gave its peer a column
 on a table carried whole, never becomes ready by waiting. It logs
 `ALERT: rollback evidence: …; this node does not serve until the peer confirms
 its own log` once and `ALERT: the peer sync refuses this peer` every pass;
@@ -6013,6 +6015,60 @@ and a restored node on an older binary, whose list lacks the column, recovers
 its own log and serves while they fail. Migrating the restored database ends
 that too.
 
+<a id="taking-a-migration-back"></a>
+**A restore that takes a migration back.** Where the peer's database cannot
+be migrated and this node gives way
+([which node gives way](#which-node-gives-way)), the restore must end before
+this node's `migrate` committed. A restore through the WAL archive that is
+given no recovery target does not: pgBackRest's normal restore
+(`--type=default`) recovers to the end of the archive, the `migrate`
+included, whichever backup it starts from. The columns then still differ and
+the sync still refuses, so the node, which served until it was stopped for
+the restore, is on a new timeline and never becomes ready (above).
+
+Before the restore replaces the database, read when `migrate` recorded each
+version:
+
+```sql
+SELECT version, applied_at FROM qbit_prism_schema_migrations ORDER BY version;
+```
+
+`applied_at` is the database server's clock when the version was recorded. A
+migration that adds a column records its version in the transaction that
+adds the column, before that transaction commits. Take the earliest
+`applied_at` among the versions the peer's list lacks, and give the restore
+a target time just before it (PostgreSQL's `recovery_target_time`), written
+as PostgreSQL prints it, with its UTC offset. With pgBackRest that is
+`--type=time` and `--target=<time>`, with `--target-action=promote` so that
+recovery ends at the target. With the default action, `pause`, the server
+waits in recovery, where it can still hold the table locks of the unfinished
+`migrate`: a read of the migration list then waits behind them until
+`SELECT pg_wal_replay_resume();` ends recovery. The restore has to start
+from a backup that ended before the target, since PostgreSQL cannot recover
+to a time before the end of the backup it starts from. pgBackRest chooses
+such a backup itself for `--type=time` unless `--set` names one.
+
+When recovery has ended (`SELECT pg_is_in_recovery();` answers `f`), and
+before any frontend starts, read both databases' lists (below). The restored
+database's must hold no version that the peer's lacks. If it still holds
+one, the target was too late: start no frontend, and restore again with an
+earlier target, since recovery replays only forward. Migrating the peer,
+the advice below for that state, is what could not be done.
+
+Every row this node wrote after the target is lost unless the peer had
+pulled it; what the peer had pulled, own-log recovery brings back. The end
+of recovery starts a new timeline, which is rollback evidence, so the latch
+is unset and the node waits for the peer, as after any restore that starts
+one. With the same columns on both databases again, the first pass of each
+frontend that reads the peer recovers the node's own log and sets the latch,
+and the node is ready again. Start the frontends with the binary they ran
+before the `migrate`: one of the newer release refuses the restored database
+(below). If the node is the carry owner, this is a restore like any other:
+`PRISM_CARRY_OWNER=false` first, as at the head of this section.
+
+No such restore has been run against a pair, and none with pgBackRest: its
+options are given here as its documentation (2.60) describes them.
+
 Before the restored node's frontends start, read the migrations each database
 records:
 
@@ -6028,7 +6084,10 @@ An older binary, the kind that serves the peer's migrated database with only
 a warning, starts on the restored one, and waits or serves as above. If the
 restored database's list holds a version the peer's lacks, the peer's
 database is the one to migrate, with the newest release whose `migrate` has
-run on the restored one. Once both databases carry the same columns, the next
+run on the restored one, unless the restore was to take that version back:
+then it ended too late, and is run again
+([taking a migration back](#taking-a-migration-back)). Once both databases
+carry the same columns, the next
 pass of a node whose latch is unset recovers its own log and sets the latch.
 
 ### Rebuilding a node from its peer
@@ -6219,9 +6278,12 @@ An anti-wraparound vacuum is left to finish
 where it describes migration 027's table locks). Then migrate again.
 
 Do not restore the first database to take its migration back while the
-second `migrate` can still be made to succeed. That restore loses, for good,
-every row the first node wrote that its peer had not pulled: all of its rows
-since the halt began, and whatever was not yet pulled when it began. Among
+second `migrate` can still be made to succeed. That restore ends before the
+first node's `migrate`
+([taking a migration back](#taking-a-migration-back)) and loses, for good,
+every row the node wrote after that point that its peer had not pulled: all
+of its rows since the halt began, and what it wrote between that point and
+the halt's start that was not yet pulled. Among
 them are the shares its miners submitted in that time, and the landings of
 the blocks it found in that time, whose accruals are then never landed unless
 the peer held what it needs to adopt the block. If the second database cannot
@@ -6242,8 +6304,10 @@ if it does not succeed.
 
 <a id="which-node-gives-way"></a>
 **Which node gives way.** Let the node that is not the carry owner give way:
-[restore it](#restoring-a-node-from-its-own-backup) if its database was
-migrated first, [rebuild it](#rebuilding-a-node-from-its-peer) if second. For
+[restore it](#restoring-a-node-from-its-own-backup) to a point before its
+`migrate` ([taking a migration back](#taking-a-migration-back)) if its
+database was migrated first, [rebuild it](#rebuilding-a-node-from-its-peer)
+if second. For
 a carry owner that gives way all the same, or that any other restore or
 rebuild brings back, whatever the peer sync showed:
 
@@ -6461,7 +6525,7 @@ Its limits:
 | Both databases migrated, old binaries on both nodes | Pulls again from the next pass. The old binaries carry every new column of the tables carried whole and none of the two fixed-list tables. |
 | One node's binaries replaced | Pulls: the two catalogs are the same, and the check compares nothing else. What else differs between the two releases is in the new release's notes; keep this state short. Each frontend runs its own sync, so a node's database is pulled into by the old rules until its last old frontend is gone. |
 | Binaries rolled back to an earlier 3.1 release | Pulls: the migration stays applied on both databases, and the earlier binary starts on it with the warning above. It carries by its own rules again: it copies and compares a column the newer release keeps local, the rows it pulls of the two fixed-list tables take the default, for good, in a column the newer release added to the list, and it neither compares nor pulls a copied table the newer release added. Where the two copies of a journal row or a prepared record differ in a column kept local, that is a conflict to the earlier binary, and a frontend whose own-log recovery meets it at start does not serve (the limits above); no release from 3.1.0 to 3.1.3 adds such a column. |
-| One database restored from a backup taken before the migration | If the migration added a column to a table carried whole, every frontend whose binary carries that column refuses until both databases carry the same columns: the restored node's, and the peer's too unless its binary keeps the column local. Meanwhile a node restored onto a new timeline never becomes ready, and one restored on the same timeline (a filesystem or volume snapshot) serves at once without own-log recovery and issues keys the peer already holds, which nothing repairs later; a lost landed block is detected only if the node has landed another block since: stop every frontend of the node before the restore, and clear its verification and migrate the database that is behind before its first start. A restored carry owner's ledger still shows as owed the carried balances its lost blocks paid, and it pays them again unless every frontend of the node starts with `PRISM_CARRY_OWNER=false`: restore the node that is not the owner (above). If the migration added only a fixed-list column that the peer's binary lists, the peer's passes fail instead of refusing ([restoring a node](#restoring-a-node-from-its-own-backup)). |
+| One database restored to a point before the migration | If the migration added a column to a table carried whole, every frontend whose binary carries that column refuses until both databases carry the same columns: the restored node's, and the peer's too unless its binary keeps the column local. Meanwhile a node restored onto a new timeline never becomes ready, and one restored on the same timeline (a filesystem or volume snapshot) serves at once without own-log recovery and issues keys the peer already holds, which nothing repairs later; a lost landed block is detected only if the node has landed another block since: stop every frontend of the node before the restore, and clear its verification and migrate the database that is behind before its first start. A restored carry owner's ledger still shows as owed the carried balances its lost blocks paid, and it pays them again unless every frontend of the node starts with `PRISM_CARRY_OWNER=false`: restore the node that is not the owner (above). If the migration added only a fixed-list column that the peer's binary lists, the peer's passes fail instead of refusing ([restoring a node](#restoring-a-node-from-its-own-backup)). |
 | A 3.0.0 or 3.0.0-rc.6 binary on either database | No check written for this case refuses it. Never start one (below). |
 
 **What the halt costs while it lasts.**
@@ -6556,8 +6620,9 @@ does not serve. A rollback restarts every frontend, so check the release's
 notes for such a column before rolling back; no release from 3.1.0 to 3.1.3
 adds one. The release's notes say what
 else returns with the earlier binary. There are no down-migrations, so a
-migration leaves one database only through a restore to a backup taken before
-it. That halts the sync. A node restored onto a new timeline is then not
+migration leaves one database only through a restore to a point before it
+([taking a migration back](#taking-a-migration-back)). That halts the sync.
+A node restored onto a new timeline is then not
 ready until its database is migrated again; one restored on the same timeline
 serves at once without own-log recovery, so every frontend of the node is
 stopped before the restore, and its verification is cleared and its database
