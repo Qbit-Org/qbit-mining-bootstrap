@@ -941,6 +941,71 @@ fn a_miners_program_in_uppercase_hex_leaves_the_block_refused_as_on_the_base() {
     assert!(used_the_fallback(&lowercase.built()));
 }
 
+/// Pins what issue #934 records, as the settlement of #974 reaches it; it is
+/// not changed here, and whoever settles the spelling of programs changes
+/// this test. With the pool fee's program given in uppercase hex, a
+/// shortfall the payout policy settles has a positive fee output, and under
+/// CTV settlement no verifier accepts a bundle with such an output. Where
+/// that output stays in a fanout, or is direct by its amount, the block is
+/// built all the same: the base refused it in the payout policy, and this
+/// build's own verifier refuses the bundle. Where the output is small enough
+/// for the fanout fee check to refuse it, the fallback does not apply and
+/// the block is refused. A pool whose programs are in lowercase hex is not
+/// affected.
+#[test]
+fn issue_934_a_settled_shortfall_under_ctv_with_an_uppercase_fee_program_builds_a_bundle_no_verifier_accepts(
+) {
+    const SHORTFALL: &str = "on-chain payouts would exceed selected candidate balances: coinbase \
+                             value 100000 > selected candidate balance 90000";
+    let ledger_public_key_hex = Block::ledger_key().public_key_hex();
+    // The case of #974: A earns 90,000; B earns 10,000 and carries 5,000.
+    let settled = |coinbase: u64, fee_bps: u16, direct_floor_sats: u64| {
+        let mut block = block(&[("01", 9, 0), ("02", 1, 5_000)]);
+        (block.coinbase, block.fee_bps) = (coinbase, Some(fee_bps));
+        block.direct_floor_sats = direct_floor_sats;
+        block.fee_program_in_uppercase = true;
+        block
+    };
+
+    // At 2,000 bps the fee output is 35,000: in a fanout when outputs of
+    // 50,000 or more are direct, and direct by its amount when outputs of
+    // 20,000 or more are.
+    for (direct_floor_sats, fee_output_is_direct) in [(50_000, false), (20_000, true)] {
+        let uppercase = settled(125_000, 2_000, direct_floor_sats);
+        assert_eq!(
+            uppercase.build_at_the_base().unwrap_err().to_string(),
+            SHORTFALL
+        );
+        let body = uppercase.build().unwrap();
+        assert!(!used_the_fallback(&body));
+        assert_eq!(
+            direct(&body).contains(&("pool-fee", 35_000)),
+            fee_output_is_direct
+        );
+        assert_eq!(
+            verify_audit_parts(&body, &uppercase.shares(), &ledger_public_key_hex)
+                .unwrap_err()
+                .to_string(),
+            "audit bundle mismatch in ctv_settlement_coverage"
+        );
+
+        // The same block with the program in lowercase builds and verifies.
+        let mut lowercase = uppercase.clone();
+        lowercase.fee_program_in_uppercase = false;
+        assert!(!used_the_fallback(&lowercase.built()));
+    }
+
+    // At 0 bps the fee output is 10,000, which the fanout fee check
+    // refuses. The fallback does not build what no verifier accepts, so the
+    // block is refused, now by that check.
+    let small = settled(100_000, 0, 50_000);
+    assert_eq!(
+        small.build_at_the_base().unwrap_err().to_string(),
+        SHORTFALL
+    );
+    assert_eq!(small.build().unwrap_err().to_string(), REFUSAL);
+}
+
 /// The fallback's condition is the check's own verdict, not its first
 /// round. Here the fee output keeps the floor when the fanout's fee is split
 /// over both recipients of its chunk, and miner 04 does not; 04 is refused,
