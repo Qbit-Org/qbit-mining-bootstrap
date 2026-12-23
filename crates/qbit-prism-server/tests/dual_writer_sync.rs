@@ -5743,16 +5743,39 @@ impl std::io::Write for SyncLog {
     }
 }
 
+/// A capture of one thread's log lines, held until it is dropped.
+struct SyncLogCapture {
+    _default: tracing::subscriber::DefaultGuard,
+    /// A subscriber that listens to nothing; see [`SyncLog::capture`].
+    _second: tracing::Dispatch,
+}
+
 impl SyncLog {
     /// Capture this thread's log lines until the guard is dropped.
-    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+    ///
+    /// `tracing` decides once per log line, the first time any thread
+    /// reaches it, whether anything listens to it. While exactly one
+    /// subscriber is registered in the process it asks only the thread that
+    /// got there first, which in another test of this binary is a thread
+    /// with no subscriber: the line is then dropped on this thread as well,
+    /// for good, and a test that counts it counts none. With two registered
+    /// it asks each of them. So the capture registers a second one, which
+    /// listens to nothing, and then has every line met so far decided
+    /// again.
+    fn capture(&self) -> SyncLogCapture {
         let log = self.clone();
-        tracing::subscriber::set_default(
+        let default = tracing::subscriber::set_default(
             tracing_subscriber::fmt()
                 .with_writer(move || log.clone())
                 .with_ansi(false)
                 .finish(),
-        )
+        );
+        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::callsite::rebuild_interest_cache();
+        SyncLogCapture {
+            _default: default,
+            _second: second,
+        }
     }
 
     /// How many of the lines captured so far hold `text`.
