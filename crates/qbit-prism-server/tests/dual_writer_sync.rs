@@ -1912,12 +1912,14 @@ async fn archiving_on_either_node_never_keeps_a_healthy_nodes_latch_unset() -> R
 
 /// What one own-log recovery of a copy of `golden` did, its statements run
 /// through `through` with the one at `fails` cut off: the statements seen,
-/// how the pass ended, whether the latch is set after it, and how the next
-/// pass of the same frontend ended, with nothing failing.
+/// how the pass ended, whether the latch is set and whether the rollback
+/// gauge reads 1 after it, and how the next pass of the same frontend
+/// ended, with nothing failing.
 struct Recovered {
     seen: Vec<String>,
     pass: Result<PassReport>,
     latched: bool,
+    rollback_gauge_raised: bool,
     next: Result<PassReport>,
 }
 
@@ -1958,12 +1960,16 @@ async fn recover_a_copy(
         let latched = !metrics
             .render()
             .contains("qbit_prism_peer_sync_own_log_caught_up 0");
+        let rollback_gauge_raised = metrics
+            .render()
+            .contains("qbit_prism_peer_sync_rollback_evidence 1");
         let next = frontend.pass().await;
         restored.pool.close().await;
         Ok(Recovered {
             seen,
             pass,
             latched,
+            rollback_gauge_raised,
             next,
         })
     }
@@ -1986,9 +1992,10 @@ async fn recover_a_copy(
 /// database: the frontend's connections to its own database and to the peer
 /// go through a relay that cuts the connection at that statement. The test
 /// names none of them, so a statement added to the recovery later is failed
-/// too. After each, the latch is unset; and the same frontend's next pass
-/// ends as an undisturbed one does, so the failure left nothing behind (an
-/// open transaction on the peer connection among other things).
+/// too. After each, the latch is unset and the rollback gauge reads 1 (or
+/// the pass ended on a conflict it had recorded); and the same frontend's
+/// next pass ends as an undisturbed one does, so the failure left nothing
+/// behind (an open transaction on the peer connection among other things).
 ///
 /// Twice: a new share at a position the peer has scanned past and holds
 /// nothing at, found with the highest own share matching; and lost shares
@@ -2115,6 +2122,19 @@ async fn a_statement_that_fails_after_recovery_saw_a_difference_never_leaves_the
                         !failed.latched,
                         "statement {fails} of {last} ({statement}) failed after the recovery saw a \
                          difference at statement {shown}, and the latch is set: {:?}",
+                        failed.pass
+                    );
+                    // The node waits for the peer from here, and its rollback
+                    // gauge says so, unless the pass ended on a conflict it
+                    // had recorded: that wait is for an operator.
+                    ensure!(
+                        failed.rollback_gauge_raised
+                            || failed
+                                .pass
+                                .as_ref()
+                                .is_err_and(|error| format!("{error:#}").contains("diverged")),
+                        "statement {fails} of {last} ({statement}) failed after the recovery saw a \
+                         difference at statement {shown}, and the rollback gauge reads 0: {:?}",
                         failed.pass
                     );
                     ensure!(
@@ -5704,6 +5724,269 @@ async fn a_sync_mark_never_outlives_the_connection_it_was_read_on() -> Result<()
         })
         .await?;
         Ok(())
+    })
+    .await
+}
+
+/// The log lines this thread writes while a capture of it is held, for a
+/// test that counts the sync's alerts.
+#[derive(Clone, Default)]
+struct SyncLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SyncLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl SyncLog {
+    /// Capture this thread's log lines until the guard is dropped.
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        let log = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || log.clone())
+                .with_ansi(false)
+                .finish(),
+        )
+    }
+
+    /// How many of the lines captured so far hold `text`.
+    fn lines_with(&self, text: &str) -> usize {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .filter(|line| line.contains(text))
+            .count()
+    }
+}
+
+/// The log line of the alert the rollback gauge stands for.
+const ROLLBACK_ALERT: &str = "ALERT: rollback evidence";
+
+/// What a scrape says of a node's wait for the peer: the rollback gauge and
+/// the own-log latch. `when` labels the sample lines it prints, which a run
+/// with `--nocapture` shows.
+fn own_log_wait_reading(scrape: &str, when: &str) -> Result<(f64, f64)> {
+    let rollback = "qbit_prism_peer_sync_rollback_evidence";
+    let latch = "qbit_prism_peer_sync_own_log_caught_up";
+    println!(
+        "[rollback gauge] {when}: {} | {}",
+        sample_line(scrape, rollback)?,
+        sample_line(scrape, latch)?
+    );
+    Ok((
+        sample_value(scrape, rollback)?,
+        sample_value(scrape, latch)?,
+    ))
+}
+
+/// #972: a frontend whose own-log recovery found own rows missing and then
+/// lost the peer says so on the rollback gauge, for as long as it waits.
+///
+/// A is restored from a backup taken on the server and timeline its own log
+/// was last verified on (a restore that kept the timeline), and its frontend
+/// starts with B reachable. Recovery finds the shares A appended after the
+/// backup missing and takes them back; then its read of B's journal loses
+/// its connection, and B stays away. With `cleared_by_hand` the operator ran
+/// the restore's documented statement first, so recovery has no verification
+/// left to forget and logs no alert of its own for the missing rows.
+///
+/// On the pass whose peer read fails and on every pass while B is away:
+/// `qbit_prism_peer_sync_rollback_evidence` reads 1, the latch gauge reads
+/// 0, and the status the frontend publishes for readiness, its one input
+/// from the sync, never says the own log is caught up. The alert is logged
+/// once, not once a pass. When B answers again recovery completes, the
+/// latch is set and the gauge reads 0, where it always went back to 0. A
+/// restart without the peer after that, on a database with no rollback
+/// evidence, sets the latch at once and alerts nothing.
+async fn rollback_gauge_once_recovery_found_own_rows_missing(
+    raw: &str,
+    pair: &Pair,
+    cleared_by_hand: bool,
+) -> Result<()> {
+    append(&pair.a, &["e1", "e2"]).await?;
+    let (mut on_a, _) = sync(&pair.a, NodeIndex::A, &pair.b_url);
+    pass_until(&mut on_a, async |report| Ok(report.own_log_caught_up)).await?;
+    // The backup: A as it is now, its verification included.
+    let backup = FixtureDatabase::open(raw, "sync_backup_").await?;
+    let result = async {
+        pg_copy(&pair.a.pool, &backup).await?;
+        // A goes on, and B pulls what it appends.
+        append(&pair.a, &["l1", "l2"]).await?;
+        let (mut on_b, _) = sync(&pair.b, NodeIndex::B, &pair.a_url);
+        pass_until(&mut on_b, async |_| {
+            Ok(shares_of(&pair.b.pool, 0).await?.len() == 4)
+        })
+        .await?;
+        // A is restored from the backup: the later shares are gone, and the
+        // database shows the evidence of its last verification.
+        let restored = Ledger::connect(&backup.url, "node-a".into(), 8, true).await?;
+        let evidence = restored.lineage_evidence().await?;
+        let verified = async || {
+            Ok::<_, anyhow::Error>(
+                restored
+                    .node_lineage()
+                    .await?
+                    .and_then(|lineage| lineage.verified)
+                    .map(|(evidence, _)| evidence),
+            )
+        };
+        ensure!(shares_of(&restored.pool, 0).await?.len() == 2);
+        ensure!(
+            verified().await? == Some(evidence),
+            "the backup does not show the evidence it was verified on"
+        );
+        if cleared_by_hand {
+            // The statement of "Restoring a node from its own backup", as
+            // the ledger operations guide gives it.
+            sqlx::raw_sql(
+                "UPDATE qbit_prism_node_lineage \
+                 SET verified_system_identifier = NULL, verified_timeline = NULL, verified_at = NULL;",
+            )
+            .execute(&restored.pool)
+            .await?;
+        }
+        let log = SyncLog::default();
+        let _capture = log.capture();
+        let (mut frontend, metrics) = sync(&restored, NodeIndex::A, &pair.b_url);
+        let status = frontend.subscribe();
+        // The node waits for the peer, and says so.
+        let waits = |when: &str| {
+            let (rollback, latch) = own_log_wait_reading(&metrics.render(), when)?;
+            ensure!(
+                rollback == 1.0,
+                "{when}: the rollback gauge reads {rollback} while the node waits for the peer"
+            );
+            ensure!(
+                latch == 0.0 && !status.borrow().own_log_caught_up,
+                "{when}: the latch is set (gauge {latch}, status {:?})",
+                status.borrow()
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+
+        // B answers, and the session that reads its journal for A's recovery
+        // is ended inside that read, which comes after the shares.
+        let mut lock = pair.b.pool.begin().await?;
+        sqlx::raw_sql("LOCK TABLE qbit_prism_node_roles IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await?;
+        let locker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *lock)
+            .await?;
+        let (cut_short, ended) = tokio::join!(frontend.pass(), async {
+            let reader = blocked_by(
+                &pair.b.pool,
+                locker,
+                "SELECT COALESCE(jsonb_agg(to_jsonb(r) ORDER BY r.epoch)",
+            )
+            .await?;
+            sqlx::query("SELECT pg_terminate_backend($1)")
+                .bind(reader)
+                .execute(&pair.b.pool)
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        lock.rollback().await?;
+        ended?;
+        ensure!(
+            cut_short.is_err(),
+            "the recovery read a journal whose session was ended: {cut_short:?}"
+        );
+        // Recovery had found the own rows missing by then: it took the lost
+        // shares back, and no verification is left.
+        ensure!(shares_of(&restored.pool, 0).await?.len() == 4);
+        ensure!(verified().await?.is_none());
+        let missing_alerts = log.lines_with("ALERT: own rows the peer holds are missing here");
+        ensure!(
+            missing_alerts == usize::from(!cleared_by_hand),
+            "{missing_alerts} alerts for the missing own rows"
+        );
+        waits("the pass whose peer read failed")?;
+
+        // B goes away.
+        cut_database_off(&pair.a.pool, &pair.b_url).await?;
+        let outage = async {
+            for pass in 1..=3 {
+                let report = frontend.pass().await?;
+                ensure!(
+                    !report.reached_peer && !report.own_log_caught_up,
+                    "pass {pass} without the peer: {report:?}"
+                );
+                waits(&format!("pass {pass} without the peer"))?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        sqlx::query(&format!(
+            "ALTER DATABASE {} ALLOW_CONNECTIONS true",
+            database_of(&pair.b_url)?
+        ))
+        .execute(&pair.a.pool)
+        .await?;
+        outage?;
+        let alerts = log.lines_with(ROLLBACK_ALERT);
+        ensure!(alerts == 1, "{alerts} rollback alerts for one wait");
+
+        // B is back: recovery completes, and the gauge goes back to 0 with
+        // the latch.
+        let report = frontend.pass().await?;
+        ensure!(report.reached_peer && report.own_log_caught_up, "{report:?}");
+        let confirmed = own_log_wait_reading(&metrics.render(), "the peer confirmed the own log")?;
+        ensure!(
+            confirmed == (0.0, 1.0) && status.borrow().own_log_caught_up,
+            "{confirmed:?} {:?}",
+            status.borrow()
+        );
+        ensure!(verified().await? == Some(evidence));
+
+        // No rollback evidence now: a restart without the peer sets the
+        // latch from the database's own evidence and alerts nothing.
+        let (mut restarted, metrics) = sync(&restored, NodeIndex::A, &dead_url(&pair.b_url)?);
+        let report = restarted.pass().await?;
+        ensure!(!report.reached_peer && report.own_log_caught_up, "{report:?}");
+        let restart = own_log_wait_reading(&metrics.render(), "a restart without the peer")?;
+        ensure!(restart == (0.0, 1.0), "{restart:?}");
+        let alerts = log.lines_with(ROLLBACK_ALERT);
+        ensure!(
+            alerts == 1,
+            "{alerts} rollback alerts, one of them with no rollback evidence"
+        );
+        restored.pool.close().await;
+        Ok(())
+    }
+    .await;
+    backup.close(result).await
+}
+
+/// The wait after a restore that kept the timeline, which only recovery
+/// catches: see [`rollback_gauge_once_recovery_found_own_rows_missing`].
+#[tokio::test]
+async fn the_rollback_gauge_reads_1_once_recovery_found_own_rows_missing_and_lost_the_peer(
+) -> Result<()> {
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    pair(&raw, async |pair| {
+        rollback_gauge_once_recovery_found_own_rows_missing(&raw, pair, false).await
+    })
+    .await
+}
+
+/// The same wait after the documented restore, whose verification the
+/// operator cleared by hand before the frontend started.
+#[tokio::test]
+async fn the_rollback_gauge_reads_1_after_a_restore_cleared_by_hand_once_recovery_lost_the_peer(
+) -> Result<()> {
+    let Some(raw) = gate::database_url(gate::site!())? else {
+        return Ok(());
+    };
+    pair(&raw, async |pair| {
+        rollback_gauge_once_recovery_found_own_rows_missing(&raw, pair, true).await
     })
     .await
 }

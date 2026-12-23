@@ -231,6 +231,9 @@ pub struct PassReport {
 struct Latch {
     caught_up: bool,
     evidence: Option<LineageEvidence>,
+    /// A pass without the peer found this node waiting for it
+    /// ([`PeerSync::latch_without_peer`]) and alerted it: the rollback gauge
+    /// reads 1 from then until the latch is set.
     rollback_alerted: bool,
 }
 
@@ -721,9 +724,32 @@ impl PeerSync {
     }
 
     /// Without the peer, the latch is set unless this database shows
-    /// evidence of a rollback since its own log was last verified (D-17).
+    /// evidence of a rollback since its own log was last verified (D-17),
+    /// or own-log recovery has seen the own log differ from the peer's copy
+    /// of it and has not completed since (`own_log_in_doubt`). In both of
+    /// those the node waits for the peer and says so: the alert is logged
+    /// once and `rollback_alerted` raised, which the rollback gauge reads
+    /// until the latch is set.
     async fn latch_without_peer(&mut self) -> Result<()> {
-        if self.latch.caught_up || self.own_log_diverged || self.own_log_in_doubt {
+        if self.latch.caught_up || self.own_log_diverged {
+            return Ok(());
+        }
+        if self.own_log_in_doubt {
+            // What recovery saw is the evidence, whatever the database
+            // records: the verification may be forgotten already, have been
+            // cleared by hand before the start, or still stand because the
+            // statement that forgets it failed. So nothing is read here, the
+            // latch is never set, and the wait is alerted like any other
+            // (#972), from memory: no statement that can fail stands between
+            // a recovery cut short and its alert.
+            if !self.latch.rollback_alerted {
+                tracing::error!(
+                    "ALERT: rollback evidence: own-log recovery found this database's own log \
+                     differing from the peer's copy of it and has not completed since; this node \
+                     does not serve until the peer confirms its own log"
+                );
+                self.latch.rollback_alerted = true;
+            }
             return Ok(());
         }
         let now = self.ledger.lineage_evidence().await?;
