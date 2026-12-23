@@ -136,6 +136,12 @@ RETRY_LIMIT = 3
 # A test run again alone gets the seconds its whole command took, and this
 # much more: alone it cannot need longer than the binary that held it.
 RETRY_MARGIN_SECONDS = 60
+# A command stopped at its time limit may have written more than was copied
+# to the log by then. That much longer is it still copied; what is left after
+# that is counted and said, not copied: it wrote faster than the log takes it.
+DRAIN_SECONDS = 5
+# The most that is copied to the log between two looks at the clock.
+COPY_BYTES = 1 << 16
 # The status `cargo test` ends with when a test binary it ran reported failed
 # tests. Any other failing status is not a test's failure: cargo itself was
 # killed, or could not start.
@@ -464,7 +470,11 @@ def run_command(command: list[str], environment: dict[str, str], timeout: float 
     pipe, because a process the command leaves behind keeps a pipe open, and
     reading that pipe to its end would hold the shard up.
 
-    With a timeout the command runs in a process group of its own. When the
+    With a timeout the command runs in a process group of its own, and the
+    clock is read between every two pieces copied: a command that writes
+    faster than its output is copied does not put off the look at its time.
+    Once it is stopped, what it had written is copied for DRAIN_SECONDS more
+    and the rest is counted in a line of its own. When the
     time is up the whole group is killed, and with it every process then
     found below the command in another group: a server a test started in a
     session of its own. What is not found is a process that has left the
@@ -483,15 +493,17 @@ def run_command(command: list[str], environment: dict[str, str], timeout: float 
         # Opened for appending: every write lands at the end, whichever
         # process makes it.
         with open(path, "ab") as sink, open(path, "rb") as source:
-            def copy() -> None:
+            def copy(until: float | None = None) -> None:
                 """Copy what had been written when this was called, and no
-                more. A process that writes without pause, the command or one
-                it left behind, never lets the end of the file be reached; and
-                the command's time limit and its end are looked at only
-                between two copies."""
+                more, and with `until` stop at that time with the rest left
+                for the next copy. A process that writes without pause, the
+                command or one it left behind, never lets the end of the file
+                be reached, and one that writes faster than this copies makes
+                each copy longer than the last; the command's time limit and
+                its end are looked at only between two copies."""
                 end = os.fstat(source.fileno()).st_size
-                while source.tell() < end:
-                    chunk = source.read(min(1 << 16, end - source.tell()))
+                while source.tell() < end and (until is None or time.monotonic() < until):
+                    chunk = source.read(min(COPY_BYTES, end - source.tell()))
                     if not chunk:
                         return
                     chunks.append(chunk)
@@ -507,7 +519,7 @@ def run_command(command: list[str], environment: dict[str, str], timeout: float 
                         process.wait(timeout=0.1)
                         break
                     except subprocess.TimeoutExpired:
-                        copy()
+                        copy(None if timeout is None else started + timeout)
                         if timeout is not None and time.monotonic() - started >= timeout:
                             timed_out = True
                             break
@@ -531,9 +543,17 @@ def run_command(command: list[str], environment: dict[str, str], timeout: float 
                                 except ProcessLookupError:
                                     pass
                     process.wait()
-            copy()
+            # A command that ended by itself is copied to its last byte. One
+            # stopped at its limit has no more time than the drain's.
+            copy(time.monotonic() + DRAIN_SECONDS if timed_out else None)
+            left = os.fstat(source.fileno()).st_size - source.tell()
     finally:
         shutil.rmtree(directory, ignore_errors=True)
+    if timed_out and left > 0:
+        print(
+            f"{SHARD_PREFIX} the last {left} bytes this command wrote were not copied to the log: its time was up, and"
+            " it wrote faster than they could be copied", flush=True,
+        )
     return Outcome(
         process.returncode, b"".join(chunks).decode("utf-8", errors="replace"), time.monotonic() - started, timed_out,
     )

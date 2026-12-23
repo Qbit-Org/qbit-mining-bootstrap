@@ -952,16 +952,19 @@ class Shard:
     """One run of shard 0 of 1 of the fixture workspace."""
 
     def __init__(self, script: dict, arguments=(), environment=None, summary=True, prebuilt=False, prepare=None,
-                 out_of_time=(), unpacked=False, after=None) -> None:
+                 out_of_time=(), unpacked=False, after=None, took=None) -> None:
         """`script` maps a command's position (the retries follow the shard's
         commands) to what it does; the commands at `out_of_time` are reported
-        as stopped at their time limit, whatever they did. `prebuilt` builds
+        as stopped at their time limit, whatever they did, and those in `took`
+        as having taken that many seconds. `prebuilt` builds
         first and runs with --prebuilt, after `prepare`; `unpacked` adds
         --unpacked, as CI's shards run. `after` looks at the checkout once
         the run has ended, before it is removed."""
         metadata = fixture_metadata()
         self.expected = commands(metadata, 0, 1, {("core", "test")})
         self.environments: list[dict] = []
+        # The time limit each command was started with: None but for a retry.
+        self.limits: list[float | None] = []
         with shard_environment(metadata, durations=durations_document(), summary=summary, environment=environment) as shard:
             shard.tool.side_effect = lambda command, **options: mock.Mock(
                 returncode=0, stdout=cargo_messages(metadata, shard.root, command))
@@ -981,7 +984,9 @@ class Shard:
 
             def timed(command, environment, timeout=None):
                 outcome = ran(command, environment, timeout)
-                return dataclasses.replace(outcome, timed_out=shard.run.call_count - 1 in out_of_time)
+                self.limits.append(timeout)
+                at = shard.run.call_count - 1
+                return dataclasses.replace(outcome, timed_out=at in out_of_time, seconds=(took or {}).get(at, outcome.seconds))
 
             try:
                 with mock.patch.object(runner, "run_command", side_effect=timed):
@@ -1273,44 +1278,59 @@ class RetryTests(unittest.TestCase):
         self.assertEqual((len(shard.calls), shard.status), (COUNT + 1, 0))
         for arguments in (["--time-limit-minutes", "0"], ["--time-limit-minutes", "-1"]):
             self.assertEqual(Shard(script, arguments=arguments).status, "stopped with 2")
+        # A retry's own limit is the seconds its command took and a minute
+        # more; it gets less when the shard has less left. Its command took
+        # a thousand seconds, and the shard has five minutes in all.
+        shard = Shard(script, took={CONTRACT: 1000.0})
+        self.assertEqual(shard.limits, [None] * COUNT + [1060.0])
+        shard = Shard(script, took={CONTRACT: 1000.0}, arguments=["--time-limit-minutes", "5"])
+        self.assertEqual((shard.status, shard.limits[:COUNT]), (0, [None] * COUNT))
+        self.assertTrue(240 < shard.limits[COUNT] <= 300, shard.limits[COUNT])
+        self.assertEqual(len(shard.said(f"running {NAME} of {CONTRACT_KEY} (ordinary run) again, alone, for at most"
+                                        f" {shard.limits[COUNT]:.0f} s")), 1)
 
     def test_a_command_past_its_time_is_stopped_with_everything_it_started(self):
-        with tempfile.TemporaryDirectory() as directory:
-            child = Path(directory) / "child"
-            program = (
-                "import subprocess, sys, time\n"
-                "sleep = [sys.executable, '-c', 'import time; time.sleep(300)']\n"
-                # One in the command's own group, and one that takes a session
-                # of its own, as a server a test starts does.
-                "started = [subprocess.Popen(sleep), subprocess.Popen(sleep, start_new_session=True)]\n"
-                f"open({str(child)!r}, 'w').write(' '.join(str(child.pid) for child in started))\n"
-                "print('started', flush=True)\n"
-                "time.sleep(300)\n"
-            )
-            printed = io.StringIO()
-            clock = time.monotonic
+        nap = "import time; time.sleep(40)"
+        starter = ("import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', "
+                   f"{nap!r}], stdout=subprocess.DEVNULL).pid)")
+        program = (
+            "import subprocess, sys, time\n"
+            f"nap = [sys.executable, '-c', {nap!r}]\n"
+            # One in the command's own group; one that takes a session of its
+            # own, as a server a test starts does; and one whose starter has
+            # ended: nobody's child in the command's tree, and of its group.
+            "group, session = subprocess.Popen(nap), subprocess.Popen(nap, start_new_session=True)\n"
+            f"orphan = subprocess.run([sys.executable, '-c', {starter!r}], stdout=subprocess.PIPE, text=True).stdout\n"
+            "print('started', group.pid, session.pid, orphan.strip(), flush=True)\n"
+            "time.sleep(40)\n"
+        )
+        printed = io.StringIO()
+        clock, below = time.monotonic, runner.descendants
+        # A process of this test's, not of the command's: listed below the
+        # command as if one of its processes had ended and another taken its
+        # number. It did not start when that one did, and is left alone.
+        bystander = subprocess.Popen([sys.executable, "-c", nap])
 
-            def after_it_started() -> float:
-                # The command's time is up once its "started" has reached the
-                # log, however long the host took to get it there: by then it
-                # has started its own process and written down which. A limit
-                # in real seconds would be a guess at that.
-                return clock() + (10_000 if "started\n" in printed.getvalue() else 0)
+        def after_it_started() -> float:
+            # The command's time is up once its "started" has reached the
+            # log, however long the host took to get it there: by then it
+            # has started its processes and said which. A limit in real
+            # seconds would be a guess at that.
+            return clock() + (10_000 if "started " in printed.getvalue() else 0)
 
-            started = clock()
-            with contextlib.redirect_stdout(printed), mock.patch.object(runner.time, "monotonic", after_it_started):
+        try:
+            with contextlib.redirect_stdout(printed), mock.patch.object(runner.time, "monotonic", after_it_started), \
+                    mock.patch.object(runner, "descendants",
+                                      lambda root: below(root) + [(bystander.pid, "when another process started")]):
                 outcome = run_command([sys.executable, "-c", program], dict(os.environ), timeout=5_000)
-            self.assertLess(clock() - started, 120)
             self.assertEqual((outcome.timed_out, outcome.status), (True, -9))
             # What it printed before it was stopped was copied to the log and kept.
-            self.assertEqual((outcome.output, printed.getvalue()), ("started\n", "started\n"))
-            # The processes it started are gone too, the one in its group and
-            # the one in a session of its own: no longer there, or dead and
-            # not yet collected. One can vanish between two looks at it.
-            started_by_it = [int(pid) for pid in child.read_text().split()]
-            self.assertEqual(len(started_by_it), 2)
+            self.assertEqual(outcome.output, printed.getvalue())
+            started_by_it = [int(pid) for pid in outcome.output.split()[1:]]
+            self.assertEqual(len(started_by_it), 3)
 
             def gone(pid: int) -> bool:
+                # No longer there, or dead and not yet collected. It can vanish between two looks at it.
                 try:
                     return "\nState:\tZ" in Path(f"/proc/{pid}/status").read_text()
                 except (FileNotFoundError, ProcessLookupError):
@@ -1322,53 +1342,56 @@ class RetryTests(unittest.TestCase):
                 time.sleep(0.05)
             else:
                 self.fail("a process the command started outlived it")
-            # A process is told from a later one of its number by when it started.
-            self.assertIsNotNone(runner.process_born(os.getpid()))
-            self.assertEqual(runner.process_born(os.getpid()), runner.process_born(os.getpid()))
-            self.assertNotIn(os.getpid(), [pid for pid, _ in runner.descendants(os.getpid())])
+            self.assertIsNone(bystander.poll())
+            self.assertFalse(gone(bystander.pid))
+        finally:
+            bystander.kill()
+            bystander.wait()
 
-    def test_a_command_that_prints_without_pause_is_still_stopped_at_its_time(self):
-        # It writes a little all the time, and the log it is copied to is
-        # slower than it writes: there is always more to copy. Its time is up
-        # all the same. It ends by itself after a while, so that a runner
-        # that does not stop it fails this test instead of holding it up.
-        program = ("import os, time\nend = time.monotonic() + 20\n"
-                   "while time.monotonic() < end:\n    os.write(1, b'x')\n    time.sleep(0.001)\n")
-        printed = io.StringIO()
+    def test_a_retry_that_writes_faster_than_its_output_is_copied_is_stopped_at_its_time(self):
+        # Four thousand bytes at once, into a log that takes a hundredth of a
+        # second for each by a clock that nothing but this copying moves: no
+        # real second is counted, and none before the command has written.
+        # Its ten seconds are up a thousand bytes in, a hundred at a time.
+        clock = types.SimpleNamespace(now=0.0, copied=0)
 
-        def slow_log(data: bytes) -> None:
-            time.sleep(0.005)
-            printed.write(data.decode("utf-8"))
+        def log(data: bytes) -> None:
+            clock.now += 0.01 * len(data)
+            clock.copied += len(data)
 
-        started = time.monotonic()
-        with mock.patch.object(runner, "echo", slow_log):
-            outcome = run_command([sys.executable, "-c", program], dict(os.environ), timeout=1.0)
+        said = io.StringIO()
+        program = "import os, time\nos.write(1, b'x' * 4000)\ntime.sleep(40)\n"
+        with mock.patch.object(runner, "echo", log), mock.patch.object(runner.time, "monotonic", lambda: clock.now), \
+                mock.patch.object(runner, "COPY_BYTES", 100), contextlib.redirect_stdout(said):
+            outcome = run_command([sys.executable, "-c", program], dict(os.environ), timeout=10)
         self.assertEqual((outcome.timed_out, outcome.status), (True, -9))
-        self.assertLess(time.monotonic() - started, 15)
-        # What it wrote until then was copied, all of it, and nothing else.
-        self.assertEqual(outcome.output, printed.getvalue())
-        self.assertEqual(set(outcome.output), {"x"})
-        # A command with no time limit that has ended, and left behind a
-        # process that goes on writing to the same output: the command's end
-        # is not held up by what that process still writes.
-        with tempfile.TemporaryDirectory() as directory:
-            left = Path(directory) / "left"
-            parent = ("import subprocess, sys\n"
-                      f"left = subprocess.Popen([sys.executable, '-c', {program!r}])\n"
-                      f"open({str(left)!r}, 'w').write(str(left.pid))\n"
-                      "print('ended', flush=True)\n")
-            printed = io.StringIO()
-            started = time.monotonic()
-            try:
-                with mock.patch.object(runner, "echo", slow_log):
-                    outcome = run_command([sys.executable, "-c", parent], dict(os.environ))
-                self.assertEqual((outcome.timed_out, outcome.status), (False, 0))
-                self.assertLess(time.monotonic() - started, 15)
-                self.assertIn("ended\n", outcome.output)
-            finally:
-                # The test's own tidying: the process it had the command leave behind.
-                with contextlib.suppress(OSError, ValueError):
-                    os.kill(int(left.read_text()), 9)
+        # Stopped at its limit, with what it had written copied for the five
+        # seconds after and no longer: five hundred bytes more, and the rest
+        # counted. Not the forty seconds all of it would take.
+        self.assertEqual((clock.copied, outcome.output), (1500, "x" * 1500))
+        self.assertEqual(said.getvalue(), "rust-test-shard: the last 2500 bytes this command wrote were not copied to the"
+                                          " log: its time was up, and it wrote faster than they could be copied\n")
+
+    def test_a_command_that_has_ended_is_not_held_by_a_process_it_left_writing(self):
+        # The process it leaves writes a byte a millisecond to the same
+        # output, into a log slower than that: there is always more to copy.
+        writer = ("import os, time\nend = time.monotonic() + 40\n"
+                  "while time.monotonic() < end:\n    os.write(1, b'x')\n    time.sleep(0.001)\n")
+        program = ("import subprocess, sys\n"
+                   f"print('ended', subprocess.Popen([sys.executable, '-c', {writer!r}]).pid, flush=True)\n")
+        left = None
+        try:
+            with mock.patch.object(runner, "echo", lambda data: time.sleep(0.005)):
+                outcome = run_command([sys.executable, "-c", program], dict(os.environ))
+            left = int(outcome.output.split()[1].rstrip("x"))
+            # The command's end was seen while that process was still at it:
+            # nothing waited for it, however long the host takes over anything.
+            self.assertNotIn("\nState:\tZ", Path(f"/proc/{left}/status").read_text())
+            self.assertEqual((outcome.timed_out, outcome.status, outcome.output.split()[0]), (False, 0, "ended"))
+        finally:
+            if left is not None:
+                with contextlib.suppress(OSError):
+                    os.kill(left, 9)
 
     def test_a_commands_output_is_copied_in_order_and_returned(self):
         program = ("import sys\nprint('one', flush=True)\nprint('two', file=sys.stderr, flush=True)\n"
