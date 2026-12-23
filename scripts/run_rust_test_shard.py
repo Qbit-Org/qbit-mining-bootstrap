@@ -150,7 +150,7 @@ PREBUILT_PATH = ROOT / "target" / "prism-test-binaries.json"
 # Builds that tests start themselves, with the cargo that built them, and
 # expect to find done: build_server() in crates/qbit-prism-load/tests (seven
 # files, one command). --build runs each, so a shard that compiles nothing
-# still finds it fresh; tests/test_run_rust_test_shard.py reads the commands
+# still finds it fresh; tests/test_run_rust_test_shard_prebuilt.py reads the commands
 # out of the test sources and fails when one is not listed here.
 TEST_TIME_BUILDS = [
     ["cargo", "build", "--locked", "-p", "qbit-prism-load", "-p", "qbit-prism-server", "--bin", "qbit-prism-server"],
