@@ -361,6 +361,12 @@ pub struct PoolFeeManifest {
     /// credited to the fee recipient's own program.
     #[serde(default)]
     pub earned_pool_fee_sats: u64,
+    /// Miner value this output holds for the accounts the block did not pay:
+    /// what they earned in it, less the part that paid the standing
+    /// accounts' carried balances. Those accounts keep it as carry, so it is
+    /// what the block added to the carried balances. It is not only dust:
+    /// it includes the block's gross of an account whose balance reaches the
+    /// floor when its share of the block did not (#822, #974).
     #[serde(default)]
     pub swept_dust_liability_sats: u64,
     pub amount_sats: u64,
@@ -1469,6 +1475,50 @@ pub fn build_prism_coinbase_request(
     Ok((request, window))
 }
 
+/// Settles one block: what each payout program is paid in its coinbase and
+/// what it carries to the next block.
+///
+/// The pool fee takes `fee_bps` of the coinbase and the gross of any window
+/// work on its own program. What is left, the miner value, is split over the
+/// other programs by window weight: each one's gross. An account's balance
+/// is what it carried in plus that gross.
+///
+/// Who is paid, as the pool operator settled it on 2026-12-23 (#974):
+///
+/// 1. The accounts whose balance reaches the floor stand. None does when the
+///    miner value itself is below the floor, as work on the fee program can
+///    leave it.
+/// 2. While the standing balances together hold at least the miner value,
+///    it is prorated over them by balance. If every share reaches the
+///    floor, each standing account is paid its share, which is never more
+///    than its balance, and nothing is swept. Otherwise every account whose
+///    share is below the floor stops standing and this step runs again. A
+///    share only grows as accounts leave, except by the one sat a remainder
+///    hands out, so a later round drops only an account that stood on such
+///    a sat.
+/// 3. Otherwise the block falls short: the standing balances hold less than
+///    the miner value, or no account stands. Each standing account is paid
+///    its whole balance, and the pool fee output takes the rest of the miner
+///    value (`swept_dust_liability_sats`). Where step 2 dropped an account
+///    first, a standing account's balance is at least the share it was last
+///    prorated, and more unless a remainder sat brought that share up to
+///    the balance. Where the balances fell short at once, nothing was
+///    prorated: a share of the whole miner value would exceed the balance.
+///
+/// An account that is not paid, because its balance is below the floor or
+/// because step 2 dropped it, keeps its whole balance as carry, this block's
+/// gross included. So in every block that builds, the outputs sum to the
+/// coinbase value, no miner output is below the floor, no account is paid
+/// more than its balance, and the carried balances grow by exactly what was
+/// swept.
+///
+/// Step 3 needs a pool fee, at any rate: at 0 bps its output holds the swept
+/// value alone. With no fee policy nothing can take the rest and the block
+/// is refused, with `NoOnchainRecipients` when no account stands and
+/// `PayoutExceedsCandidateBalance` otherwise. Before the settlement a
+/// shortfall that step 2 produced was refused the same way beside a pool fee
+/// too, unless work on the fee program was in the window (#822), and a
+/// verifier from before it still refuses such a block's bundle so.
 pub fn apply_payout_policy(
     reward_manifest: &PrismRewardManifest,
     prior_balances: &[CarryForwardBalance],
@@ -1589,63 +1639,34 @@ pub fn apply_payout_policy(
         })
         .collect::<Result<Vec<_>, PrismError>>()?;
 
-    let mut onchain_amounts = Vec::new();
-    let eligible_indices = eligible_onchain_accounts(&accounts, min_output_sats);
     // The miner value is at least the floor (checked above) until work on the
     // fee program takes its share. Below the floor no miner output can be
-    // emitted, so the pool fee sweeps it as when no balance reaches the floor.
-    if eligible_indices.is_empty() || miner_payout_value_sats < min_output_sats {
-        if pool_fee.is_none() {
-            return Err(PrismError::NoOnchainRecipients);
-        }
-        add_swept_dust_to_pool_fee(&mut pool_fee, miner_payout_value_sats)?;
+    // emitted, so no account stands.
+    let selection = if miner_payout_value_sats < min_output_sats {
+        OnchainSelection::Short(Vec::new())
     } else {
-        let eligible_candidate_sum = selected_candidate_balance_sum(&accounts, &eligible_indices)?;
-        if eligible_candidate_sum < u128::from(miner_payout_value_sats) {
-            if pool_fee.is_none() {
-                return Err(PrismError::PayoutExceedsCandidateBalance {
-                    coinbase_value_sats: miner_payout_value_sats,
-                    selected_candidate_balance_sats: eligible_candidate_sum,
-                });
-            }
-            onchain_amounts = pay_in_full_and_sweep(
-                &accounts,
-                eligible_indices,
-                miner_payout_value_sats,
-                &mut pool_fee,
-            )?;
-        } else {
-            match select_onchain_accounts(&accounts, miner_payout_value_sats, min_output_sats)? {
-                // Work on the fee program leaves a small miner value beside
-                // unchanged carries, so dropping the accounts whose share fell
-                // below the floor can leave too little to carry it. That is
-                // settled as when the eligible balances fall short, instead
-                // of failing each build while the work is in the window.
-                OnchainSelection::Short(standing) if fee_program_gross_sats > 0 => {
-                    onchain_amounts = pay_in_full_and_sweep(
-                        &accounts,
-                        standing,
-                        miner_payout_value_sats,
-                        &mut pool_fee,
-                    )?;
-                }
-                selection => {
-                    let emitted_indices = selection.covering(&accounts, miner_payout_value_sats)?;
-                    let policy_weights = emitted_indices
-                        .iter()
-                        .map(|index| WeightedEntitlement {
-                            recipient_id: accounts[*index].recipient_id.clone(),
-                            order_key: accounts[*index].order_key.clone(),
-                            p2mr_program_hex: accounts[*index].p2mr_program_hex.clone(),
-                            weight: accounts[*index].candidate_balance_sats as u128,
-                        })
-                        .collect::<Vec<_>>();
-                    onchain_amounts =
-                        allocate_weighted_amounts(miner_payout_value_sats, &policy_weights)?;
-                }
-            }
+        select_onchain_accounts(&accounts, miner_payout_value_sats, min_output_sats)?
+    };
+    let onchain_amounts = match selection {
+        // The shortfall, settled when a pool fee output can take the rest
+        // (#974) and refused otherwise.
+        OnchainSelection::Short(standing) if pool_fee.is_some() => {
+            pay_in_full_and_sweep(&accounts, standing, miner_payout_value_sats, &mut pool_fee)?
         }
-    }
+        selection => {
+            let emitted_indices = selection.covering(&accounts, miner_payout_value_sats)?;
+            let policy_weights = emitted_indices
+                .iter()
+                .map(|index| WeightedEntitlement {
+                    recipient_id: accounts[*index].recipient_id.clone(),
+                    order_key: accounts[*index].order_key.clone(),
+                    p2mr_program_hex: accounts[*index].p2mr_program_hex.clone(),
+                    weight: accounts[*index].candidate_balance_sats as u128,
+                })
+                .collect::<Vec<_>>();
+            allocate_weighted_amounts(miner_payout_value_sats, &policy_weights)?
+        }
+    };
 
     for (entitlement, amount_sats) in onchain_amounts {
         if amount_sats < min_output_sats {
@@ -2351,14 +2372,27 @@ pub fn build_audit_bundle_body_with_ctv_settlement_options_parallel(
                 &settlement_config,
                 pinned_settlement_recipient.as_ref(),
             )?;
-            let fee_recipients = if let Some(fee_policy) = ctv_fanout_fee_policy.as_ref() {
-                apply_ctv_fanout_fee_accounting(
+            let (settlement_decision, fee_recipients) = match ctv_fanout_fee_policy.as_ref() {
+                None => (settlement_decision, BTreeMap::new()),
+                Some(fee_policy) => match apply_ctv_fanout_fee_accounting(
                     &mut payout_manifest,
                     &settlement_decision,
                     fee_policy,
-                )?
-            } else {
-                BTreeMap::new()
+                ) {
+                    Ok(fee_recipients) => (settlement_decision, fee_recipients),
+                    // Refused. The one remedy is the fallback for the pool
+                    // fee output; where it does not apply or does not build,
+                    // the refusal stands as it was.
+                    Err(refusal) => ctv_settlement_with_fee_output_direct(
+                        &mut payout_manifest,
+                        &settlement_recipients,
+                        &settlement_decision,
+                        direct_floor_sats,
+                        &settlement_config,
+                        fee_policy,
+                    )
+                    .ok_or(refusal)?,
+                },
             };
             Ok::<_, PrismError>((payout_manifest, settlement_decision, fee_recipients))
         })?;
@@ -2495,6 +2529,146 @@ pub fn build_audit_bundle_body_with_ctv_settlement_options_parallel(
         ctv_fanout_manifest_set,
         signed_coinbase_manifest,
     })
+}
+
+/// The builder's fallback for a pool fee output the fanout fee check refuses
+/// (#934, decided by the pool operator on 2026-12-23). It runs only after
+/// that check has refused the settlement the builder chose, so a block that
+/// builds without it is built exactly as before.
+///
+/// The fallback applies when all of this holds of the refused settlement:
+/// the coinbase output order is canonical, so the output policy pins nothing;
+/// the pool fee output is positive and in a fanout chunk; and it is one of
+/// the recipients the check refuses in that chunk. The check works in
+/// rounds. In each it splits the chunk's fee over the recipients not yet
+/// refused and refuses every one whose amount less its share is below the
+/// payout floor, or all of them when the fee is at least what they hold
+/// together, until a round refuses nobody. So the fee output may be refused
+/// in the first round, or only once a miner of its chunk has been refused
+/// and the fee falls on fewer recipients. A refusal in which the fee output
+/// has no part, a miner's alone, is left as it is.
+///
+/// The pool fee output is then a direct coinbase output, in the partition
+/// `pool-fee-first` order gives the same recipients: it takes one direct
+/// slot and is in no fanout chunk, whatever its amount, and the limits on
+/// direct outputs and on coinbase outputs hold. So at most one miner that
+/// would have had a direct slot is paid through a fanout instead and bears
+/// its share of that fanout's fee, and the chunks are cut anew from the
+/// fanout recipients that result: those after the fee output's place move
+/// up, and a miner that gave up its slot joins at its own place, which can
+/// be before the fee output's.
+///
+/// The fallback is used only if the new partition passes two tests. The
+/// whole check is run again on it: no recipient is paid below the payout
+/// floor, the miner that gave up its slot included. And the partition lists
+/// the policy manifest's on-chain recipients as the manifest spells them,
+/// which is what a verifier requires of a bundle: the partition spells every
+/// program in lowercase hex, so a block that pays a program given in
+/// uppercase, the pool fee's or a miner's, is one no verifier accepts (that
+/// mismatch is recorded on #934), and the fallback does not build it. When
+/// the limits cannot hold a direct fee output, or either test fails, `None`
+/// is returned and the first refusal stands.
+///
+/// Only the partition changes. The coinbase keeps canonical order with no
+/// pinned first output, so the fee output sits where its order key puts it
+/// among the direct and covenant outputs, not at vout 0. A verifier rebuilds
+/// the coinbase from the bundle's own partition in that order, and one from
+/// before this fallback accepts the bundle; it takes the partition from the
+/// bundle and does not derive it. A check that derives it (#991) must know
+/// this rule.
+fn ctv_settlement_with_fee_output_direct(
+    policy_manifest: &mut PayoutPolicyManifest,
+    settlement_recipients: &[SettlementRecipient],
+    refused: &SettlementModeDecision,
+    direct_floor_sats: u64,
+    settlement_config: &SettlementModeConfig,
+    fee_policy: &FanoutFeeRatePolicy,
+) -> Option<(SettlementModeDecision, BTreeMap<String, FanoutFeeRecipient>)> {
+    if policy_manifest.coinbase_output_policy != CoinbaseOutputPolicy::Canonical {
+        return None;
+    }
+    let pool_fee = policy_manifest.pool_fee.as_ref()?;
+    let is_fee_output = |recipient_id: &str, order_key: &str, p2mr_program_hex: &str| {
+        recipient_id == pool_fee.recipient_id
+            && order_key == pool_fee.order_key
+            && p2mr_program_hex == pool_fee.p2mr_program_hex
+    };
+    // A zero fee output is no recipient, so it is in no chunk.
+    let chunk = refused.fanout_chunks.iter().find(|chunk| {
+        chunk.recipients.iter().any(|recipient| {
+            is_fee_output(
+                &recipient.recipient_id,
+                &recipient.order_key,
+                &recipient.p2mr_program_hex,
+            )
+        })
+    })?;
+    let fanout_fee_sats = estimate_ctv_fanout_fee_sats(chunk.recipients.len(), fee_policy).ok()?;
+    let fee_output_is_refused = apply_proportional_fanout_fee(
+        &chunk.recipients,
+        fanout_fee_sats,
+        policy_manifest.min_output_sats,
+    )
+    .ok()?
+    .carry_forward_recipients
+    .iter()
+    .any(|recipient| {
+        is_fee_output(
+            &recipient.recipient_id,
+            &recipient.order_key,
+            &recipient.p2mr_program_hex,
+        )
+    });
+    if !fee_output_is_refused {
+        return None;
+    }
+
+    let fee_output = settlement_recipients.iter().find(|recipient| {
+        is_fee_output(
+            &recipient.recipient_id,
+            &recipient.order_key,
+            &recipient.p2mr_program_hex,
+        )
+    })?;
+    let decision = select_settlement_mode_with_fee_output_direct(
+        settlement_recipients,
+        direct_floor_sats,
+        settlement_config,
+        fee_output,
+    )
+    .ok()?;
+    if !settlement_partition_lists(&decision, settlement_recipients) {
+        return None;
+    }
+    let fee_recipients =
+        apply_ctv_fanout_fee_accounting(policy_manifest, &decision, fee_policy).ok()?;
+    Some((decision, fee_recipients))
+}
+
+/// Whether a settlement partition lists exactly these recipients, each at
+/// its amount and spelled as given, between its direct outputs and its
+/// fanout chunks. A verifier's coverage check (`verify_ctv_settlement_bundle`)
+/// compares the bundle's partition with the policy manifest's on-chain
+/// recipients in this way.
+fn settlement_partition_lists(
+    decision: &SettlementModeDecision,
+    recipients: &[SettlementRecipient],
+) -> bool {
+    let mut listed = decision
+        .direct_recipients
+        .iter()
+        .chain(
+            decision
+                .fanout_chunks
+                .iter()
+                .flat_map(|chunk| &chunk.recipients),
+        )
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut expected = recipients.to_vec();
+    listed.sort_by(settlement_recipient_cmp);
+    expected.sort_by(settlement_recipient_cmp);
+    listed == expected
 }
 
 fn apply_ctv_fanout_fee_accounting(
@@ -3509,8 +3683,8 @@ fn selected_candidate_balance_sum(
 }
 
 /// Pays each of `indices` its whole candidate balance and sweeps the rest of
-/// `value_sats` into the pool fee, as dust the accounts not paid accrue: the
-/// settlement when the payable balances fall short of the value.
+/// `value_sats` into the pool fee, which the accounts not paid keep as carry:
+/// the settlement when the standing balances fall short of the value.
 fn pay_in_full_and_sweep(
     accounts: &[PayoutPolicyAccount],
     indices: Vec<usize>,
@@ -3541,9 +3715,10 @@ fn pay_in_full_and_sweep(
         .collect()
 }
 
-/// The accounts [`select_onchain_accounts`] found for a value: all of it,
-/// each share at or above the floor, or, when dropping the accounts whose
-/// share fell below the floor left too little to carry it, the accounts
+/// The accounts [`select_onchain_accounts`] found for a value: ones that
+/// cover it, each with a share at or above the floor, or, when the balances
+/// that reach the floor hold less than the value, at once or after the
+/// accounts whose share fell below the floor were dropped, the accounts
 /// still standing, possibly none.
 enum OnchainSelection {
     Covering(Vec<usize>),
@@ -3551,7 +3726,8 @@ enum OnchainSelection {
 }
 
 impl OnchainSelection {
-    /// The covering accounts, or the refusal a shortfall otherwise is.
+    /// The covering accounts, or the refusal a shortfall is when no pool fee
+    /// output can take the rest.
     fn covering(
         self,
         accounts: &[PayoutPolicyAccount],
@@ -3619,6 +3795,60 @@ fn select_onchain_accounts(
     }
 }
 
+/// `total_sats * weight / total_weight` rounded down, and what that division
+/// leaves over, exact for every `weight <= total_weight`.
+///
+/// A window weight is a sum of share difficulties, which the width table in
+/// [`window`] allows to take all of `u128`, so the product can need 192 bits:
+/// in `u128` a coinbase of 2^34 sats overflows it from a weight of 2^94. It
+/// is formed here in two words, the high one below 2^64, and divided by
+/// schoolbook long division, one quotient bit a step. The results are those
+/// the `u128` arithmetic gave wherever that did not overflow, which matters
+/// because the audit verifier recomputes this for every stored bundle.
+///
+/// `None` when the quotient does not fit `u64`, which takes
+/// `weight > total_weight`, or when `total_weight` is zero.
+fn weighted_share(total_sats: u64, weight: u128, total_weight: u128) -> Option<(u64, u128)> {
+    const HALF_BITS: u32 = 64;
+    const LOW_HALF: u128 = (1 << HALF_BITS) - 1;
+
+    // total_sats * weight = high * 2^128 + low, from the two 64-bit halves of
+    // the weight: neither partial product can overflow, and high < 2^64.
+    let total = u128::from(total_sats);
+    let low_partial = total * (weight & LOW_HALF);
+    let high_partial = total * (weight >> HALF_BITS);
+    let (low, carried) = low_partial.overflowing_add(high_partial << HALF_BITS);
+    let high = (high_partial >> HALF_BITS) + u128::from(carried);
+
+    // The quotient fits 64 bits exactly when the product's upper 128 bits are
+    // below the divisor. They start the division as its running remainder,
+    // and the lower 64 bits are then brought down one at a time.
+    let mut remainder = (high << HALF_BITS) | (low >> HALF_BITS);
+    if remainder >= total_weight {
+        return None;
+    }
+    let mut quotient = 0_u64;
+    for bit in (0..HALF_BITS).rev() {
+        // The remainder is below the divisor, so twice it and one more bit is
+        // below twice the divisor: one subtraction brings it back under.
+        // Doubling can carry out of `u128`; the value is then above every
+        // divisor, and the wrapping subtraction returns the exact difference.
+        let doubling_carries = remainder >> (u128::BITS - 1) == 1;
+        remainder = (remainder << 1) | ((low >> bit) & 1);
+        quotient <<= 1;
+        if doubling_carries || remainder >= total_weight {
+            remainder = remainder.wrapping_sub(total_weight);
+            quotient |= 1;
+        }
+    }
+    Some((quotient, remainder))
+}
+
+/// Splits `total_sats` over the entitlements in proportion to their weights:
+/// each gets its share rounded down, and the sats that rounding leaves are
+/// handed out one each, largest remainder first, ties in canonical order.
+/// Exact for every set of weights whose sum fits `u128`; a larger sum, or a
+/// sum of zero, is `PayoutPolicyOverflow`.
 fn allocate_weighted_amounts(
     total_sats: u64,
     entitlements: &[WeightedEntitlement],
@@ -3641,12 +3871,8 @@ fn allocate_weighted_amounts(
     let mut provisional = ordered
         .into_iter()
         .map(|entitlement| {
-            let product = u128::from(total_sats)
-                .checked_mul(entitlement.weight)
+            let (amount, remainder) = weighted_share(total_sats, entitlement.weight, total_weight)
                 .ok_or(PrismError::PayoutPolicyOverflow)?;
-            let base = product / total_weight;
-            let remainder = product % total_weight;
-            let amount = u64::try_from(base).map_err(|_| PrismError::PayoutPolicyOverflow)?;
             Ok((entitlement, amount, remainder))
         })
         .collect::<Result<Vec<_>, PrismError>>()?;
@@ -3705,6 +3931,15 @@ fn account_key(recipient_id: &str, order_key: &str, p2mr_program_hex: &str) -> S
 fn payout_program_key(p2mr_program_hex: &str) -> String {
     p2mr_program_hex.to_ascii_lowercase()
 }
+
+#[cfg(test)]
+mod ctv_fee_output_direct_tests;
+
+#[cfg(test)]
+mod payout_settlement_tests;
+
+#[cfg(test)]
+mod weighted_allocation_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6383,8 +6618,13 @@ mod tests {
         assert_eq!(report.onchain_output_count, 3);
     }
 
+    /// Until #934 was fixed this block was refused: under canonical order
+    /// the pool fee's 20,000 was alone in a fanout whose fee, at this rate,
+    /// is 134,000. The builder now makes the fee output direct. It takes one
+    /// of the two direct slots, so miner-b is paid through a fanout and
+    /// bears that fanout's fee.
     #[test]
-    fn ctv_fanout_fee_rejects_pool_only_chunk_when_fee_would_make_it_dust() {
+    fn ctv_fanout_fee_that_would_make_a_pool_only_chunk_dust_makes_the_fee_output_direct() {
         let found_block = FoundBlock {
             block_height: 101,
             coinbase_value_sats: 1_000_000,
@@ -6406,7 +6646,7 @@ mod tests {
             p2mr_program_hex: "ff".repeat(32),
         });
 
-        let err = build_audit_bundle_with_ctv_settlement_options(
+        let bundle = build_audit_bundle_with_ctv_settlement_options(
             vec![
                 share(1, "miner-a", "01", 1, 3, 1000),
                 share(2, "miner-b", "02", 2, 2, 1000),
@@ -6422,13 +6662,49 @@ mod tests {
             &manifest_signing_key(),
             &ledger_signing_key(),
         )
-        .unwrap_err();
+        .unwrap();
+        verify_audit_bundle(&bundle, &ledger_public_key_hex()).unwrap();
 
-        assert!(matches!(
-            err,
-            PrismError::SettlementModeSelection { reason }
-                if reason.contains("fanout fee would push a recipient below")
-        ));
+        let decision = bundle.settlement_mode_decision.as_ref().unwrap();
+        assert_eq!(
+            decision
+                .direct_recipients
+                .iter()
+                .map(|recipient| (recipient.recipient_id.as_str(), recipient.amount_sats))
+                .collect::<Vec<_>>(),
+            vec![("miner-a", 588_000), ("pool-fee", 20_000)]
+        );
+        let fanout_set = bundle.ctv_fanout_manifest_set.as_ref().unwrap();
+        assert_eq!(
+            fanout_set
+                .manifests
+                .iter()
+                .flat_map(|manifest| &manifest.precommitment.outputs)
+                .map(|output| (
+                    output.recipient_id.as_str(),
+                    output.gross_amount_sats,
+                    output.fee_sats,
+                    output.amount_sats
+                ))
+                .collect::<Vec<_>>(),
+            vec![("miner-b", 392_000, 134_000, 258_000)]
+        );
+        // Canonical order, with no pinned first output: the fee output is
+        // last, where its order key puts it.
+        assert_eq!(
+            bundle
+                .signed_coinbase_manifest
+                .manifest
+                .outputs
+                .iter()
+                .map(|output| (output.recipient_id.as_str(), output.amount_sats))
+                .collect::<Vec<_>>(),
+            vec![
+                ("miner-a", 588_000),
+                ("ctv-fanout-0", 392_000),
+                ("pool-fee", 20_000)
+            ]
+        );
     }
 
     #[test]
