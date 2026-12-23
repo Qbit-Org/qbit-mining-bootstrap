@@ -26,15 +26,20 @@ delivery). In dual mode `ok` and `ready` are also false unless both hold:
   peer unreachable latches true unless its database shows evidence of a
   rollback: a new system identifier or WAL timeline since the last
   verification, or no verification recorded. Nor does a running frontend
-  latch once its own-log recovery has found its own log differing from the
-  peer's copy (own rows missing here, or own shares the peer does not hold)
-  and has not completed since, whatever fails next. That is the process's
-  memory, not a record: a restart goes by the recorded verification, which
-  recovery forgets when it finds such a row, so a restart without the peer
-  can latch on it only when that statement failed or the process stopped
-  before it ran.
-  In each of these the node waits for the peer: on the first pass that does
-  not reach the peer, fails on it or refuses it, it logs
+  latch once its own-log recovery has noted that its own log differs from
+  the peer's copy and has not completed since, whatever fails after the
+  note. Recovery notes an own share missing here or held with other content,
+  a landed block or prepared job missing here, and an own share the peer
+  does not hold, before it puts back or records any of them. It notes
+  missing journal rows only once they are back, and a landed block, prepared
+  job or journal row held with other content only when its conflict is
+  recorded, so a recovery that fails before that leaves the latch to the
+  recorded verification. The note is the process's memory, not a record: a
+  restart goes by the recorded verification, which recovery forgets right
+  after the note, so a restart without the peer can latch on it only when
+  that statement failed or the process stopped before it ran.
+  Where it does not latch, the node waits for the peer: on the first pass
+  that does not reach the peer, fails on it or refuses it, it logs
   `ALERT: rollback evidence` once, and
   `qbit_prism_peer_sync_rollback_evidence` reads 1 until the latch is set.
   A node whose recovery recorded a conflict among its own rows waits for an
