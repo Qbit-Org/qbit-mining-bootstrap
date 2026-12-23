@@ -2503,7 +2503,15 @@ On a carry owner, always set `PRISM_CARRY_OWNER=false` on every frontend
 first: it may have lost landings the peer had not pulled
 ([which node gives way](#which-node-gives-way)).
 Only then start them: each waits for the peer, and its own-log check at start
-(D-8) recovers the rows from it.
+(D-8) recovers the rows from it, if it completes. It can stop instead, on a
+share the node appended after the rollback at a `share_seq` the peer had
+already read past, and a frontend that went on taking shares after the
+rollback has probably appended one. The journal rows are then not read back,
+no frontend of the node sets its latch, and the node, which served carry-free
+until its frontends were stopped, serves nothing. No procedure in this guide
+ends that state
+([own shares after a rollback](#own-shares-after-a-rollback), which says
+when recovery meets such a share and what it logs).
 
 **First start.** The first dual-mode start of a frontend seeds this node's
 journal from `PRISM_CARRY_OWNER`. It writes one `seed` row, only if the node has
@@ -2538,11 +2546,11 @@ current one); `qbit_prism_carry_owner_alert` is 1 when it needs an operator.
 | `config_mismatch` | carry-free | yes | On a carry owner restored or rebuilt, leave `PRISM_CARRY_OWNER=false` until `carry-owner transfer`, run there without `--confirm` or `--from-height` and with every earlier coinbase tag and fee program, shows `chain_scan` ok with `scan.tip_height` at the network's tip ([which node gives way](#which-node-gives-way)). Otherwise: `PRISM_CARRY_OWNER` disagrees with this node's journal, not through a transfer. Fix the setting. |
 | `node_unidentified` | carry-free | yes | The database has no node identity, or another node's. See D1's `node-identity`. |
 | `no_journal_row` | carry-free | after start-up | Not seeded: the own-log check has not passed, the peer could not be read, or the peer holds rows of this node that own-log recovery has not restored yet. Read the frontend log. |
-| `own_journal_behind_peer` | carry-free | yes | The peer holds a newer row of this node's than this node does: a rolled-back database. Only a node that claims ownership reports this. Stop every frontend of the node, clear the own-log verification ([restoring a node](#restoring-a-node-from-its-own-backup)), set `PRISM_CARRY_OWNER=false` on every frontend ([which node gives way](#which-node-gives-way)), and start them: the own-log check at start then waits for the peer and pulls the lost rows back from it. A restart without that recovers them only if the peer is reachable at that start and its first pass neither fails nor is refused. Set `false` first: with `true`, once recovery restores the claim, this alert ends and the node pays, although it may lack landings its peer had not pulled. |
-| `own_journal_rolled_back` | carry-free | yes | This node's latest journal row is older than one this frontend already read: its database was rolled back under it. Find out why, then stop every frontend of the node, clear the own-log verification ([restoring a node](#restoring-a-node-from-its-own-backup)), on a carry owner always set `PRISM_CARRY_OWNER=false` on every frontend ([which node gives way](#which-node-gives-way)), and start them: the own-log check at start then waits for the peer and pulls the lost rows back from it. A restart without that recovers them only if the peer is reachable at that start and its first pass neither fails nor is refused. |
+| `own_journal_behind_peer` | carry-free | yes | The peer holds a newer row of this node's than this node does: a rolled-back database. Only a node that claims ownership reports this. Stop every frontend of the node, clear the own-log verification ([restoring a node](#restoring-a-node-from-its-own-backup)), set `PRISM_CARRY_OWNER=false` on every frontend ([which node gives way](#which-node-gives-way)), and start them: the own-log check at start then waits for the peer and pulls the lost rows back from it. It can stop instead, on a share the node appended after the rollback at a `share_seq` the peer had already read past: the node then serves nothing, and no procedure in this guide ends that state ([own shares after a rollback](#own-shares-after-a-rollback)). A restart without that recovers them only if the peer is reachable at that start and its first pass neither fails nor is refused. Set `false` first: with `true`, once recovery restores the claim, this alert ends and the node pays, although it may lack landings its peer had not pulled. |
+| `own_journal_rolled_back` | carry-free | yes | This node's latest journal row is older than one this frontend already read: its database was rolled back under it. Find out why, then stop every frontend of the node, clear the own-log verification ([restoring a node](#restoring-a-node-from-its-own-backup)), on a carry owner always set `PRISM_CARRY_OWNER=false` on every frontend ([which node gives way](#which-node-gives-way)), and start them: the own-log check at start then waits for the peer and pulls the lost rows back from it. It can stop instead, on a share the node appended after the rollback at a `share_seq` the peer had already read past: the node then serves nothing, and no procedure in this guide ends that state ([own shares after a rollback](#own-shares-after-a-rollback)). A restart without that recovers them only if the peer is reachable at that start and its first pass neither fails nor is refused. |
 | `claim_not_vetted` | carry-free | yes | The peer released ownership, but this node's claim is not the `acquire` that `carry-owner transfer` wrote after that release. Run `carry-owner release` and then `carry-owner transfer` on this node. After a restore or a rebuild of this node, read [which node gives way](#which-node-gives-way) first. |
 | `peer_claims_ownership` | carry-free | yes | Both nodes claim ownership, so both build carry-free work. Run `carry-owner release` on both, then `carry-owner transfer` on the one that should own. After a restore or a rebuild of either node, read [which node gives way](#which-node-gives-way) first. |
-| `peer_journal_behind` | carry-free | yes | The peer's live journal claims ownership behind, or against, a newer row of the peer's this node holds: the peer's database was rolled back, or a lagging path answered. Do not release this node. If the peer's database was rolled back, stop every frontend of the peer, clear its own-log verification ([restoring a node](#restoring-a-node-from-its-own-backup)) and start them, so that its own-log check waits for this node and recovers its rows: a restart alone recovers them only if this node is reachable at that start and the peer's first pass neither fails nor is refused. This node pays again once the peer's journal is back. |
+| `peer_journal_behind` | carry-free | yes | The peer's live journal claims ownership behind, or against, a newer row of the peer's this node holds: the peer's database was rolled back, or a lagging path answered. Do not release this node. If the peer's database was rolled back, stop every frontend of the peer, clear its own-log verification ([restoring a node](#restoring-a-node-from-its-own-backup)) and start them, so that its own-log check waits for this node and recovers its rows: a restart alone recovers them only if this node is reachable at that start and the peer's first pass neither fails nor is refused. That check can stop instead, on a share the peer appended after the rollback at a `share_seq` this node had already read past: the peer then serves nothing, and no procedure in this guide ends that state ([own shares after a rollback](#own-shares-after-a-rollback)). This node pays again once the peer's journal is back. |
 | `peer_not_seeded` | carry-free | after start-up | The peer answers but has no journal row, so it may be running without the dual-writer rules. Start its frontend in dual-writer mode. |
 | `layout_mismatch` | carry-free | yes | The peer's newest prepared record held here was issued with another `PRISM_COINBASE_TAG` or `PRISM_STRATUM_EXTRANONCE2_SIZE` than this node's (`carry-owner status` prints both). No zero-fee fanout is sponsored as its finder or taken over, and no block is adopted, until they match. Set the same values on both nodes and restart their frontends; the state clears once the peer's new work is synced here. |
 
@@ -5956,7 +5964,8 @@ while the latch is unset, so the end of the halt changes nothing. A frontend
 restarted after the halt has ended does run recovery, and for these rows
 recovery never looks at a key that was issued again:
 
-- shares, which it reads back only above the node's own highest `share_seq`;
+- shares below the position from which it compares the node's own shares
+  ([own shares after a rollback](#own-shares-after-a-rollback));
 - a landed block's own row, compared by its hash, where no unique index
   holds a `sync_seq`, and its audit snapshot, audit bundle and fanouts, keyed
   by hashes and not by a sequence;
@@ -5978,12 +5987,52 @@ peer`. That line says rows were missing, not that a key was issued again:
 recovery does not stop on it and no conflict is recorded, and that frontend
 serves only once recovery completes.
 
-If nothing it reads back is held here with other content, recovery
-completes, raises the sequences and sets the latch, and the node serves. The
-rows under the reused keys stay different on the two nodes, and no conflict
-is recorded (#972, #1004).
+<a id="own-shares-after-a-rollback"></a>
+The node's own shares come first. Recovery compares them with the peer's
+copy from the lower of two positions: this database's own cursor over the
+peer's shares, and the point where a search down from the highest own share
+held here finds that the two copies stop agreeing. That search runs only if
+the highest share of this node's that the peer holds, at or below the
+highest held here, is missing here or differs. From the starting position
+up, in the ranges both databases keep attached, a share the peer holds and
+this database lacks is put back. Two kinds are conflicts: a share held here
+with other content than the peer's row under the same `share_seq` or share
+ID, and an accepted share held here, above the highest share the peer
+refused, that the peer's cursor over this node's shares has passed and the
+peer does not hold. Each is logged as `ALERT: the peer sync found a row this
+node already holds with other content, or could not insert it; the local row
+is kept and the peer's is not applied`, recorded in
+`qbit_prism_peer_sync_conflicts` with this node as `origin_node`, and
+counted in
+`qbit_prism_peer_sync_conflicts_total{table="qbit_share_ledger"}`. The local
+row is kept. When the comparison ends, recovery stops, before it reads back
+landings, prepared records or journal rows, and every later pass meets the
+recorded shares again and stops. Each logs `peer sync pass failed` with
+`own-log recovery met rows this node holds with other content (…); the own
+log has diverged from the peer's copy of it and this node does not serve
+until an operator resolves qbit_prism_peer_sync_conflicts`. A restart
+changes nothing, with the peer or without it. No procedure in this guide
+ends that state (#972).
 
-The other case that can be recorded is a landed block the restore lost.
+A database that was rolled back and then appended to can hold such shares:
+its share sequence went back with it, so the shares appended first can lie
+at `share_seq` values the peer has already read past, where it holds the
+lost shares or nothing. A pull of the peer's shares raises the sequence
+above the rows it inserts. Shares appended after a pull that raised it above
+everything the peer had read of this node's shares are not among them; on a
+node that is taking shares, one appended before such a pull is likely and
+not certain. Recovery meets such a share only while its comparison starts
+below it. It starts above once the node's own pulls have moved its cursor
+past the share and the peer has pulled a share the node appended since: the
+highest share of this node's that the peer holds is then alike here, and
+nothing is searched for.
+
+If recovery meets no conflict, it completes, raises the sequences and sets
+the latch, and the node serves. Shares below the position it started from
+are not compared: a lost one stays missing here, a reused key stays
+different on the two nodes, and no conflict is recorded (#972, #1004).
+
+Another case that can be recorded is a landed block the restore lost.
 Recovery reads such a block back whole, and its payout and carry-forward rows
 carry `payout_entry_seq` and `carry_forward_seq`: primary keys, drawn from two
 more of the node's sequences, which the restored node issues again. If the node
@@ -6582,8 +6631,9 @@ Its limits:
   After one that keeps the timeline, a filesystem or volume snapshot, it
   serves at once on the restored ledger without own-log recovery, and issues
   keys the peer already holds. Nothing repairs that later, and a restart can
-  detect it only where the node reused a journal epoch, or the restore lost a
-  landed block and the node has landed another since.
+  detect it only where its comparison of the node's own shares still reaches
+  a reused key, where the node reused a journal epoch, or where the restore
+  lost a landed block and the node has landed another since.
   Stop every frontend of a node before it is restored. Before its first
   start, migrate the database that is behind, and after a restore that keeps
   the timeline clear the restored node's verification first
