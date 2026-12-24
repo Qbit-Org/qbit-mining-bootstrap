@@ -1360,7 +1360,7 @@ jobs:
           printf 'L6_WORK=%s/generated/l6\n' "${GITHUB_WORKSPACE}" >> "${GITHUB_ENV}"
           printf 'L6_OUT=%s/prism-shipped-images\n' "${RUNNER_TEMP}" >> "${GITHUB_ENV}"
       - name: Set up Blacksmith Docker builder
-        uses: useblacksmith/setup-docker-builder@v1
+        uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2
       - name: Record the host and the Compose version
         run: |
           set -euo pipefail
